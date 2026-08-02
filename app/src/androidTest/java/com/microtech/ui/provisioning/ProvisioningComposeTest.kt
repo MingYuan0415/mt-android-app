@@ -4,16 +4,18 @@ import androidx.annotation.StringRes
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.microtech.R
+import com.microtech.testing.ProvisioningTestActivity
 import com.microtech.provisioning.DefaultProvisioningClient
 import com.microtech.provisioning.FakeProvisioningScenario
 import com.microtech.provisioning.FakeProvisioningTransport
@@ -31,7 +33,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class ProvisioningComposeTest {
     @get:Rule
-    val composeRule = createComposeRule()
+    val composeRule = createAndroidComposeRule<ProvisioningTestActivity>()
 
     @Test
     fun scannerShowsPermissionRecoveryAndDebugDemoEntry() {
@@ -92,7 +94,7 @@ class ProvisioningComposeTest {
             }
         }
 
-        composeRule.onNodeWithText("Studio-5G").assertIsDisplayed()
+        composeRule.onAllNodesWithText("Studio-5G")[0].assertIsDisplayed()
         composeRule.onNodeWithText(text(R.string.network_saved)).assertIsDisplayed()
         composeRule.onNodeWithContentDescription(text(R.string.refresh)).performClick()
         composeRule.onNodeWithText(text(R.string.hidden_network)).performClick()

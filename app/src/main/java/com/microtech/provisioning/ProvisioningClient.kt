@@ -104,6 +104,18 @@ sealed class ProvisioningCompatibilityException(message: String) : IllegalStateE
     class DeviceMismatch : ProvisioningCompatibilityException("Device identity does not match")
 }
 
+internal fun resolveEncryptedEventsSupport(
+    featureAdvertised: Boolean,
+    discovery: TransportDiscovery,
+): Boolean {
+    if (featureAdvertised != discovery.encryptedEventsAdvertised ||
+        featureAdvertised != discovery.eventCharacteristicPresent
+    ) {
+        throw ProvisioningCompatibilityException.UnsupportedProtocol()
+    }
+    return featureAdvertised
+}
+
 interface ProvisioningClient {
     val state: StateFlow<ClientState>
     val events: SharedFlow<ClientEvent>
@@ -155,6 +167,7 @@ class DefaultProvisioningClient(
     private var closing = false
     private var sessionReady = false
     private var reconnectAttempt = 0
+    private var activeOperationId: Long? = null
 
     init {
         startTransportObserver()
@@ -168,13 +181,17 @@ class DefaultProvisioningClient(
         this.bootstrap = bootstrap
         sessionInfo = null
         capabilities = null
+        activeOperationId = null
         mutableState.value = ClientState.Connecting(ConnectionStage.PREPARING)
         try {
             establishSession(bootstrap)
         } catch (error: Throwable) {
             clearEventSubscription()
             runCatching { transport.disconnect() }
-            mutableState.value = ClientState.Failed(error, recoverable = true)
+            mutableState.value = ClientState.Failed(
+                error,
+                recoverable = error !is ProvisioningCompatibilityException,
+            )
             throw error
         }
     }
@@ -287,18 +304,21 @@ class DefaultProvisioningClient(
         capabilities = null
         sessionInfo = null
         snapshot = WifiSnapshot.getDefaultInstance()
+        activeOperationId = null
         mutableState.value = ClientState.Disconnected
         lifecycleJob.cancel()
     }
 
     private suspend fun establishSession(bootstrap: ProvisioningBootstrap) {
-        transport.connect(bootstrap)
+        val discovery = transport.connect(bootstrap)
         mutableState.value = ClientState.Connecting(
             ConnectionStage.SYNCING,
             reconnectAttempt,
         )
         val discovered = getCapabilities()
-        if (discovered.protocolVersion.major != ProvisioningConstants.PROTOCOL_MAJOR) {
+        if (discovered.protocolVersion.major != ProvisioningConstants.PROTOCOL_MAJOR ||
+            discovered.protocolVersion.minor != 0
+        ) {
             throw ProvisioningCompatibilityException.UnsupportedProtocol()
         }
         if (discovered.deviceId != bootstrap.deviceId) {
@@ -311,19 +331,35 @@ class DefaultProvisioningClient(
         notificationsActive = false
 
         val eventFeature = discovered.featuresList.contains(Feature.FEATURE_ENCRYPTED_EVENTS)
+        val eventsSupported = resolveEncryptedEventsSupport(eventFeature, discovery)
         val minimumEventMtu = maxOf(
             ProvisioningConstants.MINIMUM_EVENT_MTU,
             discovered.minimumEventMtu.toInt(),
         )
         var initialSnapshot: WifiSnapshot? = null
-        if (eventFeature && transport.negotiatedMtu >= minimumEventMtu) {
-            val cccdEnabled = transport.enableNotifications()
-            if (cccdEnabled) {
-                val subscription = request {
+        if (eventsSupported) {
+            val cccdEnabled = discovery.negotiatedMtu >= minimumEventMtu &&
+                runCatching { transport.enableNotifications() }.getOrDefault(false)
+            val subscriptionResponse = try {
+                request {
                     subscribeEvents = SubscribeEventsRequest.newBuilder()
-                        .setNegotiatedMtu(transport.negotiatedMtu)
+                        .setNegotiatedMtu(discovery.negotiatedMtu)
                         .build()
-                }.requireBody(ProvisioningResponse.BodyCase.EVENT_SUBSCRIPTION).eventSubscription
+                }
+            } catch (error: ProvisioningResponseException) {
+                if (error.code == ResponseCode.RESPONSE_CODE_UNSUPPORTED_VERSION ||
+                    error.code == ResponseCode.RESPONSE_CODE_UNSUPPORTED_OPERATION
+                ) {
+                    throw ProvisioningCompatibilityException.UnsupportedProtocol()
+                }
+                null
+            }
+            if (subscriptionResponse != null) {
+                if (subscriptionResponse.bodyCase != ProvisioningResponse.BodyCase.EVENT_SUBSCRIPTION) {
+                    throw ProvisioningCompatibilityException.UnsupportedProtocol()
+                }
+                val subscription = subscriptionResponse.eventSubscription
+                validateEventSubscription(subscription, cccdEnabled, discovery.negotiatedMtu, minimumEventMtu)
                 notificationsActive = subscription.notificationsEnabled
                 initialSnapshot = subscription.snapshot
                 if (notificationsActive) {
@@ -349,20 +385,31 @@ class DefaultProvisioningClient(
         } else {
             EventDeliveryMode.POLLING
         }
-        sessionInfo = SessionInfo(discovered, transport.negotiatedMtu, deliveryMode)
+        sessionInfo = SessionInfo(discovered, discovery.negotiatedMtu, deliveryMode)
         if (initialSnapshot == null) {
             initialSnapshot = request {
                 getSnapshot = GetSnapshotRequest.getDefaultInstance()
             }.requireBody(ProvisioningResponse.BodyCase.SNAPSHOT).snapshot
         }
+        val operationIdBeforeSync = activeOperationId
         publishSnapshot(initialSnapshot)
         sessionReady = true
         startNotificationCollector()
-        val resumedOperation = initialSnapshot.lastOperation
-        if (!notificationsActive && resumedOperation.operationId != 0L &&
-            !isTerminal(resumedOperation)
-        ) {
-            startPolling(resumedOperation.operationId)
+        val operationId = operationIdBeforeSync ?: activeOperationId
+        if (operationId != null) {
+            val resumed = try {
+                getOperation(operationId)
+            } catch (error: ProvisioningResponseException) {
+                if (error.code == ResponseCode.RESPONSE_CODE_NOT_FOUND) {
+                    activeOperationId = null
+                    null
+                } else {
+                    throw error
+                }
+            }
+            if (resumed != null && !isTerminal(resumed) && !notificationsActive) {
+                startPolling(operationId)
+            }
         }
     }
 
@@ -468,6 +515,12 @@ class DefaultProvisioningClient(
         val operation = response
             .requireBody(ProvisioningResponse.BodyCase.OPERATION_ACCEPTED)
             .operationAccepted.operation
+        if (operation.operationId == 0L ||
+            operation.state != OperationState.OPERATION_STATE_PENDING ||
+            operation.failure != com.microtech.provisioning.contract.v1.FailureReason.FAILURE_REASON_NONE
+        ) {
+            throw ProvisioningCompatibilityException.UnsupportedProtocol()
+        }
         publishOperation(operation)
         if (isTerminal(operation)) {
             runCatching { getSnapshot() }
@@ -498,7 +551,7 @@ class DefaultProvisioningClient(
                         }
                 }
                 if (isTerminal(operation)) {
-                    if (snapshotOperation.operationId != operationId) runCatching { getSnapshot() }
+                    runCatching { getSnapshot() }
                     return@launch
                 }
             }
@@ -543,6 +596,7 @@ class DefaultProvisioningClient(
         snapshot = value
         val currentSession = sessionInfo
         val operation = value.lastOperation
+        trackOperation(operation)
         mutableState.value = if (
             currentSession != null && operation.operationId != 0L && !isTerminal(operation)
         ) {
@@ -556,6 +610,7 @@ class DefaultProvisioningClient(
     }
 
     private suspend fun publishOperation(operation: OperationStatus) {
+        trackOperation(operation)
         val currentSession = sessionInfo
         if (currentSession != null && !isTerminal(operation)) {
             mutableState.value = ClientState.OperationActive(
@@ -567,6 +622,35 @@ class DefaultProvisioningClient(
             mutableState.value = ClientState.Ready(currentSession, snapshot)
         }
         mutableEvents.emit(ClientEvent.OperationChanged(operation))
+    }
+
+    private fun trackOperation(operation: OperationStatus) {
+        if (operation.operationId == 0L) return
+        if (!isTerminal(operation)) {
+            activeOperationId = operation.operationId
+        } else if (activeOperationId == operation.operationId) {
+            activeOperationId = null
+        }
+    }
+
+    private fun validateEventSubscription(
+        subscription: com.microtech.provisioning.contract.v1.SubscribeEventsResponse,
+        cccdEnabled: Boolean,
+        negotiatedMtu: Int,
+        minimumEventMtu: Int,
+    ) {
+        val valid = if (subscription.notificationsEnabled) {
+            cccdEnabled && negotiatedMtu >= minimumEventMtu &&
+                subscription.eventKey.size() == 32 &&
+                subscription.noncePrefix.size() == 4 &&
+                subscription.subscriptionId != 0
+        } else {
+            subscription.eventKey.isEmpty &&
+                subscription.noncePrefix.isEmpty &&
+                subscription.subscriptionId == 0 &&
+                subscription.sequenceBaseline == 0L
+        }
+        if (!valid) throw ProvisioningCompatibilityException.UnsupportedProtocol()
     }
 
     private fun validateCredentials(

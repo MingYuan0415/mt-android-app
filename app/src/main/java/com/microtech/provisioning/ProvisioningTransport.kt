@@ -12,12 +12,17 @@ enum class TransportConnectionState {
     CONNECTED,
 }
 
+data class TransportDiscovery(
+    val negotiatedMtu: Int,
+    val encryptedEventsAdvertised: Boolean,
+    val eventCharacteristicPresent: Boolean,
+)
+
 interface ProvisioningTransport {
     val connectionState: StateFlow<TransportConnectionState>
     val notifications: Flow<ByteArray>
-    val negotiatedMtu: Int
 
-    suspend fun connect(bootstrap: ProvisioningBootstrap)
+    suspend fun connect(bootstrap: ProvisioningBootstrap): TransportDiscovery
     suspend fun enableNotifications(): Boolean
     suspend fun exchange(request: ByteArray): ByteArray
     suspend fun disconnect()

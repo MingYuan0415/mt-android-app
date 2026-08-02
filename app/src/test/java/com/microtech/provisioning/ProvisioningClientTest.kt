@@ -2,6 +2,7 @@ package com.microtech.provisioning
 
 import com.microtech.provisioning.contract.v1.OperationState
 import com.microtech.provisioning.contract.v1.OperationStatus
+import com.microtech.provisioning.contract.v1.Feature
 import com.microtech.provisioning.contract.v1.WifiSecurity
 import com.microtech.provisioning.contract.v1.WifiState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -32,7 +33,7 @@ class ProvisioningClientTest {
             WifiSecurity.WIFI_SECURITY_PERSONAL,
             password,
         )
-        assertEquals(OperationState.OPERATION_STATE_RUNNING, provisionAccepted.state)
+        assertEquals(OperationState.OPERATION_STATE_PENDING, provisionAccepted.state)
         assertTrue(password.all { it == 0.toByte() })
         val provision = awaitTerminal(client, provisionAccepted)
         assertEquals(OperationState.OPERATION_STATE_SUCCEEDED, provision.state)
@@ -143,6 +144,104 @@ class ProvisioningClientTest {
     }
 
     @Test
+    fun clearsLostOperationAfterDeviceRebootWithoutRepeatingMutation() = runTest {
+        val transport = FakeProvisioningTransport(
+            FakeProvisioningScenario(operationStepDelayMs = 5_000),
+            backgroundScope,
+        )
+        val client = DefaultProvisioningClient(transport, backgroundScope)
+        val bootstrap = ProvisioningBootstrapParser.parse(ProvisioningBootstrapParserTest.VALID_QR)
+
+        client.connect(bootstrap)
+        client.setCredentials(
+            "MT-Test".toByteArray(),
+            WifiSecurity.WIFI_SECURITY_PERSONAL,
+            "password1".toByteArray(),
+        )
+        runCurrent()
+        transport.simulateDeviceReboot()
+        runCurrent()
+        advanceTimeBy(1_000)
+        runCurrent()
+
+        assertEquals(2, transport.connectionAttempts)
+        assertTrue(client.state.value is ClientState.Ready)
+        client.closeSession()
+    }
+
+    @Test
+    fun retainsTerminalOperationForIdempotentCancel() = runTest {
+        val transport = FakeProvisioningTransport(parentScope = backgroundScope)
+        val client = DefaultProvisioningClient(transport, backgroundScope)
+        val bootstrap = ProvisioningBootstrapParser.parse(ProvisioningBootstrapParserTest.VALID_QR)
+
+        client.connect(bootstrap)
+        val terminal = awaitTerminal(client, client.startScan())
+        val repeated = client.cancelOperation(terminal.operationId)
+
+        assertEquals(terminal, repeated)
+        client.closeSession()
+    }
+
+    @Test
+    fun rejectsInconsistentEncryptedEventSignals() = runTest {
+        val transport = FakeProvisioningTransport(
+            FakeProvisioningScenario(
+                features = setOf(Feature.FEATURE_ENCRYPTED_EVENTS),
+                encryptedEventsAdvertised = false,
+                eventCharacteristicPresent = true,
+            ),
+            backgroundScope,
+        )
+        val client = DefaultProvisioningClient(transport, backgroundScope)
+        val bootstrap = ProvisioningBootstrapParser.parse(ProvisioningBootstrapParserTest.VALID_QR)
+
+        val error = runCatching { client.connect(bootstrap) }.exceptionOrNull()
+
+        assertTrue(error is ProvisioningCompatibilityException.UnsupportedProtocol)
+        val failed = client.state.value as ClientState.Failed
+        assertFalse(failed.recoverable)
+        client.closeSession()
+    }
+
+    @Test
+    fun eventCapableDeviceUsesContractPollingFallbackAtLowMtu() = runTest {
+        val features = setOf(Feature.FEATURE_ENCRYPTED_EVENTS)
+        val transport = FakeProvisioningTransport(
+            FakeProvisioningScenario(features = features, negotiatedMtu = 23),
+            backgroundScope,
+        )
+        val client = DefaultProvisioningClient(transport, backgroundScope)
+        val bootstrap = ProvisioningBootstrapParser.parse(ProvisioningBootstrapParserTest.VALID_QR)
+
+        client.connect(bootstrap)
+
+        val ready = client.state.value as ClientState.Ready
+        assertEquals(EventDeliveryMode.POLLING, ready.session.eventDeliveryMode)
+        client.closeSession()
+    }
+
+    @Test
+    fun eventCapableDeviceEnablesEncryptedNotificationsWhenAllSignalsAgree() = runTest {
+        val features = setOf(Feature.FEATURE_ENCRYPTED_EVENTS)
+        val transport = FakeProvisioningTransport(
+            FakeProvisioningScenario(features = features, negotiatedMtu = 185),
+            backgroundScope,
+        )
+        val client = DefaultProvisioningClient(transport, backgroundScope)
+        val bootstrap = ProvisioningBootstrapParser.parse(ProvisioningBootstrapParserTest.VALID_QR)
+
+        client.connect(bootstrap)
+
+        val ready = client.state.value as ClientState.Ready
+        assertEquals(
+            EventDeliveryMode.ENCRYPTED_NOTIFICATIONS,
+            ready.session.eventDeliveryMode,
+        )
+        client.closeSession()
+    }
+
+    @Test
     fun clearsRejectedCredentialPassword() = runTest {
         val transport = FakeProvisioningTransport()
         val client = DefaultProvisioningClient(transport, backgroundScope)
@@ -166,7 +265,7 @@ class ProvisioningClientTest {
         client: ProvisioningClient,
         accepted: OperationStatus,
     ): OperationStatus {
-        assertEquals(OperationState.OPERATION_STATE_RUNNING, accepted.state)
+        assertEquals(OperationState.OPERATION_STATE_PENDING, accepted.state)
         runCurrent()
         advanceTimeBy(500)
         runCurrent()

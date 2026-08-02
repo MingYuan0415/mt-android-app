@@ -1,6 +1,7 @@
 package com.microtech.provisioning
 
 import org.json.JSONObject
+import org.json.JSONException
 import java.util.Base64
 
 class ProvisioningBootstrap internal constructor(
@@ -27,11 +28,15 @@ object ProvisioningBootstrapParser {
         require(rawValue.toByteArray(Charsets.UTF_8).size <= MAX_QR_BYTES) {
             "QR payload is too large"
         }
-        val json = JSONObject(rawValue)
+        val json = try {
+            JSONObject(rawValue)
+        } catch (error: JSONException) {
+            throw IllegalArgumentException("Invalid QR payload", error)
+        }
         val version = json.requiredString("ver")
         val deviceName = json.requiredString("name")
         val transport = json.requiredString("transport")
-        val security = json.getInt("security")
+        val security = json.opt("security")
         val username = json.requiredString("username")
         val pop = json.requiredString("pop")
         val service = json.requiredString("service")
@@ -39,7 +44,7 @@ object ProvisioningBootstrapParser {
 
         require(version == "v1") { "Unsupported QR version" }
         require(transport == "ble") { "Unsupported provisioning transport" }
-        require(security == 2) { "Security 2 is required" }
+        require(security is Int && security == 2) { "Security 2 is required" }
         require(username == ProvisioningConstants.SECURITY_USERNAME) {
             "Unexpected Security 2 username"
         }
@@ -64,7 +69,8 @@ object ProvisioningBootstrapParser {
     }
 
     private fun JSONObject.requiredString(name: String): String {
-        require(has(name) && !isNull(name)) { "Missing QR field: $name" }
-        return getString(name)
+        val value = opt(name)
+        require(value is String) { "Missing or invalid QR field: $name" }
+        return value
     }
 }

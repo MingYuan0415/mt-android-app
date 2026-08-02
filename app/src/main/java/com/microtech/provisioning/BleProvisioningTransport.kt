@@ -30,7 +30,6 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
-import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -45,7 +44,7 @@ class BleProvisioningTransport(context: Context) : ProvisioningTransport {
 
     override val connectionState = mutableConnectionState.asStateFlow()
     override val notifications = mutableNotifications.asSharedFlow()
-    override var negotiatedMtu: Int = DEFAULT_ATT_MTU
+    private var negotiatedMtu: Int = DEFAULT_ATT_MTU
         private set
 
     private var activeGatt: BluetoothGatt? = null
@@ -63,7 +62,9 @@ class BleProvisioningTransport(context: Context) : ProvisioningTransport {
     @Volatile private var descriptorDeferred: CompletableDeferred<Unit>? = null
 
     @RequiresPermission(allOf = [Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT])
-    override suspend fun connect(bootstrap: ProvisioningBootstrap) = lifecycleMutex.withLock {
+    override suspend fun connect(
+        bootstrap: ProvisioningBootstrap,
+    ): TransportDiscovery = lifecycleMutex.withLock {
         requireBluetoothPermissions()
         disconnectInternal()
         try {
@@ -79,11 +80,16 @@ class BleProvisioningTransport(context: Context) : ProvisioningTransport {
             negotiateMtu(gatt)
             discoverService(gatt)
             bindCharacteristics(gatt)
-            validateProtocolVersion()
+            val version = validateProtocolVersion()
 
             mutableConnectionState.value = TransportConnectionState.AUTHENTICATING
             establishSecurity(bootstrap)
             mutableConnectionState.value = TransportConnectionState.CONNECTED
+            TransportDiscovery(
+                negotiatedMtu = negotiatedMtu,
+                encryptedEventsAdvertised = version.encryptedEvents,
+                eventCharacteristicPresent = eventsCharacteristic != null,
+            )
         } catch (error: Throwable) {
             disconnectInternal()
             throw error
@@ -261,24 +267,21 @@ class BleProvisioningTransport(context: Context) : ProvisioningTransport {
     }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-    private suspend fun validateProtocolVersion() {
+    private suspend fun validateProtocolVersion(): ProtoVersionAdvertisement {
         val response = operationMutex.withLock {
             rawExchangeLocked(
                 protoVersionCharacteristic ?: error("Protocol version endpoint is unavailable"),
                 "ESP".toByteArray(StandardCharsets.US_ASCII),
             )
         }
-        val json = JSONObject(response.toString(StandardCharsets.UTF_8))
-        response.fill(0)
-        val capabilities = json.getJSONObject("prov").getJSONArray("cap")
-        val values = buildSet {
-            for (index in 0 until capabilities.length()) add(capabilities.getString(index))
-        }
-        check(json.getJSONObject("prov").getString("ver") == "v1") {
-            "Unsupported provisioning protocol version"
-        }
-        check("sec2" in values && "mt-prov-v1" in values) {
-            "Device does not advertise the required provisioning capabilities"
+        return try {
+            try {
+                ProtoVersionParser.parse(response.toString(StandardCharsets.UTF_8))
+            } catch (_: IllegalArgumentException) {
+                throw ProvisioningCompatibilityException.UnsupportedProtocol()
+            }
+        } finally {
+            response.fill(0)
         }
     }
 

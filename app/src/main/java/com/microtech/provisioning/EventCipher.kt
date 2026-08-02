@@ -4,6 +4,7 @@ import com.microtech.provisioning.contract.v1.EncryptedEventFrame
 import com.microtech.provisioning.contract.v1.ProvisioningEvent
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.UUID
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -27,6 +28,7 @@ class EventCipher(
     noncePrefix: ByteArray,
     private val subscriptionId: Int,
     sequenceBaseline: Long,
+    private val serviceUuid: UUID = ProvisioningConstants.SERVICE_UUID,
 ) : AutoCloseable {
     private val key = eventKey.copyOf()
     private val prefix = noncePrefix.copyOf()
@@ -102,8 +104,8 @@ class EventCipher(
 
     private fun uuidBytes(): ByteArray = ByteBuffer.allocate(16)
         .order(ByteOrder.BIG_ENDIAN)
-        .putLong(ProvisioningConstants.SERVICE_UUID.mostSignificantBits)
-        .putLong(ProvisioningConstants.SERVICE_UUID.leastSignificantBits)
+        .putLong(serviceUuid.mostSignificantBits)
+        .putLong(serviceUuid.leastSignificantBits)
         .array()
 
     override fun close() {

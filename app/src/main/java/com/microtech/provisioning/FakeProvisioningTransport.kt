@@ -53,6 +53,11 @@ data class FakeProvisioningScenario(
     val connectionStepDelayMs: Long = 0,
     val operationStepDelayMs: Long = 0,
     val negotiatedMtu: Int = 23,
+    val encryptedEventsAdvertised: Boolean =
+        Feature.FEATURE_ENCRYPTED_EVENTS in features,
+    val eventCharacteristicPresent: Boolean = encryptedEventsAdvertised,
+    val cccdEnableSucceeds: Boolean = true,
+    val subscriptionNotificationsEnabled: Boolean? = null,
 )
 
 class FakeProvisioningTransport(
@@ -67,11 +72,13 @@ class FakeProvisioningTransport(
     private var generation = 1L
     private var scanGeneration = 0L
     private var nextOperationId = 1L
-    private var lastOperation = OperationStatus.getDefaultInstance()
+    private var activeOperation = OperationStatus.getDefaultInstance()
+    private var terminalOperation = OperationStatus.getDefaultInstance()
     private var scan = ScanSnapshot.getDefaultInstance()
     private var snapshot = baseSnapshot()
     private var activeOperationJob: Job? = null
     private var disconnectedOnce = false
+    private var cccdEnabled = false
 
     var connectionAttempts: Int = 0
         private set
@@ -86,9 +93,7 @@ class FakeProvisioningTransport(
 
     override val connectionState = mutableConnection.asStateFlow()
     override val notifications = mutableNotifications.asSharedFlow()
-    override val negotiatedMtu: Int = scenario.negotiatedMtu
-
-    override suspend fun connect(bootstrap: ProvisioningBootstrap) {
+    override suspend fun connect(bootstrap: ProvisioningBootstrap): TransportDiscovery {
         require(bootstrap.deviceId == scenario.deviceId) { "Fake device ID does not match" }
         connectionAttempts++
         mutableConnection.value = TransportConnectionState.SCANNING
@@ -108,9 +113,18 @@ class FakeProvisioningTransport(
             throw SecurityException("Security 2 authentication failed")
         }
         mutableConnection.value = TransportConnectionState.CONNECTED
+        cccdEnabled = false
+        return TransportDiscovery(
+            negotiatedMtu = scenario.negotiatedMtu,
+            encryptedEventsAdvertised = scenario.encryptedEventsAdvertised,
+            eventCharacteristicPresent = scenario.eventCharacteristicPresent,
+        )
     }
 
-    override suspend fun enableNotifications(): Boolean = false
+    override suspend fun enableNotifications(): Boolean {
+        cccdEnabled = scenario.eventCharacteristicPresent && scenario.cccdEnableSucceeds
+        return cccdEnabled
+    }
 
     override suspend fun exchange(request: ByteArray): ByteArray {
         check(mutableConnection.value == TransportConnectionState.CONNECTED) {
@@ -139,12 +153,7 @@ class FakeProvisioningTransport(
                 ProvisioningRequest.BodyCase.RECONNECT_SAVED -> reconnectSaved(message)
                 ProvisioningRequest.BodyCase.FORGET_SAVED -> forgetSaved(message)
                 ProvisioningRequest.BodyCase.SET_AUTO_CONNECT -> setAutoConnect(message)
-                ProvisioningRequest.BodyCase.SUBSCRIBE_EVENTS -> response(message)
-                    .setEventSubscription(
-                        SubscribeEventsResponse.newBuilder()
-                            .setSnapshot(snapshot)
-                            .setNotificationsEnabled(false),
-                    )
+                ProvisioningRequest.BodyCase.SUBSCRIBE_EVENTS -> subscribeEvents(message)
                 ProvisioningRequest.BodyCase.FINISH_SESSION -> {
                     finishSessionRequestCount++
                     response(message)
@@ -163,12 +172,45 @@ class FakeProvisioningTransport(
         mutableConnection.value = TransportConnectionState.DISCONNECTED
     }
 
-    private fun getOperation(request: ProvisioningRequest): ProvisioningResponse.Builder =
-        if (request.getOperation.operationId == lastOperation.operationId) {
-            response(request).setOperation(lastOperation)
-        } else {
-            response(request, ResponseCode.RESPONSE_CODE_NOT_FOUND)
+    fun simulateDeviceReboot() {
+        synchronized(lock) {
+            activeOperationJob?.cancel()
+            activeOperationJob = null
+            activeOperation = OperationStatus.getDefaultInstance()
+            terminalOperation = OperationStatus.getDefaultInstance()
+            snapshot = snapshot.toBuilder()
+                .clearLastOperation()
+                .setGeneration(++generation)
+                .build()
         }
+        mutableConnection.value = TransportConnectionState.DISCONNECTED
+    }
+
+    private fun getOperation(request: ProvisioningRequest): ProvisioningResponse.Builder =
+        when (request.getOperation.operationId) {
+            activeOperation.operationId -> response(request).setOperation(activeOperation)
+            terminalOperation.operationId -> response(request).setOperation(terminalOperation)
+            else -> response(request, ResponseCode.RESPONSE_CODE_NOT_FOUND)
+        }
+
+    private fun subscribeEvents(request: ProvisioningRequest): ProvisioningResponse.Builder {
+        val enabled = scenario.subscriptionNotificationsEnabled ?: (
+            scenario.encryptedEventsAdvertised &&
+                scenario.eventCharacteristicPresent &&
+                cccdEnabled &&
+                request.subscribeEvents.negotiatedMtu >= 185
+            )
+        val subscription = SubscribeEventsResponse.newBuilder()
+            .setSnapshot(snapshot)
+            .setNotificationsEnabled(enabled)
+        if (enabled) {
+            subscription
+                .setEventKey(ByteString.copyFrom(ByteArray(32) { (it + 1).toByte() }))
+                .setNoncePrefix(ByteString.copyFrom(byteArrayOf(1, 2, 3, 4)))
+                .setSubscriptionId(1)
+        }
+        return response(request).setEventSubscription(subscription)
+    }
 
     private fun getScanResults(request: ProvisioningRequest): ProvisioningResponse.Builder {
         val requested = request.getScanResults.generation
@@ -184,7 +226,7 @@ class FakeProvisioningTransport(
     private fun startScan(request: ProvisioningRequest): ProvisioningResponse.Builder {
         busyResponse(request)?.let { return it }
         val previousState = snapshot.state
-        val operation = runningOperation(OperationType.OPERATION_TYPE_SCAN)
+        val operation = pendingOperation(OperationType.OPERATION_TYPE_SCAN)
         snapshot = snapshot.toBuilder()
             .setGeneration(++generation)
             .setState(WifiState.WIFI_STATE_SCANNING)
@@ -192,6 +234,7 @@ class FakeProvisioningTransport(
             .setLastOperation(operation)
             .build()
         activeOperationJob = scope.launch {
+            synchronized(lock) { transitionToRunning(operation.operationId) }
             delay(scenario.operationStepDelayMs)
             synchronized(lock) {
                 scan = scanResult(++scanGeneration)
@@ -199,7 +242,7 @@ class FakeProvisioningTransport(
                 snapshot = snapshot.toBuilder()
                     .setGeneration(++generation)
                     .setState(previousState)
-                    .setLastOperation(lastOperation)
+                    .setLastOperation(terminalOperation)
                     .build()
             }
         }
@@ -213,16 +256,23 @@ class FakeProvisioningTransport(
         val oldSsid = snapshot.ssid
         val oldSaved = snapshot.savedProfile
         val oldPersisted = snapshot.profilePersisted
-        val operation = runningOperation(OperationType.OPERATION_TYPE_SET_CREDENTIALS)
+        val operation = pendingOperation(OperationType.OPERATION_TYPE_SET_CREDENTIALS)
         snapshot = snapshot.toBuilder()
             .setGeneration(++generation)
-            .setState(WifiState.WIFI_STATE_CONNECTING)
             .setFailure(FailureReason.FAILURE_REASON_NONE)
-            .setSsid(candidateSsid)
-            .setHasIpv4(false)
             .setLastOperation(operation)
             .build()
         activeOperationJob = scope.launch {
+            synchronized(lock) {
+                transitionToRunning(operation.operationId)
+                snapshot = snapshot.toBuilder()
+                    .setGeneration(++generation)
+                    .setState(WifiState.WIFI_STATE_CONNECTING)
+                    .setSsid(candidateSsid)
+                    .setHasIpv4(false)
+                    .setLastOperation(activeOperation)
+                    .build()
+            }
             delay(scenario.operationStepDelayMs)
             if (scenario.disconnectOnceDuringOperation && !disconnectedOnce) {
                 disconnectedOnce = true
@@ -301,28 +351,33 @@ class FakeProvisioningTransport(
                 if (failure == FailureReason.FAILURE_REASON_NONE) true else oldPersisted,
             )
             .setManualHold(false)
-            .setLastOperation(lastOperation)
+            .setLastOperation(terminalOperation)
             .build()
     }
 
     private fun cancelOperation(request: ProvisioningRequest): ProvisioningResponse.Builder {
-        if (lastOperation.operationId != request.cancelOperation.operationId ||
-            isTerminal(lastOperation)
-        ) {
+        val operationId = request.cancelOperation.operationId
+        if (terminalOperation.operationId == operationId) {
+            return response(request).setOperation(terminalOperation)
+        }
+        if (activeOperation.operationId != operationId) {
             return response(request, ResponseCode.RESPONSE_CODE_NOT_FOUND)
         }
+
         activeOperationJob?.cancel()
-        lastOperation = lastOperation.toBuilder()
+        terminalOperation = activeOperation.toBuilder()
             .setState(OperationState.OPERATION_STATE_CANCELED)
             .setFailure(FailureReason.FAILURE_REASON_CANCELED)
             .build()
+        activeOperation = OperationStatus.getDefaultInstance()
+        activeOperationJob = null
         snapshot = snapshot.toBuilder()
             .setGeneration(++generation)
             .setState(WifiState.WIFI_STATE_IDLE)
             .setFailure(FailureReason.FAILURE_REASON_CANCELED)
-            .setLastOperation(lastOperation)
+            .setLastOperation(terminalOperation)
             .build()
-        return response(request).setOperation(lastOperation)
+        return response(request).setOperation(terminalOperation)
     }
 
     private fun disconnectWifi(request: ProvisioningRequest): ProvisioningResponse.Builder =
@@ -362,12 +417,13 @@ class FakeProvisioningTransport(
         update: WifiSnapshot.Builder.() -> Unit,
     ): ProvisioningResponse.Builder {
         busyResponse(request)?.let { return it }
-        val operation = runningOperation(type)
+        val operation = pendingOperation(type)
         snapshot = snapshot.toBuilder()
             .setGeneration(++generation)
             .setLastOperation(operation)
             .build()
         activeOperationJob = scope.launch {
+            synchronized(lock) { transitionToRunning(operation.operationId) }
             delay(scenario.operationStepDelayMs)
             synchronized(lock) {
                 completeOperation(operation, FailureReason.FAILURE_REASON_NONE)
@@ -375,7 +431,7 @@ class FakeProvisioningTransport(
                     .apply(update)
                     .setGeneration(++generation)
                     .setFailure(FailureReason.FAILURE_REASON_NONE)
-                    .setLastOperation(lastOperation)
+                    .setLastOperation(terminalOperation)
                     .build()
             }
         }
@@ -383,23 +439,34 @@ class FakeProvisioningTransport(
     }
 
     private fun busyResponse(request: ProvisioningRequest): ProvisioningResponse.Builder? =
-        if (lastOperation.operationId != 0L && !isTerminal(lastOperation)) {
+        if (activeOperation.operationId != 0L) {
             response(request, ResponseCode.RESPONSE_CODE_BUSY)
         } else {
             null
         }
 
-    private fun runningOperation(type: OperationType): OperationStatus =
+    private fun pendingOperation(type: OperationType): OperationStatus =
         OperationStatus.newBuilder()
             .setOperationId(nextOperationId++)
             .setType(type)
-            .setState(OperationState.OPERATION_STATE_RUNNING)
+            .setState(OperationState.OPERATION_STATE_PENDING)
             .setFailure(FailureReason.FAILURE_REASON_NONE)
             .build()
-            .also { lastOperation = it }
+            .also { activeOperation = it }
+
+    private fun transitionToRunning(operationId: Long) {
+        if (activeOperation.operationId != operationId || isTerminal(activeOperation)) return
+        activeOperation = activeOperation.toBuilder()
+            .setState(OperationState.OPERATION_STATE_RUNNING)
+            .build()
+        if (snapshot.lastOperation.operationId == operationId) {
+            snapshot = snapshot.toBuilder().setLastOperation(activeOperation).build()
+        }
+    }
 
     private fun completeOperation(operation: OperationStatus, failure: FailureReason) {
-        lastOperation = operation.toBuilder()
+        val current = activeOperation.takeIf { it.operationId == operation.operationId } ?: operation
+        terminalOperation = current.toBuilder()
             .setState(
                 if (failure == FailureReason.FAILURE_REASON_NONE) {
                     OperationState.OPERATION_STATE_SUCCEEDED
@@ -409,6 +476,7 @@ class FakeProvisioningTransport(
             )
             .setFailure(failure)
             .build()
+        activeOperation = OperationStatus.getDefaultInstance()
         activeOperationJob = null
     }
 

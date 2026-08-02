@@ -3,6 +3,7 @@ package com.microtech.provisioning
 import com.google.protobuf.ByteString
 import com.microtech.provisioning.contract.v1.EncryptedEventFrame
 import com.microtech.provisioning.contract.v1.WifiState
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -11,6 +12,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -76,6 +78,52 @@ class EventCipherTest {
             0,
         ).use { cipher ->
             assertTrue(cipher.decrypt(secondFrame).sequenceGap)
+        }
+    }
+
+    @Test
+    fun rejectsEverySharedCryptoMutation() {
+        val vector = loadVector()
+        val fixtures = JSONArray(
+            requireNotNull(javaClass.getResource("/crypto/invalid-v1.json"))
+                .readText(Charsets.UTF_8),
+        )
+        for (index in 0 until fixtures.length()) {
+            val mutation = fixtures.getJSONObject(index).getString("mutation")
+            val prefix = vector.getString("nonce_prefix_hex").hexBytes()
+            var subscriptionId = vector.getInt("subscription_id")
+            var serviceUuid = ProvisioningConstants.SERVICE_UUID
+            val frame = EncryptedEventFrame.parseFrom(vector.frame()).toBuilder()
+            when (mutation) {
+                "nonce_prefix" -> prefix[0] = (prefix[0].toInt() xor 1).toByte()
+                "sequence" -> frame.sequence = frame.sequence + 1
+                "subscription_id" -> frame.subscriptionId = frame.subscriptionId + 1
+                "service_uuid" -> serviceUuid = UUID.fromString(
+                    "00000000-0000-0000-0000-000000000000",
+                )
+                "ciphertext" -> frame.ciphertext = ByteString.copyFrom(
+                    frame.ciphertext.toByteArray().also {
+                        it[0] = (it[0].toInt() xor 1).toByte()
+                    },
+                )
+                "tag" -> frame.tag = ByteString.copyFrom(
+                    frame.tag.toByteArray().also {
+                        it[0] = (it[0].toInt() xor 1).toByte()
+                    },
+                )
+                else -> error("Unsupported crypto fixture mutation: $mutation")
+            }
+            EventCipher(
+                vector.getString("key_hex").hexBytes(),
+                prefix,
+                subscriptionId,
+                0,
+                serviceUuid,
+            ).use { cipher ->
+                assertThrows(EventFrameException::class.java) {
+                    cipher.decrypt(frame.build().toByteArray())
+                }
+            }
         }
     }
 

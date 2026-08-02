@@ -36,9 +36,21 @@ class ProvisioningBootstrapParserTest {
                 .readText(Charsets.UTF_8),
         )
         for (index in 0 until cases.length()) {
-            val candidate = JSONObject(VALID_QR)
-            val replacements = cases.getJSONObject(index).getJSONObject("replace")
-            for (key in replacements.keys()) candidate.put(key, replacements.get(key))
+            val fixture = cases.getJSONObject(index)
+            val candidate = if (fixture.has("payload")) {
+                fixture.get("payload")
+            } else {
+                JSONObject(VALID_QR).apply {
+                    fixture.optJSONArray("remove")?.let { removals ->
+                        for (removalIndex in 0 until removals.length()) {
+                            remove(removals.getString(removalIndex))
+                        }
+                    }
+                    fixture.optJSONObject("replace")?.let { replacements ->
+                        for (key in replacements.keys()) put(key, replacements.get(key))
+                    }
+                }
+            }
             assertThrows(IllegalArgumentException::class.java) {
                 ProvisioningBootstrapParser.parse(candidate.toString())
             }

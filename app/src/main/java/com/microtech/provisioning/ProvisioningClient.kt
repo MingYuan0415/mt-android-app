@@ -6,6 +6,7 @@ import com.microtech.provisioning.contract.v1.Capabilities
 import com.microtech.provisioning.contract.v1.DisconnectRequest
 import com.microtech.provisioning.contract.v1.FinishSessionRequest
 import com.microtech.provisioning.contract.v1.Feature
+import com.microtech.provisioning.contract.v1.FailureReason
 import com.microtech.provisioning.contract.v1.ForgetSavedRequest
 import com.microtech.provisioning.contract.v1.GetCapabilitiesRequest
 import com.microtech.provisioning.contract.v1.GetOperationRequest
@@ -13,6 +14,7 @@ import com.microtech.provisioning.contract.v1.GetScanResultsRequest
 import com.microtech.provisioning.contract.v1.GetSnapshotRequest
 import com.microtech.provisioning.contract.v1.OperationState
 import com.microtech.provisioning.contract.v1.OperationStatus
+import com.microtech.provisioning.contract.v1.OperationType
 import com.microtech.provisioning.contract.v1.ProvisioningRequest
 import com.microtech.provisioning.contract.v1.ProvisioningResponse
 import com.microtech.provisioning.contract.v1.ReconnectSavedRequest
@@ -224,7 +226,9 @@ class DefaultProvisioningClient(
         }
     }
 
-    override suspend fun startScan(): OperationStatus = acceptedOperation {
+    override suspend fun startScan(): OperationStatus = acceptedOperation(
+        OperationType.OPERATION_TYPE_SCAN,
+    ) {
         startScan = StartScanRequest.getDefaultInstance()
     }
 
@@ -243,7 +247,7 @@ class DefaultProvisioningClient(
     ): OperationStatus {
         return try {
             validateCredentials(ssid, security, password)
-            acceptedOperation {
+            acceptedOperation(OperationType.OPERATION_TYPE_SET_CREDENTIALS) {
                 setCredentials = SetCredentialsRequest.newBuilder()
                     .setCredentials(
                         WifiCredentials.newBuilder()
@@ -270,19 +274,27 @@ class DefaultProvisioningClient(
         }
     }
 
-    override suspend fun disconnectWifi(): OperationStatus = acceptedOperation {
+    override suspend fun disconnectWifi(): OperationStatus = acceptedOperation(
+        OperationType.OPERATION_TYPE_DISCONNECT,
+    ) {
         disconnect = DisconnectRequest.getDefaultInstance()
     }
 
-    override suspend fun reconnectSaved(): OperationStatus = acceptedOperation {
+    override suspend fun reconnectSaved(): OperationStatus = acceptedOperation(
+        OperationType.OPERATION_TYPE_RECONNECT_SAVED,
+    ) {
         reconnectSaved = ReconnectSavedRequest.getDefaultInstance()
     }
 
-    override suspend fun forgetSaved(): OperationStatus = acceptedOperation {
+    override suspend fun forgetSaved(): OperationStatus = acceptedOperation(
+        OperationType.OPERATION_TYPE_FORGET_SAVED,
+    ) {
         forgetSaved = ForgetSavedRequest.getDefaultInstance()
     }
 
-    override suspend fun setAutoConnect(enabled: Boolean): OperationStatus = acceptedOperation {
+    override suspend fun setAutoConnect(enabled: Boolean): OperationStatus = acceptedOperation(
+        OperationType.OPERATION_TYPE_SET_AUTO_CONNECT,
+    ) {
         setAutoConnect = SetAutoConnectRequest.newBuilder().setEnabled(enabled).build()
     }
 
@@ -407,7 +419,7 @@ class DefaultProvisioningClient(
                     throw error
                 }
             }
-            if (resumed != null && !isTerminal(resumed) && !notificationsActive) {
+            if (resumed != null && !isTerminal(resumed)) {
                 startPolling(operationId)
             }
         }
@@ -418,8 +430,8 @@ class DefaultProvisioningClient(
         val cipher = eventCipher ?: return
         notificationJob = scope.launch {
             transport.notifications.collect { frame ->
-                runCatching { cipher.decrypt(frame) }
-                    .onSuccess { decrypted ->
+                runCatching {
+                    cipher.decrypt(frame).also { decrypted ->
                         handleEvent(decrypted.event)
                         if (decrypted.sequenceGap) {
                             mutableEvents.emit(ClientEvent.SequenceGap(decrypted.sequence))
@@ -427,7 +439,7 @@ class DefaultProvisioningClient(
                                 .onFailure { mutableEvents.emit(ClientEvent.ProtocolError(it)) }
                         }
                     }
-                    .onFailure { mutableEvents.emit(ClientEvent.ProtocolError(it)) }
+                }.onFailure { mutableEvents.emit(ClientEvent.ProtocolError(it)) }
             }
         }
     }
@@ -509,24 +521,22 @@ class DefaultProvisioningClient(
     }
 
     private suspend fun acceptedOperation(
+        expectedType: OperationType,
         configure: ProvisioningRequest.Builder.() -> Unit,
     ): OperationStatus {
         val response = request(configure)
         val operation = response
             .requireBody(ProvisioningResponse.BodyCase.OPERATION_ACCEPTED)
             .operationAccepted.operation
-        if (operation.operationId == 0L ||
+            .requireContractValid()
+        if (operation.type != expectedType ||
             operation.state != OperationState.OPERATION_STATE_PENDING ||
-            operation.failure != com.microtech.provisioning.contract.v1.FailureReason.FAILURE_REASON_NONE
+            operation.failure != FailureReason.FAILURE_REASON_NONE
         ) {
             throw ProvisioningCompatibilityException.UnsupportedProtocol()
         }
         publishOperation(operation)
-        if (isTerminal(operation)) {
-            runCatching { getSnapshot() }
-        } else if (!notificationsActive) {
-            startPolling(operation.operationId)
-        }
+        startPolling(operation.operationId)
         return operation
     }
 
@@ -593,9 +603,9 @@ class DefaultProvisioningClient(
     }
 
     private suspend fun publishSnapshot(value: WifiSnapshot) {
+        val operation = value.lastOperation.requireContractValid(allowEmpty = true)
         snapshot = value
         val currentSession = sessionInfo
-        val operation = value.lastOperation
         trackOperation(operation)
         mutableState.value = if (
             currentSession != null && operation.operationId != 0L && !isTerminal(operation)
@@ -610,6 +620,7 @@ class DefaultProvisioningClient(
     }
 
     private suspend fun publishOperation(operation: OperationStatus) {
+        operation.requireContractValid()
         trackOperation(operation)
         val currentSession = sessionInfo
         if (currentSession != null && !isTerminal(operation)) {
@@ -671,11 +682,14 @@ class DefaultProvisioningClient(
     }
 
     private fun isTerminal(operation: OperationStatus): Boolean = when (operation.state) {
+        OperationState.OPERATION_STATE_PENDING,
+        OperationState.OPERATION_STATE_RUNNING,
+        -> false
         OperationState.OPERATION_STATE_SUCCEEDED,
         OperationState.OPERATION_STATE_FAILED,
         OperationState.OPERATION_STATE_CANCELED,
         -> true
-        else -> false
+        else -> throw ProvisioningCompatibilityException.UnsupportedProtocol()
     }
 
     private fun nextRequestId(): Long {
@@ -699,3 +713,48 @@ class DefaultProvisioningClient(
         val RECONNECT_DELAYS = longArrayOf(1_000L, 2_000L)
     }
 }
+
+internal fun OperationStatus.requireContractValid(
+    allowEmpty: Boolean = false,
+): OperationStatus {
+    if (operationId == 0L) {
+        if (allowEmpty && this == OperationStatus.getDefaultInstance()) return this
+        throw ProvisioningCompatibilityException.UnsupportedProtocol()
+    }
+
+    val knownType = when (type) {
+        OperationType.OPERATION_TYPE_SCAN,
+        OperationType.OPERATION_TYPE_SET_CREDENTIALS,
+        OperationType.OPERATION_TYPE_DISCONNECT,
+        OperationType.OPERATION_TYPE_RECONNECT_SAVED,
+        OperationType.OPERATION_TYPE_FORGET_SAVED,
+        OperationType.OPERATION_TYPE_SET_AUTO_CONNECT,
+        -> true
+        else -> false
+    }
+    val validFailure = when (state) {
+        OperationState.OPERATION_STATE_PENDING,
+        OperationState.OPERATION_STATE_RUNNING,
+        OperationState.OPERATION_STATE_SUCCEEDED,
+        -> failure == FailureReason.FAILURE_REASON_NONE
+        OperationState.OPERATION_STATE_CANCELED ->
+            failure == FailureReason.FAILURE_REASON_CANCELED
+        OperationState.OPERATION_STATE_FAILED -> failure in FAILED_OPERATION_REASONS
+        else -> false
+    }
+    if (!knownType || !validFailure) {
+        throw ProvisioningCompatibilityException.UnsupportedProtocol()
+    }
+    return this
+}
+
+private val FAILED_OPERATION_REASONS = setOf(
+    FailureReason.FAILURE_REASON_AUTHENTICATION,
+    FailureReason.FAILURE_REASON_AP_NOT_FOUND,
+    FailureReason.FAILURE_REASON_ASSOCIATION_TIMEOUT,
+    FailureReason.FAILURE_REASON_DHCP_TIMEOUT,
+    FailureReason.FAILURE_REASON_LINK_LOST,
+    FailureReason.FAILURE_REASON_RADIO_UNAVAILABLE,
+    FailureReason.FAILURE_REASON_STORAGE,
+    FailureReason.FAILURE_REASON_INTERNAL,
+)

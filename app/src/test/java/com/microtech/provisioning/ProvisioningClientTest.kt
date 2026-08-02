@@ -2,6 +2,8 @@ package com.microtech.provisioning
 
 import com.microtech.provisioning.contract.v1.OperationState
 import com.microtech.provisioning.contract.v1.OperationStatus
+import com.microtech.provisioning.contract.v1.OperationType
+import com.microtech.provisioning.contract.v1.FailureReason
 import com.microtech.provisioning.contract.v1.Feature
 import com.microtech.provisioning.contract.v1.WifiSecurity
 import com.microtech.provisioning.contract.v1.WifiState
@@ -13,6 +15,7 @@ import kotlinx.coroutines.test.runCurrent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -101,8 +104,11 @@ class ProvisioningClientTest {
 
     @Test
     fun resumesPollingAnActiveOperationAfterReconnect() = runTest {
+        val features = setOf(Feature.FEATURE_ENCRYPTED_EVENTS)
         val transport = FakeProvisioningTransport(
             FakeProvisioningScenario(
+                features = features,
+                negotiatedMtu = 185,
                 disconnectOnceDuringOperation = true,
                 operationStepDelayMs = 2_000,
             ),
@@ -112,6 +118,10 @@ class ProvisioningClientTest {
         val bootstrap = ProvisioningBootstrapParser.parse(ProvisioningBootstrapParserTest.VALID_QR)
 
         client.connect(bootstrap)
+        assertEquals(
+            EventDeliveryMode.ENCRYPTED_NOTIFICATIONS,
+            (client.state.value as ClientState.Ready).session.eventDeliveryMode,
+        )
         client.setCredentials(
             "MT-Test".toByteArray(),
             WifiSecurity.WIFI_SECURITY_PERSONAL,
@@ -124,6 +134,7 @@ class ProvisioningClientTest {
         runCurrent()
 
         assertEquals(2, transport.connectionAttempts)
+        assertEquals(1, transport.setCredentialsRequestCount)
         assertTrue(client.state.value is ClientState.OperationActive)
 
         advanceTimeBy(1_000)
@@ -242,6 +253,116 @@ class ProvisioningClientTest {
     }
 
     @Test
+    fun silentEncryptedNotificationsStillCompleteScanThroughPolling() = runTest {
+        val features = setOf(Feature.FEATURE_ENCRYPTED_EVENTS)
+        val transport = FakeProvisioningTransport(
+            FakeProvisioningScenario(
+                features = features,
+                negotiatedMtu = 185,
+                operationStepDelayMs = 0,
+            ),
+            backgroundScope,
+        )
+        val client = DefaultProvisioningClient(transport, backgroundScope)
+        val bootstrap = ProvisioningBootstrapParser.parse(ProvisioningBootstrapParserTest.VALID_QR)
+
+        client.connect(bootstrap)
+        val accepted = client.startScan()
+        runCurrent()
+        advanceTimeBy(500)
+        runCurrent()
+
+        val ready = client.state.value as ClientState.Ready
+        assertEquals(OperationState.OPERATION_STATE_SUCCEEDED, ready.snapshot.lastOperation.state)
+        assertEquals(accepted.operationId, ready.snapshot.lastOperation.operationId)
+        assertTrue(transport.snapshotRequestCount >= 2)
+        client.closeSession()
+    }
+
+    @Test
+    fun silentEncryptedNotificationsStillCompleteProvisioningThroughPolling() = runTest {
+        val transport = FakeProvisioningTransport(
+            FakeProvisioningScenario(
+                features = setOf(Feature.FEATURE_ENCRYPTED_EVENTS),
+                negotiatedMtu = 185,
+                operationStepDelayMs = 0,
+            ),
+            backgroundScope,
+        )
+        val client = DefaultProvisioningClient(transport, backgroundScope)
+        val bootstrap = ProvisioningBootstrapParser.parse(ProvisioningBootstrapParserTest.VALID_QR)
+
+        client.connect(bootstrap)
+        val accepted = client.setCredentials(
+            "MT-Test".toByteArray(),
+            WifiSecurity.WIFI_SECURITY_PERSONAL,
+            "password1".toByteArray(),
+        )
+        runCurrent()
+        advanceTimeBy(500)
+        runCurrent()
+
+        val ready = client.state.value as ClientState.Ready
+        assertEquals(OperationState.OPERATION_STATE_SUCCEEDED, ready.snapshot.lastOperation.state)
+        assertEquals(accepted.operationId, ready.snapshot.lastOperation.operationId)
+        assertEquals(WifiState.WIFI_STATE_CONNECTED, ready.snapshot.state)
+        assertEquals(1, transport.setCredentialsRequestCount)
+        assertTrue(transport.snapshotRequestCount >= 2)
+        client.closeSession()
+    }
+
+    @Test
+    fun cancelLeavesSnapshotFailureClear() = runTest {
+        val transport = FakeProvisioningTransport(
+            FakeProvisioningScenario(operationStepDelayMs = 10_000),
+            backgroundScope,
+        )
+        val client = DefaultProvisioningClient(transport, backgroundScope)
+        val bootstrap = ProvisioningBootstrapParser.parse(ProvisioningBootstrapParserTest.VALID_QR)
+
+        client.connect(bootstrap)
+        val accepted = client.startScan()
+        val canceled = client.cancelOperation(accepted.operationId)
+
+        assertEquals(OperationState.OPERATION_STATE_CANCELED, canceled.state)
+        assertEquals(FailureReason.FAILURE_REASON_CANCELED, canceled.failure)
+        assertEquals(FailureReason.FAILURE_REASON_NONE, client.getSnapshot().failure)
+        client.closeSession()
+    }
+
+    @Test
+    fun rejectsUnknownOrInconsistentOperationStatuses() {
+        val invalid = listOf(
+            validOperation().toBuilder()
+                .setState(OperationState.OPERATION_STATE_UNSPECIFIED)
+                .build(),
+            validOperation().toBuilder()
+                .setStateValue(99)
+                .build(),
+            validOperation().toBuilder()
+                .setType(OperationType.OPERATION_TYPE_UNSPECIFIED)
+                .build(),
+            validOperation().toBuilder()
+                .setTypeValue(99)
+                .build(),
+            validOperation().toBuilder()
+                .setState(OperationState.OPERATION_STATE_FAILED)
+                .setFailure(FailureReason.FAILURE_REASON_NONE)
+                .build(),
+            validOperation().toBuilder()
+                .setState(OperationState.OPERATION_STATE_CANCELED)
+                .setFailure(FailureReason.FAILURE_REASON_INTERNAL)
+                .build(),
+        )
+
+        invalid.forEach { operation ->
+            assertThrows(ProvisioningCompatibilityException.UnsupportedProtocol::class.java) {
+                operation.requireContractValid()
+            }
+        }
+    }
+
+    @Test
     fun clearsRejectedCredentialPassword() = runTest {
         val transport = FakeProvisioningTransport()
         val client = DefaultProvisioningClient(transport, backgroundScope)
@@ -271,4 +392,11 @@ class ProvisioningClientTest {
         runCurrent()
         return client.getOperation(accepted.operationId)
     }
+
+    private fun validOperation(): OperationStatus = OperationStatus.newBuilder()
+        .setOperationId(1)
+        .setType(OperationType.OPERATION_TYPE_SCAN)
+        .setState(OperationState.OPERATION_STATE_RUNNING)
+        .setFailure(FailureReason.FAILURE_REASON_NONE)
+        .build()
 }

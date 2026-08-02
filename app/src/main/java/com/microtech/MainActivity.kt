@@ -4,7 +4,10 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
@@ -29,6 +32,14 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val provisioningViewModel by viewModels<ProvisioningViewModel> {
         ProvisioningViewModelFactory(this)
+    }
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                updateHostEnvironment()
+            }
+        }
     }
 
     private val cameraPermissionLauncher = registerForActivityResult(
@@ -87,6 +98,21 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         updateHostEnvironment()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        ContextCompat.registerReceiver(
+            this,
+            bluetoothStateReceiver,
+            IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+    }
+
+    override fun onStop() {
+        unregisterReceiver(bluetoothStateReceiver)
+        super.onStop()
     }
 
     private fun updateHostEnvironment() {

@@ -1,6 +1,7 @@
 package com.microtech.ui.provisioning
 
 import com.microtech.provisioning.ProvisioningCompatibilityException
+import com.microtech.provisioning.ProvisioningConnectionException
 import com.microtech.provisioning.ProvisioningResponseException
 import com.microtech.provisioning.contract.v1.FailureReason
 import com.microtech.provisioning.contract.v1.ProvisioningResponse
@@ -36,8 +37,24 @@ class ProvisioningUiMapperTest {
             TimeoutException("raw timeout").toUiError().code,
         )
         assertEquals(
+            ProvisioningErrorCode.BLUETOOTH_PERMISSION,
+            ProvisioningConnectionException.PermissionDenied().toUiError().code,
+        )
+        assertEquals(
+            ProvisioningErrorCode.BLUETOOTH_DISABLED,
+            ProvisioningConnectionException.BluetoothDisabled().toUiError().code,
+        )
+        assertEquals(
+            ProvisioningErrorCode.DEVICE_NOT_FOUND,
+            ProvisioningConnectionException.DeviceNotFound().toUiError().code,
+        )
+        assertEquals(
             ProvisioningErrorCode.SECURITY_AUTHENTICATION,
-            SecurityException("raw security status").toUiError().code,
+            ProvisioningConnectionException.SecurityAuthentication().toUiError().code,
+        )
+        assertEquals(
+            ProvisioningErrorCode.BLUETOOTH_PERMISSION,
+            SecurityException("permission revoked").toUiError().code,
         )
         assertEquals(
             ProvisioningErrorCode.DEVICE_MISMATCH,

@@ -2,6 +2,7 @@ package com.microtech.ui.provisioning
 
 import com.microtech.provisioning.EventDeliveryMode
 import com.microtech.provisioning.ProvisioningCompatibilityException
+import com.microtech.provisioning.ProvisioningConnectionException
 import com.microtech.provisioning.ProvisioningResponseException
 import com.microtech.provisioning.SessionInfo
 import com.microtech.provisioning.contract.v1.FailureReason
@@ -70,6 +71,14 @@ internal fun OperationStatus.toUi(snapshot: WifiSnapshot): OperationUi = Operati
 )
 
 internal fun Throwable.toUiError(): UiError = when (this) {
+    is ProvisioningConnectionException.PermissionDenied ->
+        UiError(ProvisioningErrorCode.BLUETOOTH_PERMISSION)
+    is ProvisioningConnectionException.BluetoothDisabled ->
+        UiError(ProvisioningErrorCode.BLUETOOTH_DISABLED)
+    is ProvisioningConnectionException.DeviceNotFound ->
+        UiError(ProvisioningErrorCode.DEVICE_NOT_FOUND)
+    is ProvisioningConnectionException.SecurityAuthentication ->
+        UiError(ProvisioningErrorCode.SECURITY_AUTHENTICATION)
     is ProvisioningCompatibilityException.UnsupportedProtocol ->
         UiError(ProvisioningErrorCode.UNSUPPORTED_PROTOCOL, recoverable = false)
     is ProvisioningCompatibilityException.DeviceMismatch ->
@@ -91,7 +100,7 @@ internal fun Throwable.toUiError(): UiError = when (this) {
     }
     is TimeoutCancellationException -> UiError(ProvisioningErrorCode.CONNECTION_TIMEOUT)
     is TimeoutException -> UiError(ProvisioningErrorCode.CONNECTION_TIMEOUT)
-    is SecurityException -> UiError(ProvisioningErrorCode.SECURITY_AUTHENTICATION)
+    is SecurityException -> UiError(ProvisioningErrorCode.BLUETOOTH_PERMISSION)
     is IllegalArgumentException -> UiError(ProvisioningErrorCode.INVALID_CREDENTIALS)
     else -> UiError(ProvisioningErrorCode.INTERNAL)
 }
@@ -150,8 +159,11 @@ private fun OperationType.toUi(): OperationKindUi = when (this) {
 }
 
 private fun OperationState.toUi(): OperationStateUi = when (this) {
+    OperationState.OPERATION_STATE_PENDING,
+    OperationState.OPERATION_STATE_RUNNING,
+    -> OperationStateUi.RUNNING
     OperationState.OPERATION_STATE_SUCCEEDED -> OperationStateUi.SUCCEEDED
     OperationState.OPERATION_STATE_FAILED -> OperationStateUi.FAILED
     OperationState.OPERATION_STATE_CANCELED -> OperationStateUi.CANCELED
-    else -> OperationStateUi.RUNNING
+    else -> throw ProvisioningCompatibilityException.UnsupportedProtocol()
 }

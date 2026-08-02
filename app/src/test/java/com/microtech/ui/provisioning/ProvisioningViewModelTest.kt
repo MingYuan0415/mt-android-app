@@ -230,8 +230,128 @@ class ProvisioningViewModelTest {
         assertNull(viewModel.state.value.session)
     }
 
+    @Test
+    fun refreshesRevokedAndRestoredPermissionStates() = runTest {
+        val viewModel = ProvisioningViewModel(FakeClientFactory())
+
+        viewModel.initializePermissions(
+            cameraGranted = true,
+            bluetoothGranted = true,
+            bluetoothEnabled = true,
+        )
+        viewModel.initializePermissions(
+            cameraGranted = false,
+            bluetoothGranted = false,
+            bluetoothEnabled = false,
+        )
+
+        assertEquals(PermissionStatus.DENIED, viewModel.state.value.cameraPermission)
+        assertEquals(PermissionStatus.DENIED, viewModel.state.value.bluetoothPermission)
+
+        viewModel.onCameraPermissionResult(granted = false, permanentlyDenied = true)
+        viewModel.onBluetoothPermissionResult(
+            granted = false,
+            permanentlyDenied = true,
+            bluetoothEnabled = false,
+        )
+        viewModel.initializePermissions(
+            cameraGranted = false,
+            bluetoothGranted = false,
+            bluetoothEnabled = false,
+        )
+
+        assertEquals(PermissionStatus.PERMANENTLY_DENIED, viewModel.state.value.cameraPermission)
+        assertEquals(PermissionStatus.PERMANENTLY_DENIED, viewModel.state.value.bluetoothPermission)
+
+        viewModel.initializePermissions(
+            cameraGranted = true,
+            bluetoothGranted = true,
+            bluetoothEnabled = true,
+        )
+
+        assertEquals(PermissionStatus.GRANTED, viewModel.state.value.cameraPermission)
+        assertEquals(PermissionStatus.GRANTED, viewModel.state.value.bluetoothPermission)
+        assertNull(viewModel.state.value.error)
+    }
+
+    @Test
+    fun abortsRealSessionWhenBluetoothPermissionIsRevoked() = runTest {
+        val factory = FakeClientFactory()
+        val viewModel = ProvisioningViewModel(factory)
+        openRealNetworks(viewModel, factory)
+
+        viewModel.initializePermissions(
+            cameraGranted = true,
+            bluetoothGranted = false,
+            bluetoothEnabled = false,
+        )
+        advanceUntilIdle()
+
+        val state = viewModel.state.value
+        assertEquals(ProvisioningRoute.SCANNER, state.route)
+        assertEquals(PermissionStatus.DENIED, state.bluetoothPermission)
+        assertEquals(ProvisioningErrorCode.BLUETOOTH_PERMISSION, state.error?.code)
+        assertNull(state.session)
+        assertEquals(1, factory.latestTransport.finishSessionRequestCount)
+    }
+
+    @Test
+    fun abortsRealSessionWhenBluetoothIsDisabled() = runTest {
+        val factory = FakeClientFactory()
+        val viewModel = ProvisioningViewModel(factory)
+        openRealNetworks(viewModel, factory)
+
+        viewModel.initializePermissions(
+            cameraGranted = true,
+            bluetoothGranted = true,
+            bluetoothEnabled = false,
+        )
+        advanceUntilIdle()
+
+        val state = viewModel.state.value
+        assertEquals(ProvisioningRoute.SCANNER, state.route)
+        assertEquals(ProvisioningErrorCode.BLUETOOTH_DISABLED, state.error?.code)
+        assertNull(state.session)
+        assertEquals(1, factory.latestTransport.finishSessionRequestCount)
+    }
+
+    @Test
+    fun cameraRevocationDoesNotInterruptActiveBleSession() = runTest {
+        val factory = FakeClientFactory()
+        val viewModel = ProvisioningViewModel(factory)
+        openRealNetworks(viewModel, factory)
+
+        viewModel.initializePermissions(
+            cameraGranted = false,
+            bluetoothGranted = true,
+            bluetoothEnabled = true,
+        )
+
+        assertEquals(ProvisioningRoute.NETWORKS, viewModel.state.value.route)
+        assertEquals(PermissionStatus.DENIED, viewModel.state.value.cameraPermission)
+        assertNotNull(viewModel.state.value.session)
+        assertEquals(0, factory.latestTransport.finishSessionRequestCount)
+
+        viewModel.returnToScanner()
+        advanceUntilIdle()
+    }
+
     private fun TestScope.openNetworks(viewModel: ProvisioningViewModel) {
         viewModel.startDemo(DemoScenario.SUCCESS)
+        advanceUntilIdle()
+        assertEquals(ProvisioningRoute.NETWORKS, viewModel.state.value.route)
+    }
+
+    private fun TestScope.openRealNetworks(
+        viewModel: ProvisioningViewModel,
+        factory: FakeClientFactory,
+    ) {
+        viewModel.initializePermissions(
+            cameraGranted = true,
+            bluetoothGranted = true,
+            bluetoothEnabled = true,
+        )
+        viewModel.onBootstrapDetected(factory.createDemoBootstrap())
         advanceUntilIdle()
         assertEquals(ProvisioningRoute.NETWORKS, viewModel.state.value.route)
     }

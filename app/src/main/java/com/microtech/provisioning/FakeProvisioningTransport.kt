@@ -28,7 +28,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import java.util.concurrent.TimeoutException
 
 enum class FakeConnectionFailure {
     NONE,
@@ -90,6 +89,8 @@ class FakeProvisioningTransport(
         private set
     var finishSessionRequestCount: Int = 0
         private set
+    var setCredentialsRequestCount: Int = 0
+        private set
 
     override val connectionState = mutableConnection.asStateFlow()
     override val notifications = mutableNotifications.asSharedFlow()
@@ -100,7 +101,7 @@ class FakeProvisioningTransport(
         delay(scenario.connectionStepDelayMs)
         if (scenario.connectionFailure == FakeConnectionFailure.SCAN_TIMEOUT) {
             mutableConnection.value = TransportConnectionState.DISCONNECTED
-            throw TimeoutException("BLE scan timed out")
+            throw ProvisioningConnectionException.DeviceNotFound()
         }
         mutableConnection.value = TransportConnectionState.CONNECTING
         delay(scenario.connectionStepDelayMs)
@@ -110,7 +111,7 @@ class FakeProvisioningTransport(
         delay(scenario.connectionStepDelayMs)
         if (scenario.connectionFailure == FakeConnectionFailure.SECURITY) {
             mutableConnection.value = TransportConnectionState.DISCONNECTED
-            throw SecurityException("Security 2 authentication failed")
+            throw ProvisioningConnectionException.SecurityAuthentication()
         }
         mutableConnection.value = TransportConnectionState.CONNECTED
         cccdEnabled = false
@@ -147,7 +148,10 @@ class FakeProvisioningTransport(
                 ProvisioningRequest.BodyCase.GET_OPERATION -> getOperation(message)
                 ProvisioningRequest.BodyCase.START_SCAN -> startScan(message)
                 ProvisioningRequest.BodyCase.GET_SCAN_RESULTS -> getScanResults(message)
-                ProvisioningRequest.BodyCase.SET_CREDENTIALS -> setCredentials(message)
+                ProvisioningRequest.BodyCase.SET_CREDENTIALS -> {
+                    setCredentialsRequestCount++
+                    setCredentials(message)
+                }
                 ProvisioningRequest.BodyCase.CANCEL_OPERATION -> cancelOperation(message)
                 ProvisioningRequest.BodyCase.DISCONNECT -> disconnectWifi(message)
                 ProvisioningRequest.BodyCase.RECONNECT_SAVED -> reconnectSaved(message)
@@ -374,7 +378,7 @@ class FakeProvisioningTransport(
         snapshot = snapshot.toBuilder()
             .setGeneration(++generation)
             .setState(WifiState.WIFI_STATE_IDLE)
-            .setFailure(FailureReason.FAILURE_REASON_CANCELED)
+            .setFailure(FailureReason.FAILURE_REASON_NONE)
             .setLastOperation(terminalOperation)
             .build()
         return response(request).setOperation(terminalOperation)
@@ -486,6 +490,13 @@ class FakeProvisioningTransport(
     ): ProvisioningResponse.Builder = ProvisioningResponse.newBuilder()
         .setRequestId(request.requestId)
         .setCode(code)
+        .setFailure(
+            if (code == ResponseCode.RESPONSE_CODE_RADIO_UNAVAILABLE) {
+                FailureReason.FAILURE_REASON_RADIO_UNAVAILABLE
+            } else {
+                FailureReason.FAILURE_REASON_NONE
+            },
+        )
 
     private fun accepted(
         request: ProvisioningRequest,

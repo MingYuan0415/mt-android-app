@@ -59,22 +59,29 @@ class ProvisioningViewModel(
     ) {
         mutableState.update {
             it.copy(
-                cameraPermission = if (cameraGranted) {
-                    PermissionStatus.GRANTED
-                } else if (it.cameraPermission == PermissionStatus.UNKNOWN) {
-                    PermissionStatus.DENIED
-                } else {
-                    it.cameraPermission
-                },
-                bluetoothPermission = if (bluetoothGranted) {
-                    PermissionStatus.GRANTED
-                } else if (it.bluetoothPermission == PermissionStatus.UNKNOWN) {
-                    PermissionStatus.DENIED
-                } else {
-                    it.bluetoothPermission
-                },
+                cameraPermission = refreshPermissionStatus(it.cameraPermission, cameraGranted),
+                bluetoothPermission = refreshPermissionStatus(
+                    it.bluetoothPermission,
+                    bluetoothGranted,
+                ),
                 bluetoothEnabled = bluetoothEnabled,
+                error = it.error?.takeUnless { error ->
+                    (error.code == ProvisioningErrorCode.CAMERA_PERMISSION && cameraGranted) ||
+                        (error.code == ProvisioningErrorCode.BLUETOOTH_PERMISSION &&
+                            bluetoothGranted) ||
+                        (error.code == ProvisioningErrorCode.BLUETOOTH_DISABLED &&
+                            bluetoothEnabled)
+                },
             )
+        }
+        val realSessionActive = client != null && !mutableState.value.demoMode
+        if (realSessionActive && !bluetoothGranted) {
+            finishSession(error = UiError(ProvisioningErrorCode.BLUETOOTH_PERMISSION))
+            return
+        }
+        if (realSessionActive && !bluetoothEnabled) {
+            finishSession(error = UiError(ProvisioningErrorCode.BLUETOOTH_DISABLED))
+            return
         }
         if (bootstrap != null && mutableState.value.route == ProvisioningRoute.SCANNER &&
             bluetoothGranted && bluetoothEnabled
@@ -702,7 +709,10 @@ class ProvisioningViewModel(
         }
     }
 
-    private fun finishSession(message: UiMessage? = null) {
+    private fun finishSession(
+        message: UiMessage? = null,
+        error: UiError? = null,
+    ) {
         val activeClient = client
         val activeBootstrap = bootstrap
         clientStateJob?.cancel()
@@ -721,6 +731,7 @@ class ProvisioningViewModel(
             bluetoothPermission = permissionState.bluetoothPermission,
             bluetoothEnabled = permissionState.bluetoothEnabled,
             message = message,
+            error = error,
         )
         viewModelScope.launch {
             runCatching { activeClient?.closeSession() }
@@ -744,11 +755,24 @@ class ProvisioningViewModel(
     }
 
     private fun isTerminal(operation: OperationStatus): Boolean = when (operation.state) {
+        OperationState.OPERATION_STATE_PENDING,
+        OperationState.OPERATION_STATE_RUNNING,
+        -> false
         OperationState.OPERATION_STATE_SUCCEEDED,
         OperationState.OPERATION_STATE_FAILED,
         OperationState.OPERATION_STATE_CANCELED,
         -> true
-        else -> false
+        else -> throw com.microtech.provisioning.ProvisioningCompatibilityException
+            .UnsupportedProtocol()
+    }
+
+    private fun refreshPermissionStatus(
+        current: PermissionStatus,
+        granted: Boolean,
+    ): PermissionStatus = when {
+        granted -> PermissionStatus.GRANTED
+        current == PermissionStatus.PERMANENTLY_DENIED -> PermissionStatus.PERMANENTLY_DENIED
+        else -> PermissionStatus.DENIED
     }
 
     private fun OperationType.successMessage(): UiMessage? = when (this) {

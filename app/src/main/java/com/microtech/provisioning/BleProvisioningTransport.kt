@@ -20,6 +20,7 @@ import android.content.pm.PackageManager
 import android.os.ParcelUuid
 import androidx.annotation.RequiresPermission
 import com.espressif.provisioning.security.Security2
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -30,6 +31,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.charset.StandardCharsets
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -70,7 +72,7 @@ class BleProvisioningTransport(context: Context) : ProvisioningTransport {
         try {
             val adapter = bluetoothManager.adapter
                 ?: throw IllegalStateException("Bluetooth is not supported")
-            check(adapter.isEnabled) { "Bluetooth is disabled" }
+            if (!adapter.isEnabled) throw ProvisioningConnectionException.BluetoothDisabled()
 
             mutableConnectionState.value = TransportConnectionState.SCANNING
             val device = scanForDevice(adapter, bootstrap)
@@ -92,7 +94,11 @@ class BleProvisioningTransport(context: Context) : ProvisioningTransport {
             )
         } catch (error: Throwable) {
             disconnectInternal()
-            throw error
+            throw if (error is SecurityException) {
+                ProvisioningConnectionException.PermissionDenied(error)
+            } else {
+                error
+            }
         }
     }
 
@@ -165,8 +171,8 @@ class BleProvisioningTransport(context: Context) : ProvisioningTransport {
     private suspend fun scanForDevice(
         adapter: BluetoothAdapter,
         bootstrap: ProvisioningBootstrap,
-    ): BluetoothDevice = withTimeout(SCAN_TIMEOUT_MS) {
-        suspendCancellableCoroutine { continuation ->
+    ): BluetoothDevice = withTimeoutOrNull(SCAN_TIMEOUT_MS) {
+        suspendCancellableCoroutine<BluetoothDevice> { continuation ->
             val scanner = adapter.bluetoothLeScanner
                 ?: run {
                     continuation.resumeWithException(IllegalStateException("BLE scanner is unavailable"))
@@ -174,14 +180,14 @@ class BleProvisioningTransport(context: Context) : ProvisioningTransport {
                 }
             val callback = object : ScanCallback() {
                 override fun onScanResult(callbackType: Int, result: ScanResult) {
-                    if (result.device.name == bootstrap.deviceName) {
-                        scanner.stopScan(this)
-                        if (continuation.isActive) continuation.resume(result.device)
-                    }
+                    if (!continuation.isActive) return
+                    runCatching { scanner.stopScan(this) }
+                    continuation.resume(result.device)
                 }
 
                 override fun onScanFailed(errorCode: Int) {
                     if (continuation.isActive) {
+                        runCatching { scanner.stopScan(this) }
                         continuation.resumeWithException(
                             IllegalStateException("BLE scan failed with code $errorCode"),
                         )
@@ -196,19 +202,18 @@ class BleProvisioningTransport(context: Context) : ProvisioningTransport {
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .build()
             scanner.startScan(listOf(filter), settings, callback)
-            continuation.invokeOnCancellation { scanner.stopScan(callback) }
+            continuation.invokeOnCancellation { runCatching { scanner.stopScan(callback) } }
         }
-    }
+    } ?: throw ProvisioningConnectionException.DeviceNotFound()
 
     private fun requireBluetoothPermissions() {
-        check(
-            appContext.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) ==
-                PackageManager.PERMISSION_GRANTED,
-        ) { "Bluetooth scan permission is required" }
-        check(
-            appContext.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
-                PackageManager.PERMISSION_GRANTED,
-        ) { "Bluetooth connect permission is required" }
+        if (appContext.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) !=
+            PackageManager.PERMISSION_GRANTED ||
+            appContext.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            throw ProvisioningConnectionException.PermissionDenied()
+        }
     }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
@@ -293,9 +298,16 @@ class BleProvisioningTransport(context: Context) : ProvisioningTransport {
         val candidate = Security2(bootstrap.username, password, SECURITY_PATCH_VERSION)
         var response: ByteArray? = null
         while (true) {
-            val request = candidate.getNextRequestInSession(response)
-            response?.fill(0)
+            val previousResponse = response
             response = null
+            val request = try {
+                candidate.getNextRequestInSession(previousResponse)
+            } catch (error: Throwable) {
+                if (error is CancellationException) throw error
+                throw ProvisioningConnectionException.SecurityAuthentication(error)
+            } finally {
+                previousResponse?.fill(0)
+            }
             if (request == null) break
             response = try {
                 operationMutex.withLock {
@@ -357,9 +369,10 @@ class BleProvisioningTransport(context: Context) : ProvisioningTransport {
         businessCharacteristic = null
         eventsCharacteristic = null
         negotiatedMtu = DEFAULT_ATT_MTU
-        activeGatt?.disconnect()
-        activeGatt?.close()
+        val gatt = activeGatt
         activeGatt = null
+        runCatching { gatt?.disconnect() }
+        runCatching { gatt?.close() }
         mutableConnectionState.value = TransportConnectionState.DISCONNECTED
     }
 

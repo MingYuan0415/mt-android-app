@@ -37,7 +37,7 @@ class CameraXProvisioningQrAnalyzer(
             try {
                 onDetected(decoder.decode(image))
             } catch (error: Throwable) {
-                if (!closed.get()) onError(error)
+                if (!closed.get() && error !is NoQrCodeFoundException) onError(error)
             } finally {
                 analyzing.set(false)
                 imageProxy.close()

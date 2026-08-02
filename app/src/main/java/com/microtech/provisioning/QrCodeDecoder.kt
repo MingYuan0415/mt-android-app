@@ -8,6 +8,10 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+class NoQrCodeFoundException : IllegalArgumentException("No QR code found")
+class InvalidProvisioningQrException(cause: Throwable) :
+    IllegalArgumentException("Invalid provisioning QR code", cause)
+
 class QrCodeDecoder(
     private val scanner: BarcodeScanner = BarcodeScanning.getClient(),
 ) : AutoCloseable {
@@ -19,13 +23,13 @@ class QrCodeDecoder(
                         it.format == Barcode.FORMAT_QR_CODE && it.rawValue != null
                     }?.rawValue
                     if (value == null) {
-                        continuation.resumeWithException(
-                            IllegalArgumentException("No provisioning QR code found"),
-                        )
+                        continuation.resumeWithException(NoQrCodeFoundException())
                     } else {
                         runCatching { ProvisioningBootstrapParser.parse(value) }
                             .onSuccess(continuation::resume)
-                            .onFailure(continuation::resumeWithException)
+                            .onFailure {
+                                continuation.resumeWithException(InvalidProvisioningQrException(it))
+                            }
                     }
                 }
                 .addOnFailureListener(continuation::resumeWithException)

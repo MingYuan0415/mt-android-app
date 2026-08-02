@@ -7,6 +7,7 @@ enum class TransportConnectionState {
     DISCONNECTED,
     SCANNING,
     CONNECTING,
+    NEGOTIATING,
     AUTHENTICATING,
     CONNECTED,
 }

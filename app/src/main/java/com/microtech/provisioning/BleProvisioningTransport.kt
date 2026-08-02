@@ -75,6 +75,7 @@ class BleProvisioningTransport(context: Context) : ProvisioningTransport {
             val device = scanForDevice(adapter, bootstrap)
             mutableConnectionState.value = TransportConnectionState.CONNECTING
             val gatt = connectGatt(device)
+            mutableConnectionState.value = TransportConnectionState.NEGOTIATING
             negotiateMtu(gatt)
             discoverService(gatt)
             bindCharacteristics(gatt)

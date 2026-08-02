@@ -1,11 +1,13 @@
 package com.microtech.provisioning
 
 import com.microtech.provisioning.contract.v1.OperationState
+import com.microtech.provisioning.contract.v1.OperationStatus
 import com.microtech.provisioning.contract.v1.WifiSecurity
 import com.microtech.provisioning.contract.v1.WifiState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -16,32 +18,35 @@ import org.junit.Test
 class ProvisioningClientTest {
     @Test
     fun completesProvisioningAndManagementFlow() = runTest {
-        val transport = FakeProvisioningTransport()
-        val client = DefaultProvisioningClient(transport)
+        val transport = FakeProvisioningTransport(parentScope = backgroundScope)
+        val client = DefaultProvisioningClient(transport, backgroundScope)
         val bootstrap = ProvisioningBootstrapParser.parse(ProvisioningBootstrapParserTest.VALID_QR)
 
         client.connect(bootstrap)
-        assertTrue(client.state.value is ClientState.Ready)
+        val ready = client.state.value as ClientState.Ready
+        assertEquals(EventDeliveryMode.POLLING, ready.session.eventDeliveryMode)
 
         val password = "password1".toByteArray()
-        val provision = client.setCredentials(
+        val provisionAccepted = client.setCredentials(
             "MT-Test".toByteArray(),
             WifiSecurity.WIFI_SECURITY_PERSONAL,
             password,
         )
-        assertEquals(OperationState.OPERATION_STATE_SUCCEEDED, provision.state)
+        assertEquals(OperationState.OPERATION_STATE_RUNNING, provisionAccepted.state)
         assertTrue(password.all { it == 0.toByte() })
+        val provision = awaitTerminal(client, provisionAccepted)
+        assertEquals(OperationState.OPERATION_STATE_SUCCEEDED, provision.state)
         assertEquals(WifiState.WIFI_STATE_CONNECTED, client.getSnapshot().state)
 
-        val disconnected = client.disconnectWifi()
+        val disconnected = awaitTerminal(client, client.disconnectWifi())
         assertEquals(OperationState.OPERATION_STATE_SUCCEEDED, disconnected.state)
         assertTrue(client.getSnapshot().manualHold)
 
-        client.setAutoConnect(false)
+        awaitTerminal(client, client.setAutoConnect(false))
         assertFalse(client.getSnapshot().autoConnect)
-        client.reconnectSaved()
+        awaitTerminal(client, client.reconnectSaved())
         assertFalse(client.getSnapshot().manualHold)
-        client.forgetSaved()
+        awaitTerminal(client, client.forgetSaved())
         assertFalse(client.getSnapshot().savedProfile)
         client.closeSession()
         assertEquals(ClientState.Disconnected, client.state.value)
@@ -54,19 +59,24 @@ class ProvisioningClientTest {
                 credentialFailure = com.microtech.provisioning.contract.v1.FailureReason
                     .FAILURE_REASON_STORAGE,
             ),
+            backgroundScope,
         )
-        val client = DefaultProvisioningClient(transport)
+        val client = DefaultProvisioningClient(transport, backgroundScope)
         val bootstrap = ProvisioningBootstrapParser.parse(ProvisioningBootstrapParserTest.VALID_QR)
         client.connect(bootstrap)
-        val result = client.setCredentials(
-            "MT-Test".toByteArray(),
-            WifiSecurity.WIFI_SECURITY_PERSONAL,
-            "password1".toByteArray(),
+        val result = awaitTerminal(
+            client,
+            client.setCredentials(
+                "MT-Test".toByteArray(),
+                WifiSecurity.WIFI_SECURITY_PERSONAL,
+                "password1".toByteArray(),
+            ),
         )
         assertEquals(OperationState.OPERATION_STATE_FAILED, result.state)
         val snapshot = client.getSnapshot()
         assertTrue(snapshot.hasIpv4)
         assertFalse(snapshot.profilePersisted)
+        assertEquals("MT-Test", snapshot.ssid.toStringUtf8())
         client.closeSession()
     }
 
@@ -89,6 +99,50 @@ class ProvisioningClientTest {
     }
 
     @Test
+    fun resumesPollingAnActiveOperationAfterReconnect() = runTest {
+        val transport = FakeProvisioningTransport(
+            FakeProvisioningScenario(
+                disconnectOnceDuringOperation = true,
+                operationStepDelayMs = 2_000,
+            ),
+            backgroundScope,
+        )
+        val client = DefaultProvisioningClient(transport, backgroundScope)
+        val bootstrap = ProvisioningBootstrapParser.parse(ProvisioningBootstrapParserTest.VALID_QR)
+
+        client.connect(bootstrap)
+        client.setCredentials(
+            "MT-Test".toByteArray(),
+            WifiSecurity.WIFI_SECURITY_PERSONAL,
+            "password1".toByteArray(),
+        )
+        runCurrent()
+        advanceTimeBy(2_000)
+        runCurrent()
+        advanceTimeBy(1_000)
+        runCurrent()
+
+        assertEquals(2, transport.connectionAttempts)
+        assertTrue(client.state.value is ClientState.OperationActive)
+
+        advanceTimeBy(1_000)
+        runCurrent()
+        val persisting = client.state.value as ClientState.OperationActive
+        assertEquals(WifiState.WIFI_STATE_CONNECTED, persisting.snapshot.state)
+        assertEquals(OperationState.OPERATION_STATE_RUNNING, persisting.operation.state)
+
+        advanceTimeBy(2_000)
+        runCurrent()
+        val ready = client.state.value as ClientState.Ready
+        assertEquals(WifiState.WIFI_STATE_CONNECTED, ready.snapshot.state)
+        assertEquals(
+            OperationState.OPERATION_STATE_SUCCEEDED,
+            ready.snapshot.lastOperation.state,
+        )
+        client.closeSession()
+    }
+
+    @Test
     fun clearsRejectedCredentialPassword() = runTest {
         val transport = FakeProvisioningTransport()
         val client = DefaultProvisioningClient(transport, backgroundScope)
@@ -106,5 +160,16 @@ class ProvisioningClientTest {
         assertTrue(error is IllegalArgumentException)
         assertTrue(password.all { it == 0.toByte() })
         client.closeSession()
+    }
+
+    private suspend fun TestScope.awaitTerminal(
+        client: ProvisioningClient,
+        accepted: OperationStatus,
+    ): OperationStatus {
+        assertEquals(OperationState.OPERATION_STATE_RUNNING, accepted.state)
+        runCurrent()
+        advanceTimeBy(500)
+        runCurrent()
+        return client.getOperation(accepted.operationId)
     }
 }

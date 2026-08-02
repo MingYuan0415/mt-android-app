@@ -5,6 +5,7 @@ import com.microtech.provisioning.contract.v1.CancelOperationRequest
 import com.microtech.provisioning.contract.v1.Capabilities
 import com.microtech.provisioning.contract.v1.DisconnectRequest
 import com.microtech.provisioning.contract.v1.FinishSessionRequest
+import com.microtech.provisioning.contract.v1.Feature
 import com.microtech.provisioning.contract.v1.ForgetSavedRequest
 import com.microtech.provisioning.contract.v1.GetCapabilitiesRequest
 import com.microtech.provisioning.contract.v1.GetOperationRequest
@@ -36,7 +37,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -45,15 +45,38 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import com.microtech.provisioning.contract.v1.ProvisioningEvent as WireProvisioningEvent
 
+enum class ConnectionStage {
+    PREPARING,
+    SCANNING,
+    CONNECTING,
+    NEGOTIATING,
+    AUTHENTICATING,
+    SYNCING,
+}
+
+enum class EventDeliveryMode {
+    ENCRYPTED_NOTIFICATIONS,
+    POLLING,
+}
+
+data class SessionInfo(
+    val capabilities: Capabilities,
+    val negotiatedMtu: Int,
+    val eventDeliveryMode: EventDeliveryMode,
+)
+
 sealed interface ClientState {
     data object Disconnected : ClientState
-    data class Connecting(val reconnectAttempt: Int = 0) : ClientState
+    data class Connecting(
+        val stage: ConnectionStage,
+        val reconnectAttempt: Int = 0,
+    ) : ClientState
     data class Ready(
-        val capabilities: Capabilities,
+        val session: SessionInfo,
         val snapshot: WifiSnapshot,
     ) : ClientState
     data class OperationActive(
-        val capabilities: Capabilities,
+        val session: SessionInfo,
         val snapshot: WifiSnapshot,
         val operation: OperationStatus,
     ) : ClientState
@@ -72,7 +95,14 @@ sealed interface ClientEvent {
 class ProvisioningResponseException(
     val code: ResponseCode,
     response: ProvisioningResponse,
-) : Exception("Provisioning request failed: $code (${response.failure})")
+) : Exception("Provisioning request failed: $code (${response.failure})") {
+    val failure = response.failure
+}
+
+sealed class ProvisioningCompatibilityException(message: String) : IllegalStateException(message) {
+    class UnsupportedProtocol : ProvisioningCompatibilityException("Unsupported protocol version")
+    class DeviceMismatch : ProvisioningCompatibilityException("Device identity does not match")
+}
 
 interface ProvisioningClient {
     val state: StateFlow<ClientState>
@@ -114,24 +144,33 @@ class DefaultProvisioningClient(
 
     private var bootstrap: ProvisioningBootstrap? = null
     private var capabilities: Capabilities? = null
+    private var sessionInfo: SessionInfo? = null
     private var snapshot: WifiSnapshot = WifiSnapshot.getDefaultInstance()
     private var eventCipher: EventCipher? = null
     private var notificationsActive = false
     private var notificationJob: Job? = null
     private var pollingJob: Job? = null
-    private var connectionJob: Job? = null
+    private var transportStateJob: Job? = null
+    private var reconnectJob: Job? = null
     private var closing = false
     private var sessionReady = false
+    private var reconnectAttempt = 0
+
+    init {
+        startTransportObserver()
+    }
 
     override suspend fun connect(bootstrap: ProvisioningBootstrap) = sessionMutex.withLock {
         closing = false
         sessionReady = false
+        reconnectAttempt = 0
         this.bootstrap?.takeIf { it !== bootstrap }?.close()
         this.bootstrap = bootstrap
-        mutableState.value = ClientState.Connecting()
+        sessionInfo = null
+        capabilities = null
+        mutableState.value = ClientState.Connecting(ConnectionStage.PREPARING)
         try {
             establishSession(bootstrap)
-            startConnectionMonitor()
         } catch (error: Throwable) {
             clearEventSubscription()
             runCatching { transport.disconnect() }
@@ -235,7 +274,7 @@ class DefaultProvisioningClient(
         sessionReady = false
         pollingJob?.cancel()
         notificationJob?.cancel()
-        connectionJob?.cancel()
+        reconnectJob?.cancel()
         if (transport.connectionState.value == TransportConnectionState.CONNECTED) {
             runCatching {
                 request { finishSession = FinishSessionRequest.getDefaultInstance() }
@@ -246,6 +285,7 @@ class DefaultProvisioningClient(
         bootstrap?.close()
         bootstrap = null
         capabilities = null
+        sessionInfo = null
         snapshot = WifiSnapshot.getDefaultInstance()
         mutableState.value = ClientState.Disconnected
         lifecycleJob.cancel()
@@ -253,44 +293,77 @@ class DefaultProvisioningClient(
 
     private suspend fun establishSession(bootstrap: ProvisioningBootstrap) {
         transport.connect(bootstrap)
+        mutableState.value = ClientState.Connecting(
+            ConnectionStage.SYNCING,
+            reconnectAttempt,
+        )
         val discovered = getCapabilities()
-        check(discovered.protocolVersion.major == ProvisioningConstants.PROTOCOL_MAJOR) {
-            "Device protocol major is not supported"
+        if (discovered.protocolVersion.major != ProvisioningConstants.PROTOCOL_MAJOR) {
+            throw ProvisioningCompatibilityException.UnsupportedProtocol()
         }
-        check(discovered.deviceId == bootstrap.deviceId) {
-            "Connected device does not match the QR code"
+        if (discovered.deviceId != bootstrap.deviceId) {
+            throw ProvisioningCompatibilityException.DeviceMismatch()
         }
 
         capabilities = discovered
-        val cccdEnabled = transport.enableNotifications()
-        val subscription = request {
-            subscribeEvents = SubscribeEventsRequest.newBuilder()
-                .setNegotiatedMtu(transport.negotiatedMtu)
-                .build()
-        }.requireBody(ProvisioningResponse.BodyCase.EVENT_SUBSCRIPTION).eventSubscription
-
         eventCipher?.close()
-        notificationsActive = cccdEnabled && subscription.notificationsEnabled
-        eventCipher = if (notificationsActive) {
-            val key = subscription.eventKey.toByteArray()
-            val prefix = subscription.noncePrefix.toByteArray()
-            try {
-                EventCipher(
-                    key,
-                    prefix,
-                    subscription.subscriptionId,
-                    subscription.sequenceBaseline,
-                )
-            } finally {
-                key.fill(0)
-                prefix.fill(0)
+        eventCipher = null
+        notificationsActive = false
+
+        val eventFeature = discovered.featuresList.contains(Feature.FEATURE_ENCRYPTED_EVENTS)
+        val minimumEventMtu = maxOf(
+            ProvisioningConstants.MINIMUM_EVENT_MTU,
+            discovered.minimumEventMtu.toInt(),
+        )
+        var initialSnapshot: WifiSnapshot? = null
+        if (eventFeature && transport.negotiatedMtu >= minimumEventMtu) {
+            val cccdEnabled = transport.enableNotifications()
+            if (cccdEnabled) {
+                val subscription = request {
+                    subscribeEvents = SubscribeEventsRequest.newBuilder()
+                        .setNegotiatedMtu(transport.negotiatedMtu)
+                        .build()
+                }.requireBody(ProvisioningResponse.BodyCase.EVENT_SUBSCRIPTION).eventSubscription
+                notificationsActive = subscription.notificationsEnabled
+                initialSnapshot = subscription.snapshot
+                if (notificationsActive) {
+                    val key = subscription.eventKey.toByteArray()
+                    val prefix = subscription.noncePrefix.toByteArray()
+                    try {
+                        eventCipher = EventCipher(
+                            key,
+                            prefix,
+                            subscription.subscriptionId,
+                            subscription.sequenceBaseline,
+                        )
+                    } finally {
+                        key.fill(0)
+                        prefix.fill(0)
+                    }
+                }
             }
-        } else {
-            null
         }
-        publishSnapshot(subscription.snapshot)
+
+        val deliveryMode = if (notificationsActive) {
+            EventDeliveryMode.ENCRYPTED_NOTIFICATIONS
+        } else {
+            EventDeliveryMode.POLLING
+        }
+        sessionInfo = SessionInfo(discovered, transport.negotiatedMtu, deliveryMode)
+        if (initialSnapshot == null) {
+            initialSnapshot = request {
+                getSnapshot = GetSnapshotRequest.getDefaultInstance()
+            }.requireBody(ProvisioningResponse.BodyCase.SNAPSHOT).snapshot
+        }
+        publishSnapshot(initialSnapshot)
         sessionReady = true
         startNotificationCollector()
+        val resumedOperation = initialSnapshot.lastOperation
+        if (!notificationsActive && resumedOperation.operationId != 0L &&
+            !isTerminal(resumedOperation)
+        ) {
+            startPolling(resumedOperation.operationId)
+        }
     }
 
     private fun startNotificationCollector() {
@@ -315,7 +388,10 @@ class DefaultProvisioningClient(
     private suspend fun handleEvent(event: WireProvisioningEvent) {
         when (event.bodyCase) {
             WireProvisioningEvent.BodyCase.SNAPSHOT -> publishSnapshot(event.snapshot)
-            WireProvisioningEvent.BodyCase.OPERATION -> publishOperation(event.operation)
+            WireProvisioningEvent.BodyCase.OPERATION -> {
+                publishOperation(event.operation)
+                if (isTerminal(event.operation)) runCatching { getSnapshot() }
+            }
             WireProvisioningEvent.BodyCase.SCAN_CHANGED ->
                 mutableEvents.emit(ClientEvent.ScanChanged(event.scanChanged.generation))
             WireProvisioningEvent.BodyCase.SESSION ->
@@ -326,17 +402,22 @@ class DefaultProvisioningClient(
         }
     }
 
-    private fun startConnectionMonitor() {
-        connectionJob?.cancel()
-        connectionJob = scope.launch {
-            transport.connectionState.drop(1).collect { connection ->
-                if (
-                    connection == TransportConnectionState.DISCONNECTED &&
-                    sessionReady && !closing && reconnecting.compareAndSet(false, true)
-                ) {
-                    sessionReady = false
-                    clearEventSubscription()
-                    reconnect()
+    private fun startTransportObserver() {
+        transportStateJob?.cancel()
+        transportStateJob = scope.launch {
+            transport.connectionState.collect { connection ->
+                if (connection == TransportConnectionState.DISCONNECTED) {
+                    if (sessionReady && !closing && reconnecting.compareAndSet(false, true)) {
+                        sessionReady = false
+                        clearEventSubscription()
+                        reconnectJob?.cancel()
+                        reconnectJob = scope.launch { reconnect() }
+                    }
+                } else if (!sessionReady && !closing) {
+                    mutableState.value = ClientState.Connecting(
+                        connection.toConnectionStage(),
+                        reconnectAttempt,
+                    )
                 }
             }
         }
@@ -359,15 +440,21 @@ class DefaultProvisioningClient(
         var lastError: Throwable? = null
         for ((index, waitMs) in RECONNECT_DELAYS.withIndex()) {
             delay(waitMs)
-            mutableState.value = ClientState.Connecting(index + 1)
+            reconnectAttempt = index + 1
+            mutableState.value = ClientState.Connecting(
+                ConnectionStage.PREPARING,
+                reconnectAttempt,
+            )
             val result = runCatching { sessionMutex.withLock { establishSession(activeBootstrap) } }
             if (result.isSuccess) {
+                reconnectAttempt = 0
                 reconnecting.set(false)
                 return
             }
             lastError = result.exceptionOrNull()
         }
         reconnecting.set(false)
+        reconnectAttempt = 0
         mutableState.value = ClientState.Failed(
             lastError ?: IllegalStateException("Unable to reconnect"),
             recoverable = true,
@@ -382,7 +469,11 @@ class DefaultProvisioningClient(
             .requireBody(ProvisioningResponse.BodyCase.OPERATION_ACCEPTED)
             .operationAccepted.operation
         publishOperation(operation)
-        if (!notificationsActive && !isTerminal(operation)) startPolling(operation.operationId)
+        if (isTerminal(operation)) {
+            runCatching { getSnapshot() }
+        } else if (!notificationsActive) {
+            startPolling(operation.operationId)
+        }
         return operation
     }
 
@@ -391,12 +482,25 @@ class DefaultProvisioningClient(
         pollingJob = scope.launch {
             while (true) {
                 delay(POLL_INTERVAL_MS)
-                val operation = runCatching { getOperation(operationId) }
+                val currentSnapshot = runCatching { getSnapshot() }
                     .getOrElse {
                         mutableEvents.emit(ClientEvent.ProtocolError(it))
                         return@launch
                     }
-                if (isTerminal(operation)) return@launch
+                val snapshotOperation = currentSnapshot.lastOperation
+                val operation = if (snapshotOperation.operationId == operationId) {
+                    snapshotOperation
+                } else {
+                    runCatching { getOperation(operationId) }
+                        .getOrElse {
+                            mutableEvents.emit(ClientEvent.ProtocolError(it))
+                            return@launch
+                        }
+                }
+                if (isTerminal(operation)) {
+                    if (snapshotOperation.operationId != operationId) runCatching { getSnapshot() }
+                    return@launch
+                }
             }
         }
     }
@@ -437,14 +541,14 @@ class DefaultProvisioningClient(
 
     private suspend fun publishSnapshot(value: WifiSnapshot) {
         snapshot = value
-        val currentCapabilities = capabilities
+        val currentSession = sessionInfo
         val operation = value.lastOperation
         mutableState.value = if (
-            currentCapabilities != null && operation.operationId != 0L && !isTerminal(operation)
+            currentSession != null && operation.operationId != 0L && !isTerminal(operation)
         ) {
-            ClientState.OperationActive(currentCapabilities, value, operation)
-        } else if (currentCapabilities != null) {
-            ClientState.Ready(currentCapabilities, value)
+            ClientState.OperationActive(currentSession, value, operation)
+        } else if (currentSession != null) {
+            ClientState.Ready(currentSession, value)
         } else {
             mutableState.value
         }
@@ -452,15 +556,15 @@ class DefaultProvisioningClient(
     }
 
     private suspend fun publishOperation(operation: OperationStatus) {
-        val currentCapabilities = capabilities
-        if (currentCapabilities != null && !isTerminal(operation)) {
+        val currentSession = sessionInfo
+        if (currentSession != null && !isTerminal(operation)) {
             mutableState.value = ClientState.OperationActive(
-                currentCapabilities,
+                currentSession,
                 snapshot,
                 operation,
             )
-        } else if (currentCapabilities != null && isTerminal(operation)) {
-            mutableState.value = ClientState.Ready(currentCapabilities, snapshot)
+        } else if (currentSession != null && isTerminal(operation)) {
+            mutableState.value = ClientState.Ready(currentSession, snapshot)
         }
         mutableEvents.emit(ClientEvent.OperationChanged(operation))
     }
@@ -495,6 +599,15 @@ class DefaultProvisioningClient(
             if (current == Long.MAX_VALUE) 1 else current + 1
         }
         return if (value == 0L) 1 else value
+    }
+
+    private fun TransportConnectionState.toConnectionStage(): ConnectionStage = when (this) {
+        TransportConnectionState.SCANNING -> ConnectionStage.SCANNING
+        TransportConnectionState.CONNECTING -> ConnectionStage.CONNECTING
+        TransportConnectionState.NEGOTIATING -> ConnectionStage.NEGOTIATING
+        TransportConnectionState.AUTHENTICATING -> ConnectionStage.AUTHENTICATING
+        TransportConnectionState.CONNECTED -> ConnectionStage.SYNCING
+        TransportConnectionState.DISCONNECTED -> ConnectionStage.PREPARING
     }
 
     private companion object {

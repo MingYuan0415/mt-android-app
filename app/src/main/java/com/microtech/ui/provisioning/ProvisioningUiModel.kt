@@ -2,12 +2,12 @@ package com.microtech.ui.provisioning
 
 import com.microtech.provisioning.ConnectionStage
 
-enum class ProvisioningRoute(val path: String) {
-    SCANNER("scanner"),
-    CONNECTING("connecting"),
-    NETWORKS("networks"),
-    OPERATION("operation"),
-    SESSION("session"),
+enum class ProvisioningRoute {
+    SCANNER,
+    CONNECTING,
+    NETWORKS,
+    OPERATION,
+    SESSION,
 }
 
 enum class PermissionStatus {

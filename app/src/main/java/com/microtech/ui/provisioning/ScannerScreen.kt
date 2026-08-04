@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -39,6 +40,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -79,6 +81,8 @@ fun ScannerScreen(
     onEnableBluetooth: () -> Unit,
     onOpenSettings: () -> Unit,
     onShowDemo: () -> Unit,
+    onEnableStress: () -> Unit,
+    onDisableStress: () -> Unit,
 ) {
     LaunchedEffect(Unit) { onVisible() }
     if (state.cameraPermission == PermissionStatus.GRANTED) {
@@ -86,6 +90,9 @@ fun ScannerScreen(
             onDetected = onDetected,
             onInvalidQr = onInvalidQr,
             onShowDemo = onShowDemo,
+            stressMode = state.stressMode,
+            onEnableStress = onEnableStress,
+            onDisableStress = onDisableStress,
             prerequisiteError = state.error?.takeIf {
                 it.code == ProvisioningErrorCode.BLUETOOTH_PERMISSION ||
                     it.code == ProvisioningErrorCode.BLUETOOTH_DISABLED
@@ -105,6 +112,8 @@ fun ScannerScreen(
                 onRequestPermission
             },
             onShowDemo = onShowDemo,
+            stressMode = state.stressMode,
+            onToggleStress = if (state.stressMode) onDisableStress else onEnableStress,
         )
     }
 }
@@ -114,6 +123,9 @@ private fun CameraScanner(
     onDetected: (com.microtech.provisioning.ProvisioningBootstrap) -> Unit,
     onInvalidQr: () -> Unit,
     onShowDemo: () -> Unit,
+    stressMode: Boolean,
+    onEnableStress: () -> Unit,
+    onDisableStress: () -> Unit,
     prerequisiteError: UiError?,
     bluetoothPermissionPermanentlyDenied: Boolean,
     onRequestBluetoothPermission: () -> Unit,
@@ -179,6 +191,21 @@ private fun CameraScanner(
                                 onShowDemo()
                             },
                         )
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Rounded.Speed, contentDescription = null) },
+                            text = {
+                                Text(
+                                    stringResource(
+                                        if (stressMode) R.string.stress_mode_disable
+                                        else R.string.stress_mode_enable,
+                                    ),
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                if (stressMode) onDisableStress() else onEnableStress()
+                            },
+                        )
                     }
                 }
             }
@@ -215,12 +242,16 @@ private fun CameraScanner(
                     Spacer(Modifier.size(14.dp))
                     Column {
                         Text(
-                            stringResource(R.string.scanner_title),
+                            stringResource(
+                                if (stressMode) R.string.stress_scanner_title else R.string.scanner_title,
+                            ),
                             color = Color.White,
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
-                            stringResource(R.string.scanner_status),
+                            stringResource(
+                                if (stressMode) R.string.stress_scanner_status else R.string.scanner_status,
+                            ),
                             color = Color.White.copy(alpha = 0.76f),
                             style = MaterialTheme.typography.bodyMedium,
                         )
@@ -258,6 +289,8 @@ private fun CameraPermissionContent(
     permanentlyDenied: Boolean,
     onAction: () -> Unit,
     onShowDemo: () -> Unit,
+    stressMode: Boolean,
+    onToggleStress: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -297,6 +330,14 @@ private fun CameraPermissionContent(
             Spacer(Modifier.height(8.dp))
             Button(onClick = onShowDemo, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.demo_device))
+            }
+            Spacer(Modifier.height(8.dp))
+            TextButton(onClick = onToggleStress, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    stringResource(
+                        if (stressMode) R.string.stress_mode_disable else R.string.stress_mode_enable,
+                    ),
+                )
             }
         }
         Spacer(Modifier.weight(1.2f))

@@ -6,6 +6,8 @@ import com.microtech.provisioning.FakeProvisioningTransport
 import com.microtech.provisioning.ProvisioningBootstrap
 import com.microtech.provisioning.ProvisioningBootstrapParser
 import com.microtech.provisioning.ProvisioningClient
+import com.microtech.provisioning.ProvisioningSessionMode
+import com.microtech.provisioning.StressSessionPhase
 import com.microtech.provisioning.contract.v1.FailureReason
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -46,6 +48,34 @@ class ProvisioningViewModelTest {
         viewModel.returnToScanner()
         advanceUntilIdle()
         assertEquals(1, factory.latestTransport.finishSessionRequestCount)
+    }
+
+    @Test
+    fun stressModeUsesRealQrAndWaitsForCleanupDisconnect() = runTest {
+        val factory = FakeClientFactory()
+        val viewModel = ProvisioningViewModel(factory)
+        viewModel.enableStressMode()
+        viewModel.onBootstrapDetected(ProvisioningBootstrapParser.parse(VALID_QR))
+        viewModel.initializePermissions(
+            cameraGranted = true,
+            bluetoothGranted = true,
+            bluetoothEnabled = true,
+        )
+        runCurrent()
+
+        assertEquals(ProvisioningRoute.STRESS, viewModel.state.value.route)
+        assertEquals(1, factory.latestTransport.snapshotRequestCount)
+        assertEquals(0, factory.latestTransport.finishSessionRequestCount)
+
+        viewModel.requestStressCleanup()
+        viewModel.confirmStressCleanup()
+        factory.latestTransport.simulateUnexpectedDisconnect()
+        runCurrent()
+
+        assertEquals(StressSessionPhase.COMPLETED, viewModel.state.value.stress?.phase)
+        assertEquals(0, factory.latestTransport.finishSessionRequestCount)
+        viewModel.returnToScanner()
+        runCurrent()
     }
 
     @Test
@@ -369,6 +399,14 @@ class ProvisioningViewModelTest {
             password = "password1".toByteArray(),
         )
     }
+
+    private companion object {
+        const val VALID_QR =
+            "{\"ver\":\"v1\",\"name\":\"MT-A1B2C3\",\"transport\":\"ble\"," +
+                "\"security\":2,\"username\":\"microtech\"," +
+                "\"pop\":\"AAECAwQFBgcICQoLDA0ODw\"," +
+                "\"service\":\"d8f1c836-b47e-409f-8c21-73979e390e6b\"," +
+                "\"device_id\":\"A1B2C3\"}"
 }
 
 private class FakeClientFactory(
@@ -379,9 +417,13 @@ private class FakeClientFactory(
     lateinit var latestTransport: FakeProvisioningTransport
         private set
 
-    override fun create(scope: CoroutineScope, demoScenario: DemoScenario?): ProvisioningClient {
+    override fun create(
+        scope: CoroutineScope,
+        demoScenario: DemoScenario?,
+        sessionMode: ProvisioningSessionMode,
+    ): ProvisioningClient {
         latestTransport = FakeProvisioningTransport(scenario(demoScenario), scope)
-        return DefaultProvisioningClient(latestTransport, scope)
+        return DefaultProvisioningClient(latestTransport, scope, sessionMode)
     }
 
     override fun createDemoBootstrap(): ProvisioningBootstrap =

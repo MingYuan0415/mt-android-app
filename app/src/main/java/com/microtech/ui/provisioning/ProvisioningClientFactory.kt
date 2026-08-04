@@ -12,11 +12,16 @@ import com.microtech.provisioning.FakeProvisioningTransport
 import com.microtech.provisioning.ProvisioningBootstrap
 import com.microtech.provisioning.ProvisioningBootstrapParser
 import com.microtech.provisioning.ProvisioningClient
+import com.microtech.provisioning.ProvisioningSessionMode
 import com.microtech.provisioning.contract.v1.FailureReason
 import kotlinx.coroutines.CoroutineScope
 
 interface ProvisioningClientFactory {
-    fun create(scope: CoroutineScope, demoScenario: DemoScenario? = null): ProvisioningClient
+    fun create(
+        scope: CoroutineScope,
+        demoScenario: DemoScenario? = null,
+        sessionMode: ProvisioningSessionMode = ProvisioningSessionMode.NORMAL,
+    ): ProvisioningClient
     fun createDemoBootstrap(): ProvisioningBootstrap
 }
 
@@ -26,14 +31,19 @@ class DefaultProvisioningClientFactory(context: Context) : ProvisioningClientFac
     override fun create(
         scope: CoroutineScope,
         demoScenario: DemoScenario?,
+        sessionMode: ProvisioningSessionMode,
     ): ProvisioningClient {
+        if (sessionMode == ProvisioningSessionMode.STRESS) {
+            check(BuildConfig.DEBUG) { "Stress provisioning is unavailable in release builds" }
+            check(demoScenario == null) { "Stress provisioning requires a real BLE transport" }
+        }
         val transport = if (demoScenario == null) {
             BleProvisioningTransport(appContext)
         } else {
             check(BuildConfig.DEBUG) { "Demo provisioning is unavailable in release builds" }
             FakeProvisioningTransport(demoScenario.toFakeScenario(), scope)
         }
-        return DefaultProvisioningClient(transport, scope)
+        return DefaultProvisioningClient(transport, scope, sessionMode)
     }
 
     override fun createDemoBootstrap(): ProvisioningBootstrap {

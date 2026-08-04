@@ -22,6 +22,9 @@ import com.microtech.provisioning.FakeProvisioningTransport
 import com.microtech.provisioning.ProvisioningBootstrap
 import com.microtech.provisioning.ProvisioningBootstrapParser
 import com.microtech.provisioning.ProvisioningClient
+import com.microtech.provisioning.ProvisioningSessionMode
+import com.microtech.provisioning.StressSessionPhase
+import com.microtech.provisioning.StressSessionState
 import com.microtech.ui.theme.MicroTechTheme
 import kotlinx.coroutines.CoroutineScope
 import org.junit.Assert.assertEquals
@@ -51,6 +54,8 @@ class ProvisioningComposeTest {
                     onEnableBluetooth = {},
                     onOpenSettings = {},
                     onShowDemo = { demoRequested = true },
+                    onEnableStress = {},
+                    onDisableStress = {},
                 )
             }
         }
@@ -62,6 +67,30 @@ class ProvisioningComposeTest {
             assertTrue(permissionRequested)
             assertTrue(demoRequested)
         }
+    }
+
+    @Test
+    fun stressScreenShowsMetricsAndCleanupAction() {
+        composeRule.setContent {
+            MicroTechTheme {
+                StressSessionScreen(
+                    state = ProvisioningUiState(
+                        route = ProvisioningRoute.STRESS,
+                        stressMode = true,
+                        stress = StressSessionState(phase = StressSessionPhase.RUNNING),
+                        session = session(),
+                    ),
+                    onContinue = {},
+                    onCleanup = {},
+                    onAbort = {},
+                    onReturnToScanner = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText(text(R.string.stress_phase_running)).assertIsDisplayed()
+        composeRule.onNodeWithText(text(R.string.stress_cleanup_action)).assertIsDisplayed()
+        composeRule.onNodeWithText(text(R.string.stress_successful_requests)).assertIsDisplayed()
     }
 
     @Test
@@ -231,7 +260,11 @@ class ProvisioningComposeTest {
 }
 
 private class AndroidFakeClientFactory : ProvisioningClientFactory {
-    override fun create(scope: CoroutineScope, demoScenario: DemoScenario?): ProvisioningClient =
+    override fun create(
+        scope: CoroutineScope,
+        demoScenario: DemoScenario?,
+        sessionMode: ProvisioningSessionMode,
+    ): ProvisioningClient =
         DefaultProvisioningClient(
             FakeProvisioningTransport(
                 FakeProvisioningScenario(
@@ -241,6 +274,7 @@ private class AndroidFakeClientFactory : ProvisioningClientFactory {
                 scope,
             ),
             scope,
+            sessionMode,
         )
 
     override fun createDemoBootstrap(): ProvisioningBootstrap =

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Wifi
@@ -73,6 +74,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.microtech.R
 import com.microtech.provisioning.ConnectionStage
+import com.microtech.provisioning.StressFailureCode
+import com.microtech.provisioning.StressSessionPhase
 
 @Composable
 fun ConnectingScreen(
@@ -83,7 +86,12 @@ fun ConnectingScreen(
 ) {
     Scaffold(
         topBar = {
-            MicroTechTopBar(stringResource(R.string.connecting_title), onBack = onBack)
+            MicroTechTopBar(
+                stringResource(
+                    if (state.stressMode) R.string.stress_connecting_title else R.string.connecting_title,
+                ),
+                onBack = onBack,
+            )
         },
     ) { padding ->
         Column(
@@ -124,6 +132,197 @@ fun ConnectingScreen(
             }
         }
     }
+}
+
+@Composable
+fun StressSessionScreen(
+    state: ProvisioningUiState,
+    onContinue: () -> Unit,
+    onCleanup: () -> Unit,
+    onAbort: () -> Unit,
+    onReturnToScanner: () -> Unit,
+) {
+    val stress = state.stress ?: return
+    val terminal = stress.phase == StressSessionPhase.COMPLETED ||
+        stress.phase == StressSessionPhase.FAILED ||
+        stress.phase == StressSessionPhase.ABORTED
+    Scaffold(
+        topBar = {
+            MicroTechTopBar(
+                stringResource(R.string.stress_title),
+                onBack = if (terminal) onReturnToScanner else onAbort,
+            )
+        },
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .navigationBarsPadding(),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                start = 20.dp,
+                end = 20.dp,
+                top = 12.dp,
+                bottom = 24.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            item {
+                Surface(
+                    color = when (stress.phase) {
+                        StressSessionPhase.RUNNING,
+                        StressSessionPhase.COMPLETED,
+                        -> MaterialTheme.colorScheme.primaryContainer
+                        StressSessionPhase.CONNECTING,
+                        StressSessionPhase.WAITING_CLEANUP,
+                        -> MaterialTheme.colorScheme.tertiaryContainer
+                        else -> MaterialTheme.colorScheme.errorContainer
+                    },
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            when (stress.phase) {
+                                StressSessionPhase.RUNNING -> Icons.Rounded.Speed
+                                StressSessionPhase.COMPLETED -> Icons.Rounded.CheckCircle
+                                StressSessionPhase.WAITING_CLEANUP -> Icons.Rounded.Autorenew
+                                else -> Icons.Rounded.LinkOff
+                            },
+                            contentDescription = null,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                stringResource(stress.phase.labelRes()),
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            Text(
+                                stringResource(
+                                    if (stress.hadFailure) R.string.stress_result_has_failure
+                                    else R.string.stress_result_clean,
+                                ),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                    }
+                }
+            }
+
+            state.session?.let { session ->
+                item {
+                    Text(session.deviceName, style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        stringResource(
+                            R.string.stress_device_summary,
+                            session.deviceId,
+                            session.firmwareVersion,
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+
+            item {
+                Text(stringResource(R.string.stress_metrics), style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(8.dp))
+                MetricRow(stringResource(R.string.stress_elapsed), formatDuration(stress.elapsedMs))
+                MetricRow(
+                    stringResource(R.string.stress_successful_requests),
+                    stress.successfulRequests.toString(),
+                )
+                MetricRow(
+                    stringResource(R.string.stress_last_latency),
+                    formatLatency(stress.lastLatencyMs),
+                )
+                MetricRow(
+                    stringResource(R.string.stress_average_latency),
+                    formatLatency(stress.averageLatencyMs),
+                )
+                MetricRow(
+                    stringResource(R.string.stress_maximum_latency),
+                    formatLatency(stress.maximumLatencyMs),
+                )
+                MetricRow(
+                    stringResource(R.string.stress_last_success_age),
+                    formatDuration(stress.lastSuccessAgeMs),
+                )
+                MetricRow(
+                    stringResource(R.string.stress_maximum_gap),
+                    formatDuration(stress.maximumSuccessGapMs),
+                )
+            }
+
+            stress.failure?.let { failure ->
+                item {
+                    ErrorPanel(
+                        error = UiError(ProvisioningErrorCode.INTERNAL, recoverable = false),
+                        titleOverride = stringResource(R.string.stress_failure_title),
+                        bodyOverride = stringResource(failure.labelRes()),
+                    )
+                }
+            }
+
+            item {
+                when (stress.phase) {
+                    StressSessionPhase.RUNNING -> {
+                        Button(onClick = onCleanup, modifier = Modifier.fillMaxWidth()) {
+                            Text(stringResource(R.string.stress_cleanup_action))
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(onClick = onAbort, modifier = Modifier.fillMaxWidth()) {
+                            Text(stringResource(R.string.stress_abort_action))
+                        }
+                    }
+                    StressSessionPhase.PAUSED_AFTER_FAILURE -> {
+                        Button(onClick = onContinue, modifier = Modifier.fillMaxWidth()) {
+                            Text(stringResource(R.string.stress_continue_action))
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(onClick = onAbort, modifier = Modifier.fillMaxWidth()) {
+                            Text(stringResource(R.string.stress_end_action))
+                        }
+                    }
+                    StressSessionPhase.WAITING_CLEANUP -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(12.dp))
+                            Text(stringResource(R.string.stress_waiting_cleanup_body))
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedButton(onClick = onAbort, modifier = Modifier.fillMaxWidth()) {
+                            Text(stringResource(R.string.stress_abort_wait_action))
+                        }
+                    }
+                    StressSessionPhase.COMPLETED,
+                    StressSessionPhase.FAILED,
+                    StressSessionPhase.ABORTED,
+                    -> Button(onClick = onReturnToScanner, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.return_to_scanner))
+                    }
+                    StressSessionPhase.CONNECTING -> Unit
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MetricRow(label: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(40.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.labelLarge)
+    }
+    HorizontalDivider()
 }
 
 @Composable
@@ -780,6 +979,28 @@ fun FinishConfirmationDialog(onDismiss: () -> Unit, onConfirm: () -> Unit) {
 }
 
 @Composable
+fun StressCleanupConfirmationDialog(onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    ConfirmationDialog(
+        title = stringResource(R.string.stress_cleanup_confirm_title),
+        body = stringResource(R.string.stress_cleanup_confirm_body),
+        confirmLabel = stringResource(R.string.stress_cleanup_action),
+        onDismiss = onDismiss,
+        onConfirm = onConfirm,
+    )
+}
+
+@Composable
+fun StressAbortConfirmationDialog(onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    ConfirmationDialog(
+        title = stringResource(R.string.stress_abort_confirm_title),
+        body = stringResource(R.string.stress_abort_confirm_body),
+        confirmLabel = stringResource(R.string.stress_abort_action),
+        onDismiss = onDismiss,
+        onConfirm = onConfirm,
+    )
+}
+
+@Composable
 private fun ConfirmationDialog(
     title: String,
     body: String,
@@ -815,6 +1036,39 @@ private fun NetworkSecurityUi.labelRes(): Int = when (this) {
     NetworkSecurityUi.OPEN -> R.string.network_open
     NetworkSecurityUi.PERSONAL -> R.string.network_personal
     NetworkSecurityUi.UNSUPPORTED -> R.string.network_unsupported
+}
+
+private fun StressSessionPhase.labelRes(): Int = when (this) {
+    StressSessionPhase.CONNECTING -> R.string.stress_phase_connecting
+    StressSessionPhase.RUNNING -> R.string.stress_phase_running
+    StressSessionPhase.PAUSED_AFTER_FAILURE -> R.string.stress_phase_paused
+    StressSessionPhase.WAITING_CLEANUP -> R.string.stress_phase_waiting_cleanup
+    StressSessionPhase.COMPLETED -> R.string.stress_phase_completed
+    StressSessionPhase.FAILED -> R.string.stress_phase_failed
+    StressSessionPhase.ABORTED -> R.string.stress_phase_aborted
+}
+
+private fun StressFailureCode.labelRes(): Int = when (this) {
+    StressFailureCode.REQUEST_TIMEOUT -> R.string.stress_failure_request_timeout
+    StressFailureCode.REQUEST_FAILED -> R.string.stress_failure_request
+    StressFailureCode.MAXIMUM_IDLE_EXCEEDED -> R.string.stress_failure_idle
+    StressFailureCode.TRANSPORT_DISCONNECTED -> R.string.stress_failure_disconnect
+    StressFailureCode.APP_BACKGROUNDED -> R.string.stress_failure_background
+    StressFailureCode.BLUETOOTH_PERMISSION -> R.string.stress_failure_permission
+    StressFailureCode.BLUETOOTH_DISABLED -> R.string.stress_failure_bluetooth
+    StressFailureCode.SECURITY_AUTHENTICATION -> R.string.stress_failure_security
+    StressFailureCode.DEVICE_NOT_FOUND -> R.string.stress_failure_device
+    StressFailureCode.UNSUPPORTED_PROTOCOL -> R.string.stress_failure_protocol
+}
+
+private fun formatLatency(value: Long?): String = value?.let { "$it ms" } ?: "--"
+
+private fun formatDuration(value: Long): String {
+    val totalSeconds = value.coerceAtLeast(0L) / 1_000L
+    val hours = totalSeconds / 3_600L
+    val minutes = (totalSeconds % 3_600L) / 60L
+    val seconds = totalSeconds % 60L
+    return "%02d:%02d:%02d".format(hours, minutes, seconds)
 }
 
 private fun DemoScenario.labelRes(): Int = when (this) {

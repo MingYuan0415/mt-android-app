@@ -51,6 +51,8 @@ data class FakeProvisioningScenario(
     val truncatedScan: Boolean = true,
     val connectionStepDelayMs: Long = 0,
     val operationStepDelayMs: Long = 0,
+    val snapshotResponseDelayMs: Long = 0,
+    val snapshotFailureAtCount: Int? = null,
     val negotiatedMtu: Int = 23,
     val encryptedEventsAdvertised: Boolean =
         Feature.FEATURE_ENCRYPTED_EVENTS in features,
@@ -91,6 +93,14 @@ class FakeProvisioningTransport(
         private set
     var setCredentialsRequestCount: Int = 0
         private set
+    var subscribeEventsRequestCount: Int = 0
+        private set
+    var getOperationRequestCount: Int = 0
+        private set
+    var enableNotificationsRequestCount: Int = 0
+        private set
+    val receivedRequestIds = mutableListOf<Long>()
+    val receivedRequestBodies = mutableListOf<ProvisioningRequest.BodyCase>()
 
     override val connectionState = mutableConnection.asStateFlow()
     override val notifications = mutableNotifications.asSharedFlow()
@@ -123,6 +133,7 @@ class FakeProvisioningTransport(
     }
 
     override suspend fun enableNotifications(): Boolean {
+        enableNotificationsRequestCount++
         cccdEnabled = scenario.eventCharacteristicPresent && scenario.cccdEnableSucceeds
         return cccdEnabled
     }
@@ -132,20 +143,32 @@ class FakeProvisioningTransport(
             "Fake transport is disconnected"
         }
         val message = ProvisioningRequest.parseFrom(request)
+        if (message.bodyCase == ProvisioningRequest.BodyCase.GET_SNAPSHOT) {
+            delay(scenario.snapshotResponseDelayMs)
+        }
         if (message.protocolMajor != ProvisioningConstants.PROTOCOL_MAJOR) {
             return response(message, ResponseCode.RESPONSE_CODE_UNSUPPORTED_VERSION)
                 .build()
                 .toByteArray()
         }
         val result = synchronized(lock) {
+            receivedRequestIds += message.requestId
+            receivedRequestBodies += message.bodyCase
             when (message.bodyCase) {
                 ProvisioningRequest.BodyCase.GET_CAPABILITIES -> response(message)
                     .setCapabilities(capabilities())
                 ProvisioningRequest.BodyCase.GET_SNAPSHOT -> {
                     snapshotRequestCount++
-                    response(message).setSnapshot(snapshot)
+                    if (snapshotRequestCount == scenario.snapshotFailureAtCount) {
+                        response(message, ResponseCode.RESPONSE_CODE_INTERNAL)
+                    } else {
+                        response(message).setSnapshot(snapshot)
+                    }
                 }
-                ProvisioningRequest.BodyCase.GET_OPERATION -> getOperation(message)
+                ProvisioningRequest.BodyCase.GET_OPERATION -> {
+                    getOperationRequestCount++
+                    getOperation(message)
+                }
                 ProvisioningRequest.BodyCase.START_SCAN -> startScan(message)
                 ProvisioningRequest.BodyCase.GET_SCAN_RESULTS -> getScanResults(message)
                 ProvisioningRequest.BodyCase.SET_CREDENTIALS -> {
@@ -157,7 +180,10 @@ class FakeProvisioningTransport(
                 ProvisioningRequest.BodyCase.RECONNECT_SAVED -> reconnectSaved(message)
                 ProvisioningRequest.BodyCase.FORGET_SAVED -> forgetSaved(message)
                 ProvisioningRequest.BodyCase.SET_AUTO_CONNECT -> setAutoConnect(message)
-                ProvisioningRequest.BodyCase.SUBSCRIBE_EVENTS -> subscribeEvents(message)
+                ProvisioningRequest.BodyCase.SUBSCRIBE_EVENTS -> {
+                    subscribeEventsRequestCount++
+                    subscribeEvents(message)
+                }
                 ProvisioningRequest.BodyCase.FINISH_SESSION -> {
                     finishSessionRequestCount++
                     response(message)

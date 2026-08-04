@@ -103,6 +103,47 @@ class ProvisioningClientTest {
     }
 
     @Test
+    fun stressSessionUsesOnlyCapabilitiesAndSnapshotWithoutReconnectOrFinish() = runTest {
+        val transport = FakeProvisioningTransport(
+            FakeProvisioningScenario(
+                features = setOf(Feature.FEATURE_ENCRYPTED_EVENTS),
+                negotiatedMtu = 185,
+            ),
+            backgroundScope,
+        )
+        val client = DefaultProvisioningClient(
+            transport,
+            backgroundScope,
+            ProvisioningSessionMode.STRESS,
+        )
+        val bootstrap = ProvisioningBootstrapParser.parse(ProvisioningBootstrapParserTest.VALID_QR)
+
+        client.connect(bootstrap)
+
+        assertEquals(
+            listOf(
+                com.microtech.provisioning.contract.v1.ProvisioningRequest.BodyCase.GET_CAPABILITIES,
+                com.microtech.provisioning.contract.v1.ProvisioningRequest.BodyCase.GET_SNAPSHOT,
+            ),
+            transport.receivedRequestBodies,
+        )
+        assertEquals(0, transport.enableNotificationsRequestCount)
+        assertEquals(0, transport.subscribeEventsRequestCount)
+        assertEquals(0, transport.getOperationRequestCount)
+        assertTrue(transport.receivedRequestIds.all { it != 0L })
+        assertEquals(transport.receivedRequestIds.distinct(), transport.receivedRequestIds)
+
+        transport.simulateUnexpectedDisconnect()
+        runCurrent()
+        advanceTimeBy(3_000)
+        runCurrent()
+        assertEquals(1, transport.connectionAttempts)
+
+        client.closeSession()
+        assertEquals(0, transport.finishSessionRequestCount)
+    }
+
+    @Test
     fun resumesPollingAnActiveOperationAfterReconnect() = runTest {
         val features = setOf(Feature.FEATURE_ENCRYPTED_EVENTS)
         val transport = FakeProvisioningTransport(

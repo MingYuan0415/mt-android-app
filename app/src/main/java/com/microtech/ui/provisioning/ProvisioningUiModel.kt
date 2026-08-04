@@ -1,6 +1,7 @@
 package com.microtech.ui.provisioning
 
 import com.microtech.provisioning.ConnectionStage
+import com.microtech.provisioning.StressSessionState
 
 enum class ProvisioningRoute {
     SCANNER,
@@ -8,6 +9,7 @@ enum class ProvisioningRoute {
     NETWORKS,
     OPERATION,
     SESSION,
+    STRESS,
 }
 
 enum class PermissionStatus {
@@ -180,7 +182,11 @@ data class ProvisioningUiState(
     val showDemoDialog: Boolean = false,
     val showForgetConfirmation: Boolean = false,
     val showFinishConfirmation: Boolean = false,
+    val showStressCleanupConfirmation: Boolean = false,
+    val showStressAbortConfirmation: Boolean = false,
     val demoMode: Boolean = false,
+    val stressMode: Boolean = false,
+    val stress: StressSessionState? = null,
 )
 
 sealed interface UiEffect {

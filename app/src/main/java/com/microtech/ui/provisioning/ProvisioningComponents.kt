@@ -159,6 +159,8 @@ fun StatusBand(
 fun ErrorPanel(
     error: UiError,
     modifier: Modifier = Modifier,
+    titleOverride: String? = null,
+    bodyOverride: String? = null,
     primaryLabel: String? = null,
     onPrimary: (() -> Unit)? = null,
     secondaryLabel: String? = null,
@@ -180,14 +182,14 @@ fun ErrorPanel(
                 )
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    stringResource(error.code.titleRes()),
+                    titleOverride ?: stringResource(error.code.titleRes()),
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onErrorContainer,
                 )
             }
             Spacer(Modifier.height(8.dp))
             Text(
-                stringResource(error.code.bodyRes()),
+                bodyOverride ?: stringResource(error.code.bodyRes()),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onErrorContainer,
             )

@@ -11,11 +11,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
@@ -23,6 +26,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 fun ProvisioningApp(viewModel: ProvisioningViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val hostView = LocalView.current
+    SideEffect {
+        hostView.keepScreenOn = state.stressMode && state.route != ProvisioningRoute.SCANNER
+    }
+    DisposableEffect(hostView) {
+        onDispose { hostView.keepScreenOn = false }
+    }
 
     val messageText = state.message?.let { stringResource(it.labelRes()) }
     LaunchedEffect(messageText) {
@@ -65,6 +75,8 @@ fun ProvisioningApp(viewModel: ProvisioningViewModel) {
                     onEnableBluetooth = viewModel::requestEnableBluetooth,
                     onOpenSettings = viewModel::openAppSettings,
                     onShowDemo = viewModel::showDemoDialog,
+                    onEnableStress = viewModel::enableStressMode,
+                    onDisableStress = viewModel::disableStressMode,
                 )
                 ProvisioningRoute.CONNECTING -> ConnectingScreen(
                     state = state,
@@ -95,6 +107,13 @@ fun ProvisioningApp(viewModel: ProvisioningViewModel) {
                     onAutoConnect = viewModel::setAutoConnect,
                     onFinish = viewModel::requestFinishSession,
                 )
+                ProvisioningRoute.STRESS -> StressSessionScreen(
+                    state = state,
+                    onContinue = viewModel::continueStressSession,
+                    onCleanup = viewModel::requestStressCleanup,
+                    onAbort = viewModel::requestStressAbort,
+                    onReturnToScanner = viewModel::returnToScanner,
+                )
             }
         }
 
@@ -108,14 +127,18 @@ fun ProvisioningApp(viewModel: ProvisioningViewModel) {
         state.credentialEditor != null ||
         state.showDemoDialog ||
         state.showForgetConfirmation ||
-        state.showFinishConfirmation
+        state.showFinishConfirmation ||
+        state.showStressCleanupConfirmation ||
+        state.showStressAbortConfirmation
     BackHandler(enabled = handlesBack) {
         when {
             state.showFinishConfirmation -> viewModel.dismissFinishConfirmation()
+            state.showStressCleanupConfirmation -> viewModel.dismissStressCleanupConfirmation()
+            state.showStressAbortConfirmation -> viewModel.dismissStressAbortConfirmation()
             state.showForgetConfirmation -> viewModel.dismissForgetConfirmation()
             state.showDemoDialog -> viewModel.dismissDemoDialog()
             state.credentialEditor != null -> viewModel.dismissCredentialEditor()
-            else -> viewModel.requestFinishSession()
+            else -> viewModel.handleBack()
         }
     }
 
@@ -143,6 +166,18 @@ fun ProvisioningApp(viewModel: ProvisioningViewModel) {
         FinishConfirmationDialog(
             onDismiss = viewModel::dismissFinishConfirmation,
             onConfirm = viewModel::confirmFinishSession,
+        )
+    }
+    if (state.showStressCleanupConfirmation) {
+        StressCleanupConfirmationDialog(
+            onDismiss = viewModel::dismissStressCleanupConfirmation,
+            onConfirm = viewModel::confirmStressCleanup,
+        )
+    }
+    if (state.showStressAbortConfirmation) {
+        StressAbortConfirmationDialog(
+            onDismiss = viewModel::dismissStressAbortConfirmation,
+            onConfirm = viewModel::confirmStressAbort,
         )
     }
 }

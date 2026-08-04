@@ -111,6 +111,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        provisioningViewModel.onHostStopped(isChangingConfigurations)
         unregisterReceiver(bluetoothStateReceiver)
         super.onStop()
     }

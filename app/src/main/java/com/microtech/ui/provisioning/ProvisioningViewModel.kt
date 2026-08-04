@@ -6,6 +6,10 @@ import com.microtech.provisioning.ClientEvent
 import com.microtech.provisioning.ClientState
 import com.microtech.provisioning.ProvisioningBootstrap
 import com.microtech.provisioning.ProvisioningClient
+import com.microtech.provisioning.ProvisioningSessionMode
+import com.microtech.provisioning.StressSessionController
+import com.microtech.provisioning.StressSessionPhase
+import com.microtech.provisioning.StressSessionState
 import com.microtech.provisioning.contract.v1.OperationState
 import com.microtech.provisioning.contract.v1.OperationStatus
 import com.microtech.provisioning.contract.v1.OperationType
@@ -43,6 +47,8 @@ class ProvisioningViewModel(
     private var clientEventJob: Job? = null
     private var connectJob: Job? = null
     private var commandJob: Job? = null
+    private var stressStateJob: Job? = null
+    private var stressController: StressSessionController? = null
     private var latestSnapshot = WifiSnapshot.getDefaultInstance()
     private var activeOperationId: Long? = null
     private var activeOperationType = OperationType.OPERATION_TYPE_UNSPECIFIED
@@ -75,6 +81,14 @@ class ProvisioningViewModel(
             )
         }
         val realSessionActive = client != null && !mutableState.value.demoMode
+        if (realSessionActive && !bluetoothGranted && mutableState.value.stressMode) {
+            stressController?.failForBluetoothPermission()
+            return
+        }
+        if (realSessionActive && !bluetoothEnabled && mutableState.value.stressMode) {
+            stressController?.failForBluetoothDisabled()
+            return
+        }
         if (realSessionActive && !bluetoothGranted) {
             finishSession(error = UiError(ProvisioningErrorCode.BLUETOOTH_PERMISSION))
             return
@@ -193,6 +207,7 @@ class ProvisioningViewModel(
         mutableState.update {
             it.copy(
                 demoMode = true,
+                stressMode = false,
                 deviceName = bootstrap?.deviceName,
                 cameraPermission = PermissionStatus.GRANTED,
                 bluetoothPermission = PermissionStatus.GRANTED,
@@ -201,6 +216,21 @@ class ProvisioningViewModel(
             )
         }
         startSession(scenario)
+    }
+
+    fun enableStressMode() {
+        mutableState.update {
+            it.copy(
+                stressMode = true,
+                demoMode = false,
+                error = null,
+            )
+        }
+    }
+
+    fun disableStressMode() {
+        if (client != null) return
+        mutableState.update { it.copy(stressMode = false, stress = null) }
     }
 
     fun refreshNetworks() {
@@ -379,7 +409,25 @@ class ProvisioningViewModel(
         }
     }
 
-    fun requestFinishSession() = mutableState.update { it.copy(showFinishConfirmation = true) }
+    fun requestFinishSession() = mutableState.update {
+        if (it.stressMode) it.copy(showStressAbortConfirmation = true)
+        else it.copy(showFinishConfirmation = true)
+    }
+
+    fun handleBack() {
+        val stressPhase = mutableState.value.stress?.phase
+        if (mutableState.value.stressMode && stressPhase != null &&
+            stressPhase in setOf(
+                StressSessionPhase.COMPLETED,
+                StressSessionPhase.FAILED,
+                StressSessionPhase.ABORTED,
+            )
+        ) {
+            returnToScanner()
+        } else {
+            requestFinishSession()
+        }
+    }
 
     fun dismissFinishConfirmation() = mutableState.update {
         it.copy(showFinishConfirmation = false)
@@ -388,6 +436,40 @@ class ProvisioningViewModel(
     fun confirmFinishSession() {
         dismissFinishConfirmation()
         finishSession()
+    }
+
+    fun requestStressCleanup() = mutableState.update {
+        it.copy(showStressCleanupConfirmation = true)
+    }
+
+    fun dismissStressCleanupConfirmation() = mutableState.update {
+        it.copy(showStressCleanupConfirmation = false)
+    }
+
+    fun confirmStressCleanup() {
+        dismissStressCleanupConfirmation()
+        stressController?.markCleanupStarted()
+    }
+
+    fun requestStressAbort() = mutableState.update {
+        it.copy(showStressAbortConfirmation = true)
+    }
+
+    fun dismissStressAbortConfirmation() = mutableState.update {
+        it.copy(showStressAbortConfirmation = false)
+    }
+
+    fun confirmStressAbort() {
+        dismissStressAbortConfirmation()
+        stressController?.abort()
+    }
+
+    fun continueStressSession() = stressController?.continueAfterFailure()
+
+    fun onHostStopped(changingConfigurations: Boolean) {
+        if (!changingConfigurations && mutableState.value.stressMode) {
+            stressController?.failForBackground()
+        }
     }
 
     fun consumeMessage() = mutableState.update { it.copy(message = null) }
@@ -411,7 +493,20 @@ class ProvisioningViewModel(
         commandJob?.cancel()
         clientStateJob?.cancel()
         clientEventJob?.cancel()
-        client = clientFactory.create(viewModelScope, demoScenario)
+        stressStateJob?.cancel()
+        stressController?.shutdown()
+        val stressMode = mutableState.value.stressMode
+        val sessionMode = if (stressMode) {
+            ProvisioningSessionMode.STRESS
+        } else {
+            ProvisioningSessionMode.NORMAL
+        }
+        client = clientFactory.create(viewModelScope, demoScenario, sessionMode)
+        stressController = if (stressMode) {
+            StressSessionController(requireNotNull(client), viewModelScope)
+        } else {
+            null
+        }
         handledOperationIds.clear()
         activeOperationId = null
         activeOperationType = OperationType.OPERATION_TYPE_UNSPECIFIED
@@ -419,6 +514,11 @@ class ProvisioningViewModel(
         resumeRoute = null
         latestSnapshot = WifiSnapshot.getDefaultInstance()
         observeClient(requireNotNull(client))
+        stressController?.let { controller ->
+            stressStateJob = viewModelScope.launch {
+                controller.state.collect(::handleStressState)
+            }
+        }
         mutableState.update {
             it.copy(
                 route = ProvisioningRoute.CONNECTING,
@@ -432,7 +532,9 @@ class ProvisioningViewModel(
         }
         connectJob = viewModelScope.launch {
             try {
-                requireNotNull(client).connect(activeBootstrap)
+                val controller = stressController
+                if (controller != null) controller.start(activeBootstrap)
+                else requireNotNull(client).connect(activeBootstrap)
             } catch (error: Throwable) {
                 if (error is CancellationException && error !is kotlinx.coroutines.TimeoutCancellationException) {
                     throw error
@@ -472,6 +574,7 @@ class ProvisioningViewModel(
                 latestSnapshot = value.snapshot
                 val session = value.session.toUi(value.snapshot)
                 mutableState.update { it.copy(session = session) }
+                if (mutableState.value.stressMode) return
                 val lastOperation = value.snapshot.lastOperation
                 if (lastOperation.operationId != 0L && isTerminal(lastOperation) &&
                     lastOperation.operationId == activeOperationId
@@ -488,6 +591,10 @@ class ProvisioningViewModel(
             is ClientState.OperationActive -> {
                 latestSnapshot = value.snapshot
                 val session = value.session.toUi(value.snapshot)
+                if (mutableState.value.stressMode) {
+                    mutableState.update { it.copy(session = session) }
+                    return
+                }
                 activeOperationId = value.operation.operationId
                 activeOperationType = value.operation.type
                 mutableState.update {
@@ -505,7 +612,9 @@ class ProvisioningViewModel(
                     )
                 }
             }
-            is ClientState.Failed -> handleConnectionFailure(value.cause)
+            is ClientState.Failed -> {
+                if (!mutableState.value.stressMode) handleConnectionFailure(value.cause)
+            }
         }
     }
 
@@ -515,6 +624,7 @@ class ProvisioningViewModel(
             ClientEvent.SessionClosing -> {
                 finishSession(UiMessage.SESSION_CLOSED_BY_DEVICE)
             }
+            ClientEvent.TransportDisconnected -> Unit
             is ClientEvent.ProtocolError -> {
                 mutableState.update { it.copy(error = event.cause.toUiError()) }
             }
@@ -523,6 +633,19 @@ class ProvisioningViewModel(
             }
             is ClientEvent.OperationChanged -> handleOperationUpdate(event.operation)
             is ClientEvent.SnapshotChanged -> Unit
+        }
+    }
+
+    private fun handleStressState(value: StressSessionState) {
+        mutableState.update {
+            it.copy(
+                route = if (value.phase == StressSessionPhase.CONNECTING) {
+                    ProvisioningRoute.CONNECTING
+                } else {
+                    ProvisioningRoute.STRESS
+                },
+                stress = value,
+            )
         }
     }
 
@@ -715,15 +838,19 @@ class ProvisioningViewModel(
     ) {
         val activeClient = client
         val activeBootstrap = bootstrap
+        val activeStressController = stressController
         clientStateJob?.cancel()
         clientEventJob?.cancel()
         connectJob?.cancel()
         commandJob?.cancel()
+        stressStateJob?.cancel()
+        activeStressController?.shutdown()
         client = null
         bootstrap = null
         activeOperationId = null
         activeOperationType = OperationType.OPERATION_TYPE_UNSPECIFIED
         activeDemoScenario = null
+        stressController = null
         handledOperationIds.clear()
         val permissionState = mutableState.value
         mutableState.value = ProvisioningUiState(
@@ -734,7 +861,9 @@ class ProvisioningViewModel(
             error = error,
         )
         viewModelScope.launch {
-            runCatching { activeClient?.closeSession() }
+            if (activeStressController == null) {
+                runCatching { activeClient?.closeSession() }
+            }
             activeBootstrap?.close()
         }
     }
@@ -746,9 +875,13 @@ class ProvisioningViewModel(
     override fun onCleared() {
         val activeClient = client
         val activeBootstrap = bootstrap
+        val activeStressController = stressController
         client = null
         bootstrap = null
+        stressController = null
+        stressStateJob?.cancel()
         cleanupScope.launch {
+            activeStressController?.shutdown(closeClient = false)
             runCatching { activeClient?.closeSession() }
             activeBootstrap?.close()
         }

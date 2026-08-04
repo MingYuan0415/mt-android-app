@@ -61,6 +61,11 @@ enum class EventDeliveryMode {
     POLLING,
 }
 
+enum class ProvisioningSessionMode {
+    NORMAL,
+    STRESS,
+}
+
 data class SessionInfo(
     val capabilities: Capabilities,
     val negotiatedMtu: Int,
@@ -91,6 +96,7 @@ sealed interface ClientEvent {
     data class ScanChanged(val generation: Long) : ClientEvent
     data class SequenceGap(val receivedSequence: Long) : ClientEvent
     data object SessionClosing : ClientEvent
+    data object TransportDisconnected : ClientEvent
     data class ProtocolError(val cause: Throwable) : ClientEvent
 }
 
@@ -144,6 +150,7 @@ interface ProvisioningClient {
 class DefaultProvisioningClient(
     private val transport: ProvisioningTransport,
     parentScope: CoroutineScope = CoroutineScope(Dispatchers.IO),
+    private val sessionMode: ProvisioningSessionMode = ProvisioningSessionMode.NORMAL,
 ) : ProvisioningClient {
     private val lifecycleJob = SupervisorJob(parentScope.coroutineContext[Job])
     private val scope = CoroutineScope(parentScope.coroutineContext + lifecycleJob)
@@ -304,7 +311,9 @@ class DefaultProvisioningClient(
         pollingJob?.cancel()
         notificationJob?.cancel()
         reconnectJob?.cancel()
-        if (transport.connectionState.value == TransportConnectionState.CONNECTED) {
+        if (sessionMode == ProvisioningSessionMode.NORMAL &&
+            transport.connectionState.value == TransportConnectionState.CONNECTED
+        ) {
             runCatching {
                 request { finishSession = FinishSessionRequest.getDefaultInstance() }
             }
@@ -349,7 +358,7 @@ class DefaultProvisioningClient(
             discovered.minimumEventMtu.toInt(),
         )
         var initialSnapshot: WifiSnapshot? = null
-        if (eventsSupported) {
+        if (sessionMode == ProvisioningSessionMode.NORMAL && eventsSupported) {
             val cccdEnabled = discovery.negotiatedMtu >= minimumEventMtu &&
                 runCatching { transport.enableNotifications() }.getOrDefault(false)
             val subscriptionResponse = try {
@@ -398,7 +407,7 @@ class DefaultProvisioningClient(
             EventDeliveryMode.POLLING
         }
         sessionInfo = SessionInfo(discovered, discovery.negotiatedMtu, deliveryMode)
-        if (initialSnapshot == null) {
+        if (sessionMode == ProvisioningSessionMode.STRESS || initialSnapshot == null) {
             initialSnapshot = request {
                 getSnapshot = GetSnapshotRequest.getDefaultInstance()
             }.requireBody(ProvisioningResponse.BodyCase.SNAPSHOT).snapshot
@@ -406,6 +415,8 @@ class DefaultProvisioningClient(
         val operationIdBeforeSync = activeOperationId
         publishSnapshot(initialSnapshot)
         sessionReady = true
+        if (sessionMode == ProvisioningSessionMode.STRESS) return
+
         startNotificationCollector()
         val operationId = operationIdBeforeSync ?: activeOperationId
         if (operationId != null) {
@@ -466,7 +477,11 @@ class DefaultProvisioningClient(
         transportStateJob = scope.launch {
             transport.connectionState.collect { connection ->
                 if (connection == TransportConnectionState.DISCONNECTED) {
-                    if (sessionReady && !closing && reconnecting.compareAndSet(false, true)) {
+                    if (sessionReady && !closing && sessionMode == ProvisioningSessionMode.STRESS) {
+                        sessionReady = false
+                        clearEventSubscription()
+                        mutableEvents.emit(ClientEvent.TransportDisconnected)
+                    } else if (sessionReady && !closing && reconnecting.compareAndSet(false, true)) {
                         sessionReady = false
                         clearEventSubscription()
                         reconnectJob?.cancel()

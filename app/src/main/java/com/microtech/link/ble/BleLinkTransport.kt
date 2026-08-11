@@ -518,7 +518,6 @@ class BleLinkTransport(
                             Log.d(LOG_TAG, "attempt=$attemptId callback=$callbackCount reject=no_record")
                             return
                         }
-                        logAdvertisementConformance(record)
                         val serviceData = record.getServiceData(SERVICE_PARCEL_UUID)
                         Log.d(
                             LOG_TAG,
@@ -554,6 +553,7 @@ class BleLinkTransport(
                             )
                             return
                         }
+                        logAdvertisementConformance(record)
                         runCatching { scanner.stopScan(this) }
                         Log.i(
                             LOG_TAG,

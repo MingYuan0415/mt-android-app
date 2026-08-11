@@ -40,7 +40,24 @@ abstract class VerifyContractPin @Inject constructor(
         val expected = expectedCommit.get()
         val repository = repositoryDirectory.get().asFile
         val contract = contractDirectory.get().asFile
-        val gitlink = gitOutput(repository, "rev-parse", "HEAD:contracts/provisioning")
+        val gitlinkEntry = gitOutput(
+            repository,
+            "ls-files",
+            "--stage",
+            "--",
+            "contracts/provisioning",
+        )
+        val gitlink = GITLINK_PATTERN.matchEntire(gitlinkEntry)?.groupValues?.get(1)
+            ?: error("contracts/provisioning is not a single staged gitlink: $gitlinkEntry")
+        val headGitlinkEntry = gitOutput(
+            repository,
+            "ls-tree",
+            "HEAD",
+            "--",
+            "contracts/provisioning",
+        )
+        val headGitlink = HEAD_GITLINK_PATTERN.matchEntire(headGitlinkEntry)?.groupValues?.get(1)
+            ?: error("contracts/provisioning is not a single HEAD gitlink: $headGitlinkEntry")
         val checkout = gitOutput(contract, "rev-parse", "HEAD")
         val contractStatus = gitOutput(
             contract,
@@ -50,6 +67,9 @@ abstract class VerifyContractPin @Inject constructor(
         )
         check(gitlink == expected) {
             "contract gitlink $gitlink does not match expected $expected"
+        }
+        check(headGitlink == gitlink) {
+            "contract HEAD gitlink $headGitlink does not match staged gitlink $gitlink"
         }
         check(checkout == gitlink) {
             "contract checkout $checkout does not match gitlink $gitlink"
@@ -67,6 +87,12 @@ abstract class VerifyContractPin @Inject constructor(
     }
 
     private companion object {
+        val GITLINK_PATTERN = Regex(
+            """160000 ([0-9a-f]{40}) 0\tcontracts/provisioning""",
+        )
+        val HEAD_GITLINK_PATTERN = Regex(
+            """160000 commit ([0-9a-f]{40})\tcontracts/provisioning""",
+        )
         val README_PIN_PATTERN = Regex(
             """The canonical wire contract is pinned as the `contracts/provisioning` Git\s+""" +
                 """submodule\. The gitlink is authoritative; this revision pins\s+""" +

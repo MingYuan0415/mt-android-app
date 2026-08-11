@@ -53,6 +53,7 @@ class FakeLinkDeviceProtocol(
     var commitRequestCount = 0
     var onCommitRequest: (() -> Unit)? = null
     var onCommitSuccess: (() -> Unit)? = null
+    var onSnapshotRequest: (() -> Unit)? = null
     val observedRequests = mutableListOf<ObservedLinkRequest>()
 
     fun handle(channel: LinkChannel, plaintext: ByteArray): ByteArray {
@@ -75,11 +76,14 @@ class FakeLinkDeviceProtocol(
                 .setError(LinkError.LINK_ERROR_OK)
                 .setCapabilities(capabilities())
                 .build()
-            Request.BodyCase.GET_LINK_SNAPSHOT -> Response.newBuilder()
-                .setRequestId(request.requestId)
-                .setError(LinkError.LINK_ERROR_OK)
-                .setSnapshot(snapshot(envelope.bootId))
-                .build()
+            Request.BodyCase.GET_LINK_SNAPSHOT -> {
+                onSnapshotRequest?.invoke()
+                Response.newBuilder()
+                    .setRequestId(request.requestId)
+                    .setError(LinkError.LINK_ERROR_OK)
+                    .setSnapshot(snapshot(envelope.bootId))
+                    .build()
+            }
             Request.BodyCase.AUTHORIZE_PREPARE -> prepare(request)
             Request.BodyCase.AUTHORIZE_COMMIT -> commit(request)
             Request.BodyCase.GET_AUTHORIZATION -> recovery(envelope, request)

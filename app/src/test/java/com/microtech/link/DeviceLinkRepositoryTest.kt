@@ -2,6 +2,7 @@ package com.microtech.link
 
 import com.microtech.link.qr.LinkQrParser
 import com.microtech.link.storage.BindingJournal
+import com.microtech.link.storage.BindingJournalCorruptedException
 import com.microtech.link.storage.BindingJournalState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
@@ -134,7 +135,8 @@ class DeviceLinkRepositoryTest {
 
     @Test
     fun initializationCanRetryAfterTransientStorageFailure() = runTest {
-        val fixture = harness(FakeLinkDeviceProtocol(), this)
+        val diagnostics = mutableListOf<LinkDiagnosticEvent>()
+        val fixture = harness(FakeLinkDeviceProtocol(), this, diagnostics = diagnostics)
         fixture.store.loadFailure = IllegalStateException("storage unavailable")
 
         fixture.repository.initialize()
@@ -144,6 +146,19 @@ class DeviceLinkRepositoryTest {
         assertEquals(
             RepositoryState.Failed(LinkErrorDomain.STORAGE),
             fixture.repository.state.value,
+        )
+        assertEquals(
+            listOf(
+                LinkDiagnosticEvent(
+                    operation = LinkDiagnosticOperation.INITIALIZE,
+                    stage = LinkDiagnosticStage.PERSISTENCE,
+                    domain = LinkErrorDomain.STORAGE,
+                    reason = LinkDiagnosticReason.PERSISTENCE_FAILURE,
+                    check = LinkDiagnosticCheck.JOURNAL_LOAD,
+                    journalState = LinkDiagnosticJournalState.UNAVAILABLE,
+                ),
+            ),
+            diagnostics,
         )
 
         fixture.store.loadFailure = null
@@ -159,6 +174,32 @@ class DeviceLinkRepositoryTest {
 
         assertEquals(RepositoryInitializationState.Ready, fixture.repository.initialization.value)
         assertEquals(RepositoryState.Idle, fixture.repository.state.value)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun initializationDistinguishesJournalCorruption() = runTest {
+        val diagnostics = mutableListOf<LinkDiagnosticEvent>()
+        val fixture = harness(FakeLinkDeviceProtocol(), this, diagnostics = diagnostics)
+        fixture.store.loadFailure = BindingJournalCorruptedException("canary payload")
+
+        fixture.repository.initialize()
+        advanceUntilIdle()
+
+        assertEquals(RepositoryInitializationState.Failed, fixture.repository.initialization.value)
+        assertEquals(
+            listOf(
+                LinkDiagnosticEvent(
+                    operation = LinkDiagnosticOperation.INITIALIZE,
+                    stage = LinkDiagnosticStage.PERSISTENCE,
+                    domain = LinkErrorDomain.STORAGE,
+                    reason = LinkDiagnosticReason.JOURNAL_CORRUPT,
+                    check = LinkDiagnosticCheck.JOURNAL_LOAD,
+                    journalState = LinkDiagnosticJournalState.UNAVAILABLE,
+                ),
+            ),
+            diagnostics,
+        )
         fixture.repository.shutdown()
     }
 
@@ -814,7 +855,13 @@ class DeviceLinkRepositoryTest {
     @Test
     fun incompatiblePublicStateRemainsProtocolWhileCommitIsUnknown() = runTest {
         val protocol = FakeLinkDeviceProtocol().also { it.committed = true }
-        val fixture = harness(protocol, this, protocol.applicationPassword)
+        val diagnostics = mutableListOf<LinkDiagnosticEvent>()
+        val fixture = harness(
+            protocol,
+            this,
+            protocol.applicationPassword,
+            diagnostics,
+        )
         fixture.store.save(commitUnknown(protocol))
         fixture.transport.publicProtocolMajor = LinkConstants.PROTOCOL_MAJOR + 1
 
@@ -826,6 +873,19 @@ class DeviceLinkRepositoryTest {
             fixture.repository.state.value,
         )
         assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+        assertEquals(
+            listOf(
+                LinkDiagnosticEvent(
+                    operation = LinkDiagnosticOperation.RECOVER,
+                    stage = LinkDiagnosticStage.CONNECT,
+                    domain = LinkErrorDomain.PROTOCOL,
+                    reason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                    check = LinkDiagnosticCheck.PUBLIC_STATE_PROTOCOL_VERSION,
+                    journalState = LinkDiagnosticJournalState.COMMIT_UNKNOWN,
+                ),
+            ),
+            diagnostics,
+        )
         fixture.repository.shutdown()
     }
 
@@ -1106,6 +1166,49 @@ class DeviceLinkRepositoryTest {
                     reason = LinkDiagnosticReason.CONTRACT_MISMATCH,
                     check = LinkDiagnosticCheck.SNAPSHOT_EVENT_SEQUENCE_ZERO,
                     journalState = LinkDiagnosticJournalState.COMMITTED,
+                ),
+            ),
+            diagnostics,
+        )
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun snapshotFailureIsPreservedWhenJournalReconciliationAlsoFails() = runTest {
+        val protocol = FakeLinkDeviceProtocol()
+        val diagnostics = mutableListOf<LinkDiagnosticEvent>()
+        val fixture = harness(protocol, this, diagnostics = diagnostics)
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+        diagnostics.clear()
+
+        protocol.snapshotEventSequence = 0
+        protocol.onSnapshotRequest = {
+            fixture.store.loadFailure = IllegalStateException("journal unavailable")
+        }
+        fixture.repository.refreshSnapshot()
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Failed(LinkErrorDomain.STORAGE), fixture.repository.state.value)
+        assertEquals(
+            listOf(
+                LinkDiagnosticEvent(
+                    operation = LinkDiagnosticOperation.REFRESH,
+                    stage = LinkDiagnosticStage.SNAPSHOT,
+                    domain = LinkErrorDomain.PROTOCOL,
+                    reason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                    check = LinkDiagnosticCheck.SNAPSHOT_EVENT_SEQUENCE_ZERO,
+                    journalState = LinkDiagnosticJournalState.UNAVAILABLE,
+                ),
+                LinkDiagnosticEvent(
+                    operation = LinkDiagnosticOperation.REFRESH,
+                    stage = LinkDiagnosticStage.RECONCILE,
+                    domain = LinkErrorDomain.STORAGE,
+                    reason = LinkDiagnosticReason.PERSISTENCE_FAILURE,
+                    check = LinkDiagnosticCheck.JOURNAL_LOAD,
+                    journalState = LinkDiagnosticJournalState.UNAVAILABLE,
                 ),
             ),
             diagnostics,

@@ -16,6 +16,7 @@ import com.microtech.link.contract.v1.Request
 import com.microtech.link.contract.v1.Response
 import com.microtech.link.qr.LinkQr
 import com.microtech.link.storage.BindingJournal
+import com.microtech.link.storage.BindingJournalCorruptedException
 import com.microtech.link.storage.BindingJournalState
 import com.microtech.link.storage.BindingJournalStore
 import com.microtech.link.storage.CredentialVault
@@ -145,6 +146,7 @@ class DeviceLinkRepository(
                     domain = LinkErrorDomain.STORAGE,
                     error = error,
                     journalState = mutableJournal.value?.state,
+                    journalAvailable = false,
                 )
             } finally {
                 if (!initialized) initializationStarted.set(false)
@@ -329,6 +331,8 @@ class DeviceLinkRepository(
                     domain = primaryDomain,
                     error = error,
                     journalState = mutableJournal.value?.state,
+                    journalAvailable = diagnosticCheck(cleanupError) !=
+                        LinkDiagnosticCheck.JOURNAL_LOAD,
                 )
             }
             if (error is kotlinx.coroutines.CancellationException) {
@@ -360,6 +364,7 @@ class DeviceLinkRepository(
             }
             handleFailure(cleanupError ?: error, operation = LinkDiagnosticOperation.BIND)
         } finally {
+            interruptedDiagnosticStage = null
             teardownSession()
         }
     }
@@ -484,6 +489,7 @@ class DeviceLinkRepository(
                 handleFailure(error, operation = LinkDiagnosticOperation.RECOVER)
             }
         } finally {
+            interruptedDiagnosticStage = null
             teardownSession()
         }
     }
@@ -528,6 +534,7 @@ class DeviceLinkRepository(
                 handleFailure(error, operation = LinkDiagnosticOperation.REFRESH)
             }
         } finally {
+            interruptedDiagnosticStage = null
             teardownSession()
         }
     }
@@ -572,19 +579,43 @@ class DeviceLinkRepository(
             throw LinkException.InvalidWire("connection closed during setup")
         }
         val publicState = activeTransport.readPublicState()
-        LinkWire.validatePublicLinkState(publicState)
+        try {
+            LinkWire.validatePublicLinkState(publicState)
+        } catch (error: LinkException) {
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "invalid public link state",
+                error,
+                diagnosticStage = LinkDiagnosticStage.CONNECT,
+                diagnosticReason = LinkDiagnosticReason.MALFORMED_WIRE,
+                diagnosticCheck = LinkDiagnosticCheck.PUBLIC_STATE_WIRE,
+            )
+        }
         if (info.bootId != publicState.bootId) {
             throw LinkRepositoryException(
                 LinkErrorDomain.PROTOCOL,
                 "device boot id changed during connection setup",
+                diagnosticStage = LinkDiagnosticStage.CONNECT,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.PUBLIC_STATE_BOOT_ID,
             )
         }
-        if (publicState.protocolMajor != LinkConstants.PROTOCOL_MAJOR ||
-            publicState.profileMajor != LinkConstants.PROFILE_MAJOR
-        ) {
+        if (publicState.protocolMajor != LinkConstants.PROTOCOL_MAJOR) {
             throw LinkRepositoryException(
                 LinkErrorDomain.PROTOCOL,
-                "unsupported protocol or profile version",
+                "unsupported protocol version",
+                diagnosticStage = LinkDiagnosticStage.CONNECT,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.PUBLIC_STATE_PROTOCOL_VERSION,
+            )
+        }
+        if (publicState.profileMajor != LinkConstants.PROFILE_MAJOR) {
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "unsupported profile version",
+                diagnosticStage = LinkDiagnosticStage.CONNECT,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.PUBLIC_STATE_PROFILE_VERSION,
             )
         }
         if (discriminator != null &&
@@ -593,6 +624,9 @@ class DeviceLinkRepository(
             throw LinkRepositoryException(
                 LinkErrorDomain.PROTOCOL,
                 "device is no longer in a binding window",
+                diagnosticStage = LinkDiagnosticStage.CONNECT,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.PUBLIC_STATE_BINDABLE,
             )
         }
         if (!isActiveConnection(generation, activeTransport)) {
@@ -616,6 +650,9 @@ class DeviceLinkRepository(
             throw LinkRepositoryException(
                 LinkErrorDomain.STORAGE,
                 "an active binding already exists; clear it before binding again",
+                diagnosticStage = LinkDiagnosticStage.PERSISTENCE,
+                diagnosticReason = LinkDiagnosticReason.STATE_CONFLICT,
+                diagnosticCheck = LinkDiagnosticCheck.ACTIVE_BINDING,
             )
         }
         mutableState.value = RepositoryState.Authenticating
@@ -632,14 +669,21 @@ class DeviceLinkRepository(
         ) {
             setGetCapabilities(GetCapabilitiesRequest.getDefaultInstance())
         }
-        if (capabilitiesResponse.error != LinkError.LINK_ERROR_OK ||
-            capabilitiesResponse.bodyCase != Response.BodyCase.CAPABILITIES
-        ) {
+        if (capabilitiesResponse.error != LinkError.LINK_ERROR_OK) {
             throw LinkRepositoryException(
                 LinkErrorDomain.PROTOCOL,
                 "capabilities request failed",
                 diagnosticStage = LinkDiagnosticStage.CAPABILITIES,
                 diagnosticReason = LinkDiagnosticReason.REMOTE_ERROR,
+                diagnosticCheck = LinkDiagnosticCheck.CAPABILITIES_RESPONSE,
+            )
+        }
+        if (capabilitiesResponse.bodyCase != Response.BodyCase.CAPABILITIES) {
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "capabilities response body is missing",
+                diagnosticStage = LinkDiagnosticStage.CAPABILITIES,
+                diagnosticReason = LinkDiagnosticReason.MALFORMED_WIRE,
                 diagnosticCheck = LinkDiagnosticCheck.CAPABILITIES_RESPONSE,
             )
         }
@@ -653,14 +697,21 @@ class DeviceLinkRepository(
         ) {
             setAuthorizePrepare(AuthorizePrepareRequest.getDefaultInstance())
         }
-        if (prepareResponse.error != LinkError.LINK_ERROR_OK ||
-            prepareResponse.bodyCase != Response.BodyCase.AUTHORIZATION_PREPARE
-        ) {
+        if (prepareResponse.error != LinkError.LINK_ERROR_OK) {
             throw LinkRepositoryException(
                 LinkErrorDomain.PROTOCOL,
                 "prepare request failed",
                 diagnosticStage = LinkDiagnosticStage.AUTHORIZE_PREPARE,
                 diagnosticReason = LinkDiagnosticReason.REMOTE_ERROR,
+                diagnosticCheck = LinkDiagnosticCheck.PREPARE_RESPONSE,
+            )
+        }
+        if (prepareResponse.bodyCase != Response.BodyCase.AUTHORIZATION_PREPARE) {
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "prepare response body is missing",
+                diagnosticStage = LinkDiagnosticStage.AUTHORIZE_PREPARE,
+                diagnosticReason = LinkDiagnosticReason.MALFORMED_WIRE,
                 diagnosticCheck = LinkDiagnosticCheck.PREPARE_RESPONSE,
             )
         }
@@ -1246,6 +1297,8 @@ class DeviceLinkRepository(
     ) {
         if (error is kotlinx.coroutines.CancellationException) throw error
         val stage = diagnosticStage(error)
+        val reason = diagnosticReason(error)
+        val check = diagnosticCheck(error)
         teardownSession()
         withContext(NonCancellable) {
             val journalResult = runCatching { loadJournal() }
@@ -1253,8 +1306,22 @@ class DeviceLinkRepository(
                 mutableState.value = RepositoryState.Failed(LinkErrorDomain.STORAGE)
                 reportFailure(
                     operation = operation,
+                    stage = stage,
+                    domain = recoveryAwareDomain(
+                        errorDomain(error),
+                        mutableJournal.value?.state,
+                    ),
+                    reason = reason,
+                    check = check,
+                    journalState = null,
+                    journalAvailable = false,
+                )
+                reportFailure(
+                    operation = operation,
+                    stage = LinkDiagnosticStage.RECONCILE,
                     domain = LinkErrorDomain.STORAGE,
-                    error = storageError,
+                    reason = diagnosticReason(storageError),
+                    check = diagnosticCheck(storageError),
                     journalState = null,
                     journalAvailable = false,
                 )
@@ -1268,8 +1335,8 @@ class DeviceLinkRepository(
                 operation = operation,
                 stage = stage,
                 domain = recoveryDomain,
-                reason = diagnosticReason(error),
-                check = diagnosticCheck(error),
+                reason = reason,
+                check = check,
                 journalState = journal?.state,
             )
         }
@@ -1282,11 +1349,26 @@ class DeviceLinkRepository(
             val previouslyPublished = mutableJournal.value
             val journalResult = runCatching { loadJournal() }
             val durable = journalResult.getOrElse { storageError ->
+                val interruptionDomain = (mutableState.value as? RepositoryState.Failed)?.domain
+                    ?: recoveryAwareDomain(
+                        LinkErrorDomain.TRANSPORT,
+                        mutableJournal.value?.state,
+                    )
                 mutableState.value = RepositoryState.Failed(LinkErrorDomain.STORAGE)
                 reportFailure(
                     operation = operation,
+                    stage = stage,
+                    domain = interruptionDomain,
+                    reason = LinkDiagnosticReason.INTERRUPTED,
+                    journalState = null,
+                    journalAvailable = false,
+                )
+                reportFailure(
+                    operation = operation,
+                    stage = LinkDiagnosticStage.RECONCILE,
                     domain = LinkErrorDomain.STORAGE,
-                    error = storageError,
+                    reason = diagnosticReason(storageError),
+                    check = diagnosticCheck(storageError),
                     journalState = null,
                     journalAvailable = false,
                 )
@@ -1389,12 +1471,17 @@ class DeviceLinkRepository(
     } catch (error: kotlinx.coroutines.CancellationException) {
         throw error
     } catch (error: Throwable) {
+        val failureReason = if (error is BindingJournalCorruptedException) {
+            LinkDiagnosticReason.JOURNAL_CORRUPT
+        } else {
+            diagnosticReason
+        }
         throw LinkRepositoryException(
             LinkErrorDomain.STORAGE,
             message,
             error,
             diagnosticStage = LinkDiagnosticStage.PERSISTENCE,
-            diagnosticReason = diagnosticReason,
+            diagnosticReason = failureReason,
             diagnosticCheck = diagnosticCheck,
         )
     }
@@ -1433,8 +1520,10 @@ class DeviceLinkRepository(
         domain: LinkErrorDomain,
         error: Throwable,
         journalState: BindingJournalState?,
-        journalAvailable: Boolean = true,
+        journalAvailable: Boolean? = null,
     ) {
+        val resolvedJournalAvailability = journalAvailable
+            ?: (diagnosticCheck(error) != LinkDiagnosticCheck.JOURNAL_LOAD)
         reportFailure(
             operation = operation,
             stage = diagnosticStage(error),
@@ -1442,7 +1531,7 @@ class DeviceLinkRepository(
             reason = diagnosticReason(error),
             check = diagnosticCheck(error),
             journalState = journalState,
-            journalAvailable = journalAvailable,
+            journalAvailable = resolvedJournalAvailability,
         )
     }
 

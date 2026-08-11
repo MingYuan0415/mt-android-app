@@ -119,10 +119,17 @@ class LinkEnvelopeGoldenTest {
         assertEquals(20, exactlyTwenty.size)
         assertEquals(1, LinkWire.parsePublicLinkState(exactlyTwenty).protocolMajor)
 
-        val oversizedRepeatedField = exactlyTwenty + byteArrayOf(0x08, 0x01)
-        assertThrows(LinkException.InvalidWire::class.java) {
-            LinkWire.parsePublicLinkState(oversizedRepeatedField)
+        val exactlyTwentyOne = canonical + byteArrayOf(
+            0x08, 0x01,
+            0x08, 0x01,
+            0x08, 0x01,
+        )
+        assertEquals(21, exactlyTwentyOne.size)
+        assertEquals(1, PublicLinkState.parseFrom(exactlyTwentyOne).protocolMajor)
+        val failure = assertThrows(LinkException.Protocol::class.java) {
+            LinkWire.parsePublicLinkState(exactlyTwentyOne)
         }
+        assertEquals("public link state exceeds 20 bytes", failure.message)
     }
 
     @Test
@@ -134,7 +141,7 @@ class LinkEnvelopeGoldenTest {
                 .setBootId(1)
                 .setStateFlags(flags)
                 .build()
-            assertThrows(LinkException.InvalidWire::class.java) {
+            assertThrows(LinkException.Protocol::class.java) {
                 LinkWire.validatePublicLinkState(state)
             }
         }
@@ -147,7 +154,7 @@ class LinkEnvelopeGoldenTest {
             .setBootId(1)
             .addFlagsValue(2)
             .build()
-        assertThrows(LinkException.InvalidWire::class.java) {
+        assertThrows(LinkException.Protocol::class.java) {
             LinkWire.validateEnvelope(unknown)
         }
     }
@@ -160,7 +167,7 @@ class LinkEnvelopeGoldenTest {
             .addFlags(EnvelopeFlag.ENVELOPE_FLAG_RECOVERY_QUERY)
             .addFlags(EnvelopeFlag.ENVELOPE_FLAG_RECOVERY_QUERY)
             .build()
-        assertThrows(LinkException.InvalidWire::class.java) {
+        assertThrows(LinkException.Protocol::class.java) {
             LinkWire.validateEnvelope(repeated)
         }
     }
@@ -174,7 +181,7 @@ class LinkEnvelopeGoldenTest {
                 .build(),
             bootId = 0,
         )
-        assertThrows(LinkException.InvalidWire::class.java) {
+        assertThrows(LinkException.Protocol::class.java) {
             LinkWire.validateEnvelope(envelope)
         }
     }
@@ -243,21 +250,21 @@ class LinkEnvelopeGoldenTest {
 
     @Test
     fun buildGetAuthorizationRequestRejectsInvalidCredentialId() {
-        assertThrows(LinkException.InvalidWire::class.java) {
+        assertThrows(LinkException.Protocol::class.java) {
             LinkWire.buildGetAuthorizationRequest(
                 credentialId = ByteArray(16),
                 requestId = 1,
                 bootId = 1,
             )
         }
-        assertThrows(LinkException.InvalidWire::class.java) {
+        assertThrows(LinkException.Protocol::class.java) {
             LinkWire.buildGetAuthorizationRequest(
                 credentialId = ByteArray(8) { 1 },
                 requestId = 1,
                 bootId = 1,
             )
         }
-        assertThrows(LinkException.InvalidWire::class.java) {
+        assertThrows(LinkException.Protocol::class.java) {
             LinkWire.buildGetAuthorizationRequest(
                 credentialId = ByteArray(16) { 1 },
                 requestId = 0,

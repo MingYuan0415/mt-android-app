@@ -22,8 +22,10 @@ object LinkServiceDataParser {
             "unsupported advertising version"
         }
         val flags = data[1].toInt() and 0xff
-        require(flags and 0xfe == 0) { "unknown advertising flag bits" }
-        val bindable = flags and 0x01 != 0
+        require(flags and LinkConstants.PUBLIC_LINK_FLAG_BINDABLE.inv() == 0) {
+            "unknown advertising flag bits"
+        }
+        val bindable = flags and LinkConstants.PUBLIC_LINK_FLAG_BINDABLE != 0
         val discriminator = (data[2].toInt() and 0xff) or
             ((data[3].toInt() and 0xff) shl 8) or
             ((data[4].toInt() and 0xff) shl 16)

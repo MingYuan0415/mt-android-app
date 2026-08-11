@@ -10,11 +10,11 @@ import com.microtech.link.contract.v1.Request
 
 object LinkWire {
     fun parsePublicLinkState(value: ByteArray): PublicLinkState {
-        if (value.size > PUBLIC_LINK_STATE_MAX_BYTES) {
-            throw LinkException.InvalidWire("public link state exceeds 20 bytes")
+        if (value.size > LinkConstants.PUBLIC_LINK_STATE_MAX_BYTES) {
+            throw LinkException.Protocol("public link state exceeds 20 bytes")
         }
         val state = runCatching { PublicLinkState.parseFrom(value) }.getOrElse {
-            throw LinkException.InvalidWire("malformed public link state", it)
+            throw LinkException.Protocol("malformed public link state", it)
         }
         validatePublicLinkState(state)
         return state
@@ -22,17 +22,17 @@ object LinkWire {
 
     fun validateEnvelope(envelope: Envelope) {
         if (envelope.protocolMajor != LinkConstants.PROTOCOL_MAJOR) {
-            throw LinkException.InvalidWire("unsupported protocol major")
+            throw LinkException.Protocol("unsupported protocol major")
         }
         if (envelope.bootId == 0L) {
-            throw LinkException.InvalidWire("zero boot id")
+            throw LinkException.Protocol("zero boot id")
         }
         val flags = envelope.flagsValueList
         if (flags.size > 1) {
-            throw LinkException.InvalidWire("envelope flag must appear at most once")
+            throw LinkException.Protocol("envelope flag must appear at most once")
         }
         if (flags.any { it != EnvelopeFlag.ENVELOPE_FLAG_RECOVERY_QUERY_VALUE }) {
-            throw LinkException.InvalidWire("unknown envelope flag")
+            throw LinkException.Protocol("unknown envelope flag")
         }
     }
 
@@ -40,16 +40,16 @@ object LinkWire {
         if (state.protocolMajor !in 0..127 || state.protocolMinor !in 0..127 ||
             state.profileMajor !in 0..127 || state.profileMinor !in 0..127
         ) {
-            throw LinkException.InvalidWire("version field exceeds single-byte varint")
+            throw LinkException.Protocol("version field exceeds single-byte varint")
         }
         if (state.bootId == 0L) {
-            throw LinkException.InvalidWire("zero boot id")
+            throw LinkException.Protocol("zero boot id")
         }
-        if (state.stateFlags and PUBLIC_LINK_STATE_FLAG_MASK.inv() != 0) {
-            throw LinkException.InvalidWire("unknown public link state flag")
+        if (state.stateFlags and LinkConstants.PUBLIC_LINK_FLAG_MASK.inv() != 0) {
+            throw LinkException.Protocol("unknown public link state flag")
         }
-        if (state.serializedSize > 20) {
-            throw LinkException.InvalidWire("public link state exceeds 20 bytes")
+        if (state.serializedSize > LinkConstants.PUBLIC_LINK_STATE_MAX_BYTES) {
+            throw LinkException.Protocol("public link state exceeds 20 bytes")
         }
     }
 
@@ -68,10 +68,10 @@ object LinkWire {
         if (credentialId.size != LinkConstants.QR_POP_BYTES ||
             credentialId.none { it != 0.toByte() }
         ) {
-            throw LinkException.InvalidWire("credential id must be 16 nonzero bytes")
+            throw LinkException.Protocol("credential id must be 16 nonzero bytes")
         }
         if (requestId == 0L) {
-            throw LinkException.InvalidWire("zero request id")
+            throw LinkException.Protocol("zero request id")
         }
         val request = Request.newBuilder()
             .setRequestId(requestId)
@@ -88,6 +88,4 @@ object LinkWire {
             .build()
     }
 
-    private const val PUBLIC_LINK_STATE_FLAG_MASK = 0x03
-    private const val PUBLIC_LINK_STATE_MAX_BYTES = 20
 }

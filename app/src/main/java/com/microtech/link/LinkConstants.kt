@@ -26,6 +26,11 @@ object LinkConstants {
     const val SESSION_TRANSPORT_HANDSHAKE = 0x00
     const val SESSION_TRANSPORT_ENCRYPTED = 0x01
 
+    const val PUBLIC_LINK_FLAG_BINDABLE = 0x01
+    const val PUBLIC_LINK_FLAG_BOUND = 0x02
+    const val PUBLIC_LINK_FLAG_MASK = PUBLIC_LINK_FLAG_BINDABLE or PUBLIC_LINK_FLAG_BOUND
+    const val PUBLIC_LINK_STATE_MAX_BYTES = 20
+
     const val PREFERRED_ATT_MTU = 498
     const val DEFAULT_ATT_MTU = 23
     const val REASSEMBLY_IDLE_MS = 5_000L
@@ -40,6 +45,10 @@ object LinkConstants {
     const val QR_EXPIRES_IN_MS_MAX = 3_600_000L
 
     const val SECURITY_USERNAME = "microtech"
+    const val PROTOCOMM_SECURITY_VERSION = 2
+    const val PROTOCOMM_SECURITY_PATCH_VERSION = 1
+    const val SECURITY_ENCRYPTION_KEY_BYTES = 16
+    const val MAXIMUM_BONDS = 1
 
     val SERVICE_UUID: UUID = UUID.fromString("3e203192-b4bb-4e59-a28a-3d1157854ea3")
     val LINK_STATE_UUID: UUID = UUID.fromString("a4781f24-dc6b-44eb-864f-23a8a4ef82b5")

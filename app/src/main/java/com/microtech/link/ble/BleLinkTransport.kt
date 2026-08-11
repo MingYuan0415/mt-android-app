@@ -145,8 +145,8 @@ class BleLinkTransport(
         }.onFailure { error ->
             Log.e(
                 LOG_TAG,
-                "attempt=$attemptId connect_failed type=${error::class.simpleName} " +
-                    "detail=${error.message}",
+                "attempt=$attemptId connect_failed " +
+                    "reason=${classifyBleFailure(error).name.lowercase()}",
             )
             disconnectInternal(emitEvent = false)
         }.getOrElse { error -> throw normalizedBluetoothFailure(error) }
@@ -1193,6 +1193,41 @@ internal data class AdvertisementMetadataAdvisory(
     val code: String,
     val detail: String,
 )
+
+internal enum class BleFailureDiagnostic {
+    CANCELLED,
+    PERMISSION,
+    INVALID_ADVERTISEMENT,
+    INVALID_FRAME,
+    INVALID_WIRE,
+    PROTOCOL,
+    GATT_PROFILE,
+    GATT_SECURITY,
+    BOND_REPLACEMENT_REQUIRED,
+    AUTHENTICATION,
+    SESSION_EXHAUSTED,
+    NO_RECOVERY_CANDIDATE,
+    INTERNAL,
+    UNEXPECTED,
+}
+
+internal fun classifyBleFailure(error: Throwable): BleFailureDiagnostic = when (error) {
+    is kotlinx.coroutines.CancellationException -> BleFailureDiagnostic.CANCELLED
+    is SecurityException -> BleFailureDiagnostic.PERMISSION
+    is LinkException.InvalidAdvertisement -> BleFailureDiagnostic.INVALID_ADVERTISEMENT
+    is LinkException.InvalidFrame -> BleFailureDiagnostic.INVALID_FRAME
+    is LinkException.InvalidWire -> BleFailureDiagnostic.INVALID_WIRE
+    is LinkException.Protocol -> BleFailureDiagnostic.PROTOCOL
+    is LinkException.GattProfile -> BleFailureDiagnostic.GATT_PROFILE
+    is LinkException.GattSecurity -> BleFailureDiagnostic.GATT_SECURITY
+    is LinkException.BondReplacementRequired ->
+        BleFailureDiagnostic.BOND_REPLACEMENT_REQUIRED
+    is LinkException.Authentication -> BleFailureDiagnostic.AUTHENTICATION
+    is LinkException.SessionExhausted -> BleFailureDiagnostic.SESSION_EXHAUSTED
+    is LinkException.NoRecoveryCandidate -> BleFailureDiagnostic.NO_RECOVERY_CANDIDATE
+    is LinkException.Internal -> BleFailureDiagnostic.INTERNAL
+    else -> BleFailureDiagnostic.UNEXPECTED
+}
 
 private const val EXPECTED_ADVERTISE_FLAGS = 0x06
 

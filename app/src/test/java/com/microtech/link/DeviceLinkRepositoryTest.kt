@@ -1076,7 +1076,8 @@ class DeviceLinkRepositoryTest {
     fun zeroEventSequenceSnapshotIsRejectedAsProtocol() = runTest {
         val protocol = FakeLinkDeviceProtocol()
         protocol.snapshotEventSequence = 0
-        val fixture = harness(protocol, this)
+        val diagnostics = mutableListOf<LinkDiagnosticEvent>()
+        val fixture = harness(protocol, this, diagnostics = diagnostics)
 
         fixture.repository.startBinding(validQr())
         advanceUntilIdle()
@@ -1084,6 +1085,19 @@ class DeviceLinkRepositoryTest {
         assertEquals(
             RepositoryState.Failed(LinkErrorDomain.PROTOCOL),
             fixture.repository.state.value,
+        )
+        assertEquals(
+            listOf(
+                LinkDiagnosticEvent(
+                    operation = LinkDiagnosticOperation.BIND,
+                    stage = LinkDiagnosticStage.SNAPSHOT,
+                    domain = LinkErrorDomain.PROTOCOL,
+                    reason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                    check = LinkDiagnosticCheck.SNAPSHOT_EVENT_SEQUENCE_ZERO,
+                    journalState = LinkDiagnosticJournalState.COMMITTED,
+                ),
+            ),
+            diagnostics,
         )
         fixture.repository.shutdown()
     }
@@ -1161,6 +1175,7 @@ class DeviceLinkRepositoryTest {
         protocol: FakeLinkDeviceProtocol,
         scope: TestScope,
         initialDevicePassword: ByteArray = validQr().popCopy(),
+        diagnostics: MutableList<LinkDiagnosticEvent>? = null,
     ): Harness {
         val device = FakeDeviceLinkDevice(
             initialPassword = initialDevicePassword,
@@ -1179,6 +1194,7 @@ class DeviceLinkRepositoryTest {
             clock = { scope.testScheduler.currentTime },
             monotonicClock = { scope.testScheduler.currentTime },
             commitPollIntervalMillis = 1_000,
+            diagnosticSink = LinkDiagnosticSink { event -> diagnostics?.let { it += event } },
             scope = scope,
         )
         return Harness(repository, transport, store, vault)

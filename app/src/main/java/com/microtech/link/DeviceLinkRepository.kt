@@ -63,6 +63,9 @@ class LinkRepositoryException(
     val domain: LinkErrorDomain,
     message: String,
     cause: Throwable? = null,
+    val diagnosticStage: LinkDiagnosticStage? = null,
+    val diagnosticReason: LinkDiagnosticReason = LinkDiagnosticReason.INTERNAL,
+    val diagnosticCheck: LinkDiagnosticCheck? = null,
 ) : Exception(message, cause)
 
 sealed interface RepositoryState {
@@ -86,6 +89,7 @@ class DeviceLinkRepository(
     private val clock: () -> Long = System::currentTimeMillis,
     private val monotonicClock: () -> Long = { System.nanoTime() / 1_000_000L },
     private val commitPollIntervalMillis: Long = 2_000L,
+    private val diagnosticSink: LinkDiagnosticSink = LinkDiagnosticSink.NONE,
     scope: CoroutineScope? = null,
 ) {
     private val repositoryScope = scope ?: CoroutineScope(SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
@@ -109,6 +113,10 @@ class DeviceLinkRepository(
     private var transportEventsJob: Job? = null
     @Volatile
     private var connectionOwnerJob: Job? = null
+    @Volatile
+    private var activeDiagnosticStage: LinkDiagnosticStage? = null
+    @Volatile
+    private var interruptedDiagnosticStage: LinkDiagnosticStage? = null
     private val connectionGenerations = AtomicLong()
     @Volatile
     private var activeConnectionGeneration = 0L
@@ -123,6 +131,7 @@ class DeviceLinkRepository(
         val started = launchOperation(replaceActive = false, nonCancellable = true) {
             var initialized = false
             try {
+                activeDiagnosticStage = LinkDiagnosticStage.PERSISTENCE
                 mutableInitialization.value = RepositoryInitializationState.Loading
                 mutableJournal.value = loadJournal()
                 mutableInitialization.value = RepositoryInitializationState.Ready
@@ -131,6 +140,12 @@ class DeviceLinkRepository(
             } catch (error: Throwable) {
                 mutableInitialization.value = RepositoryInitializationState.Failed
                 mutableState.value = RepositoryState.Failed(LinkErrorDomain.STORAGE)
+                reportFailure(
+                    operation = LinkDiagnosticOperation.INITIALIZE,
+                    domain = LinkErrorDomain.STORAGE,
+                    error = error,
+                    journalState = mutableJournal.value?.state,
+                )
             } finally {
                 if (!initialized) initializationStarted.set(false)
             }
@@ -155,6 +170,7 @@ class DeviceLinkRepository(
     fun cancelBinding() {
         launchOperation(nonCancellable = true) {
             try {
+                activeDiagnosticStage = LinkDiagnosticStage.RECONCILE
                 teardownSession()
                 val current = loadJournal()
                 mutableJournal.value = current
@@ -184,7 +200,14 @@ class DeviceLinkRepository(
                 }
             } catch (error: Throwable) {
                 teardownSession()
-                mutableState.value = RepositoryState.Failed(errorDomain(error))
+                val domain = errorDomain(error)
+                mutableState.value = RepositoryState.Failed(domain)
+                reportFailure(
+                    operation = LinkDiagnosticOperation.CANCEL,
+                    domain = domain,
+                    error = error,
+                    journalState = mutableJournal.value?.state,
+                )
             }
         }
     }
@@ -192,6 +215,7 @@ class DeviceLinkRepository(
     fun disconnectForHostLoss() {
         launchOperation(nonCancellable = true) {
             try {
+                activeDiagnosticStage = LinkDiagnosticStage.RECONCILE
                 teardownSession()
                 val current = loadJournal()
                 mutableJournal.value = current
@@ -214,7 +238,14 @@ class DeviceLinkRepository(
                 }
             } catch (error: Throwable) {
                 teardownSession()
-                mutableState.value = RepositoryState.Failed(errorDomain(error))
+                val domain = errorDomain(error)
+                mutableState.value = RepositoryState.Failed(domain)
+                reportFailure(
+                    operation = LinkDiagnosticOperation.HOST_LOSS,
+                    domain = domain,
+                    error = error,
+                    journalState = mutableJournal.value?.state,
+                )
             }
         }
     }
@@ -233,6 +264,7 @@ class DeviceLinkRepository(
             nonCancellable = true,
         ) {
             try {
+                activeDiagnosticStage = LinkDiagnosticStage.PERSISTENCE
                 val current = if (expectedUpdatedAtMillis == null) null else loadJournal()
                 if (expectedUpdatedAtMillis != null) mutableJournal.value = current
                 if (expectedUpdatedAtMillis != null &&
@@ -248,7 +280,14 @@ class DeviceLinkRepository(
                 }
             } catch (error: Throwable) {
                 teardownSession()
-                mutableState.value = RepositoryState.Failed(errorDomain(error))
+                val domain = errorDomain(error)
+                mutableState.value = RepositoryState.Failed(domain)
+                reportFailure(
+                    operation = LinkDiagnosticOperation.CLEAR,
+                    domain = domain,
+                    error = error,
+                    journalState = mutableJournal.value?.state,
+                )
             }
         }
     }
@@ -258,6 +297,7 @@ class DeviceLinkRepository(
     }
 
     private suspend fun runBinding(discriminator: Int, pop: ByteArray) {
+        activeDiagnosticStage = LinkDiagnosticStage.CONNECT
         teardownSession()
         try {
             val activeTransport = connectAndValidate(discriminator = discriminator)
@@ -279,6 +319,18 @@ class DeviceLinkRepository(
             } catch (cleanup: Throwable) {
                 cleanup
             }
+            if (cleanupError != null && error !is kotlinx.coroutines.CancellationException) {
+                val primaryDomain = recoveryAwareDomain(
+                    errorDomain(error),
+                    mutableJournal.value?.state,
+                )
+                reportFailure(
+                    operation = LinkDiagnosticOperation.BIND,
+                    domain = primaryDomain,
+                    error = error,
+                    journalState = mutableJournal.value?.state,
+                )
+            }
             if (error is kotlinx.coroutines.CancellationException) {
                 if (kotlinx.coroutines.currentCoroutineContext().isActive) {
                     handleFailure(
@@ -286,24 +338,34 @@ class DeviceLinkRepository(
                             LinkErrorDomain.TRANSPORT,
                             "transport cancelled the binding exchange",
                             error,
+                            diagnosticReason = LinkDiagnosticReason.INTERRUPTED,
                         ),
+                        operation = LinkDiagnosticOperation.BIND,
                     )
                 } else {
                     if (cleanupError != null) {
-                        mutableState.value = RepositoryState.Failed(errorDomain(cleanupError))
+                        val domain = errorDomain(cleanupError)
+                        mutableState.value = RepositoryState.Failed(domain)
+                        reportFailure(
+                            operation = LinkDiagnosticOperation.BIND,
+                            domain = domain,
+                            error = cleanupError,
+                            journalState = mutableJournal.value?.state,
+                        )
                     } else {
-                        reconcileInterruptedOperation()
+                        reconcileInterruptedOperation(LinkDiagnosticOperation.BIND)
                     }
                 }
                 return
             }
-            handleFailure(cleanupError ?: error)
+            handleFailure(cleanupError ?: error, operation = LinkDiagnosticOperation.BIND)
         } finally {
             teardownSession()
         }
     }
 
     private suspend fun runRecovery() {
+        activeDiagnosticStage = LinkDiagnosticStage.PERSISTENCE
         teardownSession()
         try {
             val current = loadJournal()
@@ -406,18 +468,20 @@ class DeviceLinkRepository(
         } catch (error: Throwable) {
             if (error is kotlinx.coroutines.CancellationException) {
                 if (!kotlinx.coroutines.currentCoroutineContext().isActive) {
-                    reconcileInterruptedOperation()
+                    reconcileInterruptedOperation(LinkDiagnosticOperation.RECOVER)
                 } else {
                     handleFailure(
                         LinkRepositoryException(
                             LinkErrorDomain.TRANSPORT,
                             "transport cancelled the recovery exchange",
                             error,
+                            diagnosticReason = LinkDiagnosticReason.INTERRUPTED,
                         ),
+                        operation = LinkDiagnosticOperation.RECOVER,
                     )
                 }
             } else {
-                handleFailure(error)
+                handleFailure(error, operation = LinkDiagnosticOperation.RECOVER)
             }
         } finally {
             teardownSession()
@@ -425,6 +489,7 @@ class DeviceLinkRepository(
     }
 
     private suspend fun runRefreshSnapshot() {
+        activeDiagnosticStage = LinkDiagnosticStage.PERSISTENCE
         teardownSession()
         try {
             val current = mutableJournal.value
@@ -447,18 +512,20 @@ class DeviceLinkRepository(
         } catch (error: Throwable) {
             if (error is kotlinx.coroutines.CancellationException) {
                 if (!kotlinx.coroutines.currentCoroutineContext().isActive) {
-                    reconcileInterruptedOperation()
+                    reconcileInterruptedOperation(LinkDiagnosticOperation.REFRESH)
                 } else {
                     handleFailure(
                         LinkRepositoryException(
                             LinkErrorDomain.TRANSPORT,
                             "transport cancelled the snapshot refresh",
                             error,
+                            diagnosticReason = LinkDiagnosticReason.INTERRUPTED,
                         ),
+                        operation = LinkDiagnosticOperation.REFRESH,
                     )
                 }
             } else {
-                handleFailure(error)
+                handleFailure(error, operation = LinkDiagnosticOperation.REFRESH)
             }
         } finally {
             teardownSession()
@@ -470,6 +537,7 @@ class DeviceLinkRepository(
         suppliedTransport: LinkTransport? = null,
         operationOwnerJob: Job? = null,
     ): LinkTransport {
+        activeDiagnosticStage = LinkDiagnosticStage.CONNECT
         mutableState.value = RepositoryState.Connecting()
         val activeTransport = suppliedTransport ?: transportFactory(discriminator)
         val generation = connectionGenerations.incrementAndGet()
@@ -551,13 +619,16 @@ class DeviceLinkRepository(
             )
         }
         mutableState.value = RepositoryState.Authenticating
+        activeDiagnosticStage = LinkDiagnosticStage.SECURITY_BOOTSTRAP
         val activeSession = requireNotNull(session)
         activeSession.bootstrap(pop)
         val bootId = activeTransport.readPublicState().bootId
+        activeDiagnosticStage = LinkDiagnosticStage.CAPABILITIES
         val capabilitiesResponse = request(
             activeSession,
             LinkChannel.SESSION,
             bootId,
+            LinkDiagnosticStage.CAPABILITIES,
         ) {
             setGetCapabilities(GetCapabilitiesRequest.getDefaultInstance())
         }
@@ -567,13 +638,18 @@ class DeviceLinkRepository(
             throw LinkRepositoryException(
                 LinkErrorDomain.PROTOCOL,
                 "capabilities request failed",
+                diagnosticStage = LinkDiagnosticStage.CAPABILITIES,
+                diagnosticReason = LinkDiagnosticReason.REMOTE_ERROR,
+                diagnosticCheck = LinkDiagnosticCheck.CAPABILITIES_RESPONSE,
             )
         }
         validateCapabilities(capabilitiesResponse.capabilities)
+        activeDiagnosticStage = LinkDiagnosticStage.AUTHORIZE_PREPARE
         val prepareResponse = request(
             activeSession,
             LinkChannel.SESSION,
             bootId,
+            LinkDiagnosticStage.AUTHORIZE_PREPARE,
         ) {
             setAuthorizePrepare(AuthorizePrepareRequest.getDefaultInstance())
         }
@@ -583,6 +659,9 @@ class DeviceLinkRepository(
             throw LinkRepositoryException(
                 LinkErrorDomain.PROTOCOL,
                 "prepare request failed",
+                diagnosticStage = LinkDiagnosticStage.AUTHORIZE_PREPARE,
+                diagnosticReason = LinkDiagnosticReason.REMOTE_ERROR,
+                diagnosticCheck = LinkDiagnosticCheck.PREPARE_RESPONSE,
             )
         }
         val prepare = prepareResponse.authorizationPrepare
@@ -592,7 +671,13 @@ class DeviceLinkRepository(
             prepare.applicationPassword.size() < 16 ||
             prepare.expiresInMs !in 1..LinkConstants.QR_EXPIRES_IN_MS_MAX
         ) {
-            throw LinkRepositoryException(LinkErrorDomain.PROTOCOL, "invalid prepare response")
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "invalid prepare response",
+                diagnosticStage = LinkDiagnosticStage.AUTHORIZE_PREPARE,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.PREPARE_FIELDS,
+            )
         }
         val applicationPassword = prepare.applicationPassword.toByteArray()
         val wrapped = try {
@@ -624,6 +709,7 @@ class DeviceLinkRepository(
     ) {
         var pending = prepared
         val bootId = activeTransport.readPublicState().bootId
+        activeDiagnosticStage = LinkDiagnosticStage.CONFIRMATION
         while (true) {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val now = clock()
@@ -634,12 +720,15 @@ class DeviceLinkRepository(
                 throw LinkRepositoryException(
                     LinkErrorDomain.CONFIRMATION_TIMEOUT,
                     "local confirmation window expired",
+                    diagnosticStage = LinkDiagnosticStage.CONFIRMATION,
+                    diagnosticReason = LinkDiagnosticReason.CONFIRMATION_TIMEOUT,
                 )
             }
             val inFlight = pending.markCommitInFlight(now)
             saveJournal(inFlight)
             mutableJournal.value = inFlight
             mutableState.value = RepositoryState.Committing
+            activeDiagnosticStage = LinkDiagnosticStage.AUTHORIZE_COMMIT
             val response = sendCommit(activeTransport, inFlight, bootId)
             when (response.error) {
                 LinkError.LINK_ERROR_OK -> {
@@ -647,6 +736,9 @@ class DeviceLinkRepository(
                         throw LinkRepositoryException(
                             LinkErrorDomain.RECOVERY_PENDING,
                             "commit returned a malformed success",
+                            diagnosticStage = LinkDiagnosticStage.AUTHORIZE_COMMIT,
+                            diagnosticReason = LinkDiagnosticReason.MALFORMED_WIRE,
+                            diagnosticCheck = LinkDiagnosticCheck.COMMIT_RESPONSE,
                         )
                     }
                     val result = response.authorizationResult
@@ -654,6 +746,9 @@ class DeviceLinkRepository(
                         throw LinkRepositoryException(
                             LinkErrorDomain.RECOVERY_PENDING,
                             "commit returned an invalid authorization state",
+                            diagnosticStage = LinkDiagnosticStage.AUTHORIZE_COMMIT,
+                            diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                            diagnosticCheck = LinkDiagnosticCheck.COMMIT_AUTHORIZATION_STATE,
                         )
                     }
                     val resultCredentialId = result.credentialId.toByteArray()
@@ -663,18 +758,27 @@ class DeviceLinkRepository(
                         throw LinkRepositoryException(
                             LinkErrorDomain.RECOVERY_PENDING,
                             "commit returned an invalid credential id",
+                            diagnosticStage = LinkDiagnosticStage.AUTHORIZE_COMMIT,
+                            diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                            diagnosticCheck = LinkDiagnosticCheck.COMMIT_CREDENTIAL_ID_SHAPE,
                         )
                     }
                     if (!resultCredentialId.contentEquals(inFlight.credentialId)) {
                         throw LinkRepositoryException(
                             LinkErrorDomain.RECOVERY_PENDING,
                             "commit returned an ambiguous credential id",
+                            diagnosticStage = LinkDiagnosticStage.AUTHORIZE_COMMIT,
+                            diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                            diagnosticCheck = LinkDiagnosticCheck.COMMIT_CREDENTIAL_ID_MATCH,
                         )
                     }
                     if (result.deviceAuthorizationId.size() <= 0) {
                         throw LinkRepositoryException(
                             LinkErrorDomain.RECOVERY_PENDING,
                             "commit returned an invalid authorization id",
+                            diagnosticStage = LinkDiagnosticStage.AUTHORIZE_COMMIT,
+                            diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                            diagnosticCheck = LinkDiagnosticCheck.COMMIT_AUTHORIZATION_ID,
                         )
                     }
                     val committed = inFlight.markCommitted(
@@ -690,6 +794,7 @@ class DeviceLinkRepository(
                     saveJournal(pending)
                     mutableJournal.value = pending
                     mutableState.value = RepositoryState.AwaitingConfirmation(pending.expiresAtMillis!!)
+                    activeDiagnosticStage = LinkDiagnosticStage.CONFIRMATION
                     delay(commitPollIntervalMillis)
                 }
                 LinkError.LINK_ERROR_INVALID_ARGUMENT -> {
@@ -699,11 +804,17 @@ class DeviceLinkRepository(
                     throw LinkRepositoryException(
                         LinkErrorDomain.PROTOCOL,
                         "commit failed with ${response.error}",
+                        diagnosticStage = LinkDiagnosticStage.AUTHORIZE_COMMIT,
+                        diagnosticReason = LinkDiagnosticReason.REMOTE_ERROR,
+                        diagnosticCheck = LinkDiagnosticCheck.COMMIT_REMOTE_ERROR,
                     )
                 }
                 else -> throw LinkRepositoryException(
                     LinkErrorDomain.RECOVERY_PENDING,
                     "commit result is uncertain after ${response.error}",
+                    diagnosticStage = LinkDiagnosticStage.AUTHORIZE_COMMIT,
+                    diagnosticReason = LinkDiagnosticReason.RECOVERY_PENDING,
+                    diagnosticCheck = LinkDiagnosticCheck.COMMIT_REMOTE_ERROR,
                 )
             }
         }
@@ -718,6 +829,7 @@ class DeviceLinkRepository(
             requireNotNull(session),
             LinkChannel.SESSION,
             bootId,
+            LinkDiagnosticStage.AUTHORIZE_COMMIT,
         ) {
             setAuthorizeCommit(
                 AuthorizeCommitRequest.newBuilder()
@@ -731,6 +843,9 @@ class DeviceLinkRepository(
                 LinkErrorDomain.RECOVERY_PENDING,
                 "commit response was malformed; recover before retrying",
                 error,
+                diagnosticStage = LinkDiagnosticStage.AUTHORIZE_COMMIT,
+                diagnosticReason = error.diagnosticReason,
+                diagnosticCheck = error.diagnosticCheck,
             )
         }
         throw error
@@ -741,6 +856,7 @@ class DeviceLinkRepository(
             .takeIf { it.state == BindingJournalState.COMMITTED }
             ?: throw LinkRepositoryException(LinkErrorDomain.STORAGE, "binding was not committed")
         mutableState.value = RepositoryState.Restoring
+        activeDiagnosticStage = LinkDiagnosticStage.SECURITY_BOOTSTRAP
         val activeSession = requireNotNull(session)
         activeSession.close()
         val longTermPassword = unwrapCredential(committed.wrappedCredential)
@@ -756,6 +872,7 @@ class DeviceLinkRepository(
         current: BindingJournal,
     ): BindingJournal {
         mutableState.value = RepositoryState.Restoring
+        activeDiagnosticStage = LinkDiagnosticStage.SECURITY_BOOTSTRAP
         val activeSession = requireNotNull(session)
         val longTermPassword = unwrapCredential(current.wrappedCredential)
         try {
@@ -770,6 +887,7 @@ class DeviceLinkRepository(
     }
 
     private suspend fun queryAuthorization(current: BindingJournal): BindingJournal {
+        activeDiagnosticStage = LinkDiagnosticStage.AUTHORIZATION_RECOVERY
         val bootId = current.bootId
         val activeSession = requireNotNull(session)
         val response = try {
@@ -781,6 +899,7 @@ class DeviceLinkRepository(
                     requestId = activeSession.nextRequestId(),
                     bootId = bootId,
                 ),
+                LinkDiagnosticStage.AUTHORIZATION_RECOVERY,
             )
         } catch (error: LinkRepositoryException) {
             if (error.domain == LinkErrorDomain.PROTOCOL) {
@@ -788,6 +907,9 @@ class DeviceLinkRepository(
                     LinkErrorDomain.RECOVERY_PENDING,
                     "authorization recovery response was malformed; retry later",
                     error,
+                    diagnosticStage = LinkDiagnosticStage.AUTHORIZATION_RECOVERY,
+                    diagnosticReason = error.diagnosticReason,
+                    diagnosticCheck = error.diagnosticCheck,
                 )
             }
             throw error
@@ -798,6 +920,9 @@ class DeviceLinkRepository(
                     throw LinkRepositoryException(
                         LinkErrorDomain.RECOVERY_PENDING,
                         "authorization recovery returned a malformed success",
+                        diagnosticStage = LinkDiagnosticStage.AUTHORIZATION_RECOVERY,
+                        diagnosticReason = LinkDiagnosticReason.MALFORMED_WIRE,
+                        diagnosticCheck = LinkDiagnosticCheck.RECOVERY_RESPONSE,
                     )
                 }
                 val result = response.authorizationResult
@@ -805,6 +930,9 @@ class DeviceLinkRepository(
                     throw LinkRepositoryException(
                         LinkErrorDomain.RECOVERY_PENDING,
                         "authorization recovery returned an invalid state",
+                        diagnosticStage = LinkDiagnosticStage.AUTHORIZATION_RECOVERY,
+                        diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                        diagnosticCheck = LinkDiagnosticCheck.RECOVERY_AUTHORIZATION_STATE,
                     )
                 }
                 val resultCredentialId = result.credentialId.toByteArray()
@@ -814,6 +942,9 @@ class DeviceLinkRepository(
                     throw LinkRepositoryException(
                         LinkErrorDomain.RECOVERY_PENDING,
                         "authorization recovery returned an invalid credential id",
+                        diagnosticStage = LinkDiagnosticStage.AUTHORIZATION_RECOVERY,
+                        diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                        diagnosticCheck = LinkDiagnosticCheck.RECOVERY_CREDENTIAL_ID_SHAPE,
                     )
                 }
                 if (!resultCredentialId.contentEquals(current.credentialId)) {
@@ -823,6 +954,9 @@ class DeviceLinkRepository(
                         throw LinkRepositoryException(
                             LinkErrorDomain.RECOVERY_PENDING,
                             "authorization recovery returned an invalid authorization id",
+                            diagnosticStage = LinkDiagnosticStage.AUTHORIZATION_RECOVERY,
+                            diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                            diagnosticCheck = LinkDiagnosticCheck.RECOVERY_AUTHORIZATION_ID,
                         )
                     }
                     current.markCommitted(result.deviceAuthorizationId.toByteArray(), clock())
@@ -832,21 +966,29 @@ class DeviceLinkRepository(
             LinkError.LINK_ERROR_UNAVAILABLE -> throw LinkRepositoryException(
                 LinkErrorDomain.RECOVERY_PENDING,
                 "authorization recovery is temporarily unavailable; retry later",
+                diagnosticStage = LinkDiagnosticStage.AUTHORIZATION_RECOVERY,
+                diagnosticReason = LinkDiagnosticReason.RECOVERY_PENDING,
+                diagnosticCheck = LinkDiagnosticCheck.RECOVERY_REMOTE_ERROR,
             )
             else -> throw LinkRepositoryException(
                 LinkErrorDomain.RECOVERY_PENDING,
                 "authorization recovery failed with ${response.error}",
+                diagnosticStage = LinkDiagnosticStage.AUTHORIZATION_RECOVERY,
+                diagnosticReason = LinkDiagnosticReason.RECOVERY_PENDING,
+                diagnosticCheck = LinkDiagnosticCheck.RECOVERY_REMOTE_ERROR,
             )
         }
     }
 
     private suspend fun publishSnapshot(committed: BindingJournal) {
+        activeDiagnosticStage = LinkDiagnosticStage.SNAPSHOT
         val connection = activeConnectionSnapshot()
         val bootId = committed.bootId
         val response = request(
             connection.session,
             LinkChannel.SESSION,
             bootId,
+            LinkDiagnosticStage.SNAPSHOT,
         ) {
             setGetLinkSnapshot(GetLinkSnapshotRequest.getDefaultInstance())
         }
@@ -854,16 +996,28 @@ class DeviceLinkRepository(
             throw LinkRepositoryException(
                 LinkErrorDomain.PROTOCOL,
                 "snapshot failed with ${response.error}",
+                diagnosticStage = LinkDiagnosticStage.SNAPSHOT,
+                diagnosticReason = LinkDiagnosticReason.REMOTE_ERROR,
+                diagnosticCheck = LinkDiagnosticCheck.SNAPSHOT_REMOTE_ERROR,
             )
         }
         if (response.bodyCase != Response.BodyCase.SNAPSHOT) {
-            throw LinkRepositoryException(LinkErrorDomain.PROTOCOL, "expected a snapshot response")
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "expected a snapshot response",
+                diagnosticStage = LinkDiagnosticStage.SNAPSHOT,
+                diagnosticReason = LinkDiagnosticReason.MALFORMED_WIRE,
+                diagnosticCheck = LinkDiagnosticCheck.SNAPSHOT_BODY,
+            )
         }
         val eventSequence = response.snapshot.eventSequence
         if (eventSequence == 0L) {
             throw LinkRepositoryException(
                 LinkErrorDomain.PROTOCOL,
                 "snapshot has a zero event sequence",
+                diagnosticStage = LinkDiagnosticStage.SNAPSHOT,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.SNAPSHOT_EVENT_SEQUENCE_ZERO,
             )
         }
         if (lastSnapshotEventSequenceBootId == bootId &&
@@ -872,19 +1026,64 @@ class DeviceLinkRepository(
             throw LinkRepositoryException(
                 LinkErrorDomain.PROTOCOL,
                 "snapshot event sequence regressed",
+                diagnosticStage = LinkDiagnosticStage.SNAPSHOT,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.SNAPSHOT_EVENT_SEQUENCE_REGRESSED,
             )
         }
         val linkState = response.snapshot.linkState
-        if (linkState.bootId != bootId ||
-            linkState.bindingState != BindingState.BINDING_STATE_BOUND ||
-            linkState.authorizationState != AuthorizationState.AUTHORIZATION_STATE_AUTHORIZED ||
-            !linkState.encrypted ||
-            !linkState.secureConnectionsBondVerified ||
-            !linkState.identityKnown
-        ) {
+        if (linkState.bootId != bootId) {
             throw LinkRepositoryException(
                 LinkErrorDomain.PROTOCOL,
-                "snapshot does not match the committed binding",
+                "snapshot boot id does not match the session",
+                diagnosticStage = LinkDiagnosticStage.SNAPSHOT,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.SNAPSHOT_BOOT_ID,
+            )
+        }
+        if (linkState.bindingState != BindingState.BINDING_STATE_BOUND) {
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "snapshot binding state is not bound",
+                diagnosticStage = LinkDiagnosticStage.SNAPSHOT,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.SNAPSHOT_BINDING_STATE,
+            )
+        }
+        if (linkState.authorizationState != AuthorizationState.AUTHORIZATION_STATE_AUTHORIZED) {
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "snapshot authorization state is not authorized",
+                diagnosticStage = LinkDiagnosticStage.SNAPSHOT,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.SNAPSHOT_AUTHORIZATION_STATE,
+            )
+        }
+        if (!linkState.encrypted) {
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "snapshot link is not encrypted",
+                diagnosticStage = LinkDiagnosticStage.SNAPSHOT,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.SNAPSHOT_ENCRYPTED,
+            )
+        }
+        if (!linkState.secureConnectionsBondVerified) {
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "snapshot Secure Connections bond is not verified",
+                diagnosticStage = LinkDiagnosticStage.SNAPSHOT,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.SNAPSHOT_SC_BOND_VERIFIED,
+            )
+        }
+        if (!linkState.identityKnown) {
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "snapshot peer identity is unknown",
+                diagnosticStage = LinkDiagnosticStage.SNAPSHOT,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.SNAPSHOT_IDENTITY_KNOWN,
             )
         }
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -936,6 +1135,9 @@ class DeviceLinkRepository(
             throw LinkRepositoryException(
                 LinkErrorDomain.PROTOCOL,
                 "incompatible device capabilities",
+                diagnosticStage = LinkDiagnosticStage.CAPABILITIES,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.CAPABILITIES_FIELDS,
             )
         }
     }
@@ -944,25 +1146,38 @@ class DeviceLinkRepository(
         activeSession: LinkSession,
         channel: LinkChannel,
         bootId: Long,
+        diagnosticStage: LinkDiagnosticStage,
         configure: Request.Builder.() -> Unit,
     ): Response {
         val request = Request.newBuilder()
             .setRequestId(activeSession.nextRequestId())
             .apply(configure)
             .build()
-        return requestRaw(activeSession, channel, LinkWire.buildEnvelope(request, bootId))
+        return requestRaw(
+            activeSession,
+            channel,
+            LinkWire.buildEnvelope(request, bootId),
+            diagnosticStage,
+        )
     }
 
     private suspend fun requestRaw(
         activeSession: LinkSession,
         channel: LinkChannel,
         envelope: Envelope,
+        diagnosticStage: LinkDiagnosticStage,
     ): Response {
         val serialized = envelope.toByteArray()
         val plaintextResponse = try {
             activeSession.request(channel, serialized)
         } catch (error: LinkException) {
-            throw LinkRepositoryException(errorDomain(error), "session request failed", error)
+            throw LinkRepositoryException(
+                errorDomain(error),
+                "session request failed",
+                error,
+                diagnosticStage = diagnosticStage,
+                diagnosticReason = diagnosticReason(error),
+            )
         } finally {
             serialized.fill(0)
         }
@@ -974,6 +1189,9 @@ class DeviceLinkRepository(
                     LinkErrorDomain.PROTOCOL,
                     "malformed response envelope",
                     error,
+                    diagnosticStage = diagnosticStage,
+                    diagnosticReason = LinkDiagnosticReason.MALFORMED_WIRE,
+                    diagnosticCheck = LinkDiagnosticCheck.ENVELOPE_PROTOBUF,
                 )
             }
         } finally {
@@ -986,57 +1204,96 @@ class DeviceLinkRepository(
                 LinkErrorDomain.PROTOCOL,
                 "invalid response envelope",
                 error,
+                diagnosticStage = diagnosticStage,
+                diagnosticReason = LinkDiagnosticReason.MALFORMED_WIRE,
+                diagnosticCheck = LinkDiagnosticCheck.ENVELOPE_CANONICAL,
             )
         }
         if (responseEnvelope.bootId != envelope.bootId) {
-            throw LinkRepositoryException(LinkErrorDomain.PROTOCOL, "boot id changed mid-session")
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "boot id changed mid-session",
+                diagnosticStage = diagnosticStage,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.ENVELOPE_BOOT_ID,
+            )
         }
         if (responseEnvelope.bodyCase != Envelope.BodyCase.RESPONSE) {
-            throw LinkRepositoryException(LinkErrorDomain.PROTOCOL, "expected a response envelope")
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "expected a response envelope",
+                diagnosticStage = diagnosticStage,
+                diagnosticReason = LinkDiagnosticReason.MALFORMED_WIRE,
+                diagnosticCheck = LinkDiagnosticCheck.ENVELOPE_BODY,
+            )
         }
         val response = responseEnvelope.response
         if (response.requestId != envelope.request.requestId) {
-            throw LinkRepositoryException(LinkErrorDomain.PROTOCOL, "response request id mismatch")
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "response request id mismatch",
+                diagnosticStage = diagnosticStage,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.ENVELOPE_REQUEST_ID,
+            )
         }
         return response
     }
 
-    private suspend fun handleFailure(error: Throwable) {
+    private suspend fun handleFailure(
+        error: Throwable,
+        operation: LinkDiagnosticOperation,
+    ) {
         if (error is kotlinx.coroutines.CancellationException) throw error
+        val stage = diagnosticStage(error)
         teardownSession()
         withContext(NonCancellable) {
             val journalResult = runCatching { loadJournal() }
-            val journal = journalResult.getOrElse {
+            val journal = journalResult.getOrElse { storageError ->
                 mutableState.value = RepositoryState.Failed(LinkErrorDomain.STORAGE)
+                reportFailure(
+                    operation = operation,
+                    domain = LinkErrorDomain.STORAGE,
+                    error = storageError,
+                    journalState = null,
+                    journalAvailable = false,
+                )
                 return@withContext
             }
             mutableJournal.value = journal
             val domain = errorDomain(error)
-            val recoveryDomain = if (journal?.state == BindingJournalState.COMMIT_UNKNOWN &&
-                domain in setOf(
-                    LinkErrorDomain.TRANSPORT,
-                    LinkErrorDomain.UNKNOWN,
-                    LinkErrorDomain.RECOVERY_PENDING,
-                )
-            ) {
-                LinkErrorDomain.RECOVERY_PENDING
-            } else {
-                domain
-            }
+            val recoveryDomain = recoveryAwareDomain(domain, journal?.state)
             mutableState.value = RepositoryState.Failed(recoveryDomain)
+            reportFailure(
+                operation = operation,
+                stage = stage,
+                domain = recoveryDomain,
+                reason = diagnosticReason(error),
+                check = diagnosticCheck(error),
+                journalState = journal?.state,
+            )
         }
     }
 
-    private suspend fun reconcileInterruptedOperation() {
+    private suspend fun reconcileInterruptedOperation(operation: LinkDiagnosticOperation) {
+        val stage = interruptedDiagnosticStage ?: LinkDiagnosticStage.RECONCILE
+        interruptedDiagnosticStage = null
         withContext(NonCancellable) {
             val previouslyPublished = mutableJournal.value
             val journalResult = runCatching { loadJournal() }
-            val durable = journalResult.getOrElse {
+            val durable = journalResult.getOrElse { storageError ->
                 mutableState.value = RepositoryState.Failed(LinkErrorDomain.STORAGE)
+                reportFailure(
+                    operation = operation,
+                    domain = LinkErrorDomain.STORAGE,
+                    error = storageError,
+                    journalState = null,
+                    journalAvailable = false,
+                )
                 return@withContext
             }
             mutableJournal.value = durable
-            mutableState.value = when (durable?.state) {
+            val reconciledState = when (durable?.state) {
                 BindingJournalState.COMMIT_UNKNOWN ->
                     RepositoryState.Failed(LinkErrorDomain.RECOVERY_PENDING)
                 BindingJournalState.COMMITTED -> RepositoryState.Failed(LinkErrorDomain.TRANSPORT)
@@ -1050,6 +1307,16 @@ class DeviceLinkRepository(
                     (mutableState.value as? RepositoryState.Failed) ?: RepositoryState.Idle
                 }
                 null -> (mutableState.value as? RepositoryState.Failed) ?: RepositoryState.Idle
+            }
+            mutableState.value = reconciledState
+            if (reconciledState is RepositoryState.Failed) {
+                reportFailure(
+                    operation = operation,
+                    stage = stage,
+                    domain = reconciledState.domain,
+                    reason = LinkDiagnosticReason.INTERRUPTED,
+                    journalState = durable?.state,
+                )
             }
         }
     }
@@ -1065,30 +1332,146 @@ class DeviceLinkRepository(
         }
     }
 
-    private suspend fun loadJournal(): BindingJournal? = storageOperation("journal load failed") {
-        journalStore.load()
-    }
+    private suspend fun loadJournal(): BindingJournal? =
+        storageOperation(
+            "journal load failed",
+            LinkDiagnosticReason.PERSISTENCE_FAILURE,
+            LinkDiagnosticCheck.JOURNAL_LOAD,
+        ) {
+            journalStore.load()
+        }
 
     private suspend fun saveJournal(journal: BindingJournal) {
-        storageOperation("journal save failed") { journalStore.save(journal) }
+        storageOperation(
+            "journal save failed",
+            LinkDiagnosticReason.PERSISTENCE_FAILURE,
+            LinkDiagnosticCheck.JOURNAL_SAVE,
+        ) {
+            journalStore.save(journal)
+        }
     }
 
     private suspend fun clearJournal() {
-        storageOperation("journal clear failed") { journalStore.clear() }
+        storageOperation(
+            "journal clear failed",
+            LinkDiagnosticReason.PERSISTENCE_FAILURE,
+            LinkDiagnosticCheck.JOURNAL_CLEAR,
+        ) {
+            journalStore.clear()
+        }
     }
 
     private suspend fun wrapCredential(plaintext: ByteArray): ByteArray =
-        storageOperation("credential wrap failed") { vault.wrap(plaintext) }
+        storageOperation(
+            "credential wrap failed",
+            LinkDiagnosticReason.CREDENTIAL_FAILURE,
+            LinkDiagnosticCheck.CREDENTIAL_WRAP,
+        ) {
+            vault.wrap(plaintext)
+        }
 
     private suspend fun unwrapCredential(wrapped: ByteArray): ByteArray =
-        storageOperation("credential unwrap failed") { vault.unwrap(wrapped) }
+        storageOperation(
+            "credential unwrap failed",
+            LinkDiagnosticReason.CREDENTIAL_FAILURE,
+            LinkDiagnosticCheck.CREDENTIAL_UNWRAP,
+        ) {
+            vault.unwrap(wrapped)
+        }
 
-    private suspend fun <T> storageOperation(message: String, block: suspend () -> T): T = try {
+    private suspend fun <T> storageOperation(
+        message: String,
+        diagnosticReason: LinkDiagnosticReason,
+        diagnosticCheck: LinkDiagnosticCheck,
+        block: suspend () -> T,
+    ): T = try {
         block()
     } catch (error: kotlinx.coroutines.CancellationException) {
         throw error
     } catch (error: Throwable) {
-        throw LinkRepositoryException(LinkErrorDomain.STORAGE, message, error)
+        throw LinkRepositoryException(
+            LinkErrorDomain.STORAGE,
+            message,
+            error,
+            diagnosticStage = LinkDiagnosticStage.PERSISTENCE,
+            diagnosticReason = diagnosticReason,
+            diagnosticCheck = diagnosticCheck,
+        )
+    }
+
+    private fun diagnosticStage(error: Throwable): LinkDiagnosticStage =
+        (error as? LinkRepositoryException)?.diagnosticStage
+            ?: activeDiagnosticStage
+            ?: when (mutableState.value) {
+                is RepositoryState.Connecting -> LinkDiagnosticStage.CONNECT
+                RepositoryState.Authenticating -> LinkDiagnosticStage.SECURITY_BOOTSTRAP
+                is RepositoryState.AwaitingConfirmation -> LinkDiagnosticStage.CONFIRMATION
+                RepositoryState.Committing -> LinkDiagnosticStage.AUTHORIZE_COMMIT
+                RepositoryState.Restoring -> LinkDiagnosticStage.SECURITY_BOOTSTRAP
+                else -> LinkDiagnosticStage.RECONCILE
+            }
+
+    private fun diagnosticReason(error: Throwable): LinkDiagnosticReason = when (error) {
+        is LinkRepositoryException -> error.diagnosticReason
+        is LinkException.Authentication -> LinkDiagnosticReason.AUTHENTICATION
+        is LinkException.Protocol,
+        is LinkException.InvalidFrame,
+        -> LinkDiagnosticReason.MALFORMED_WIRE
+        is LinkException.GattProfile -> LinkDiagnosticReason.GATT_PROFILE
+        is LinkException.GattSecurity -> LinkDiagnosticReason.GATT_SECURITY
+        is LinkException.BondReplacementRequired -> LinkDiagnosticReason.BOND_REPLACEMENT_REQUIRED
+        is LinkException.Internal -> LinkDiagnosticReason.INTERNAL
+        is LinkException -> LinkDiagnosticReason.TRANSPORT
+        else -> LinkDiagnosticReason.INTERNAL
+    }
+
+    private fun diagnosticCheck(error: Throwable): LinkDiagnosticCheck? =
+        (error as? LinkRepositoryException)?.diagnosticCheck
+
+    private fun reportFailure(
+        operation: LinkDiagnosticOperation,
+        domain: LinkErrorDomain,
+        error: Throwable,
+        journalState: BindingJournalState?,
+        journalAvailable: Boolean = true,
+    ) {
+        reportFailure(
+            operation = operation,
+            stage = diagnosticStage(error),
+            domain = domain,
+            reason = diagnosticReason(error),
+            check = diagnosticCheck(error),
+            journalState = journalState,
+            journalAvailable = journalAvailable,
+        )
+    }
+
+    private fun reportFailure(
+        operation: LinkDiagnosticOperation,
+        stage: LinkDiagnosticStage,
+        domain: LinkErrorDomain,
+        reason: LinkDiagnosticReason,
+        check: LinkDiagnosticCheck? = null,
+        journalState: BindingJournalState?,
+        journalAvailable: Boolean = true,
+    ) {
+        val diagnosticJournalState = if (journalAvailable) {
+            journalState.toDiagnosticState()
+        } else {
+            LinkDiagnosticJournalState.UNAVAILABLE
+        }
+        runCatching {
+            diagnosticSink.report(
+                LinkDiagnosticEvent(
+                    operation = operation,
+                    stage = stage,
+                    domain = domain,
+                    reason = reason,
+                    check = check,
+                    journalState = diagnosticJournalState,
+                ),
+            )
+        }
     }
 
     private fun errorDomain(error: Throwable): LinkErrorDomain = when (error) {
@@ -1102,6 +1485,21 @@ class DeviceLinkRepository(
         is LinkException.Internal -> LinkErrorDomain.UNKNOWN
         is LinkException -> LinkErrorDomain.TRANSPORT
         else -> LinkErrorDomain.UNKNOWN
+    }
+
+    private fun recoveryAwareDomain(
+        domain: LinkErrorDomain,
+        journalState: BindingJournalState?,
+    ): LinkErrorDomain = if (journalState == BindingJournalState.COMMIT_UNKNOWN &&
+        domain in setOf(
+            LinkErrorDomain.TRANSPORT,
+            LinkErrorDomain.UNKNOWN,
+            LinkErrorDomain.RECOVERY_PENDING,
+        )
+    ) {
+        LinkErrorDomain.RECOVERY_PENDING
+    } else {
+        domain
     }
 
     private fun teardownSession() {
@@ -1146,6 +1544,8 @@ class DeviceLinkRepository(
             connectionOwnerJob = null
             val shouldFail = mutableState.value !is RepositoryState.Idle
             if (shouldFail) {
+                interruptedDiagnosticStage = activeDiagnosticStage
+                    ?: LinkDiagnosticStage.RECONCILE
                 val domain = if (mutableJournal.value?.state == BindingJournalState.COMMIT_UNKNOWN) {
                     LinkErrorDomain.RECOVERY_PENDING
                 } else {

@@ -780,24 +780,35 @@ class DeviceLinkRepositoryTest {
     }
 
     @Test
-    fun recoveryUnavailableKeepsCommitUnknownForRetry() = runTest {
-        val protocol = FakeLinkDeviceProtocol(
-            recoveryError = com.microtech.link.contract.v1.LinkError.LINK_ERROR_UNAVAILABLE,
+    fun ambiguousRecoveryErrorsKeepCommitUnknownForRetry() = runTest {
+        val errors = listOf(
+            com.microtech.link.contract.v1.LinkError.LINK_ERROR_UNAVAILABLE,
+            com.microtech.link.contract.v1.LinkError.LINK_ERROR_STORAGE,
+            com.microtech.link.contract.v1.LinkError.LINK_ERROR_INTERNAL,
         )
-        protocol.committed = true
-        val fixture = harness(protocol, this, protocol.applicationPassword)
-        val repository = fixture.repository
-        fixture.store.save(commitUnknown(protocol))
+        for (error in errors) {
+            val protocol = FakeLinkDeviceProtocol(recoveryError = error).also {
+                it.committed = true
+            }
+            val fixture = harness(protocol, this, protocol.applicationPassword)
+            fixture.store.save(commitUnknown(protocol))
 
-        repository.recover()
-        advanceUntilIdle()
+            fixture.repository.recover()
+            advanceUntilIdle()
 
-        assertEquals(
-            RepositoryState.Failed(LinkErrorDomain.RECOVERY_PENDING),
-            repository.state.value,
-        )
-        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
-        repository.shutdown()
+            assertEquals(
+                "error=$error",
+                RepositoryState.Failed(LinkErrorDomain.RECOVERY_PENDING),
+                fixture.repository.state.value,
+            )
+            assertEquals(
+                "error=$error",
+                BindingJournalState.COMMIT_UNKNOWN,
+                fixture.store.load()?.state,
+            )
+            fixture.repository.shutdown()
+            advanceUntilIdle()
+        }
     }
 
     @Test

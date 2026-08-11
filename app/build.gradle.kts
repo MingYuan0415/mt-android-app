@@ -119,7 +119,7 @@ val contractProtoDir = rootProject.layout.projectDirectory.dir("contracts/provis
 val generatedContractProtoDir = layout.buildDirectory.dir("generated/source/contractProto/main/java")
 val contractProtoFiles = fileTree(contractProtoDir) { include("microtech/link/v1/*.proto") }
 val generatedContractProto = generatedContractProtoDir.get().asFile.apply { mkdirs() }
-val expectedContractCommit = "2467db1051748d0828f7b3c0763b8ae058d59ef3"
+val expectedContractCommit = "02827e7db8ff1ba77a5157badca9b312972bf6af"
 
 val verifyContractPin = tasks.register<VerifyContractPin>("verifyContractPin") {
     group = "verification"

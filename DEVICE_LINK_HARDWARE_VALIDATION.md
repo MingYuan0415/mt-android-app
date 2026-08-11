@@ -41,14 +41,14 @@ an immutable Android commit and firmware commit complete this checklist.
 
 - Current fixture classification is deliberately conservative: only
   `late-callback-ignored` and `ambiguous-mutation-queries-first` have complete
-  App-side JVM evidence. The other 26 Security cases and all 21 session
+  App-side JVM evidence. The other 35 Security cases and all 22 session
   transport cases remain hardware-required; fake-device or reverse-direction
   client defenses do not change that status.
 - Record Android, firmware, and contract commits plus device/OS identifiers.
 - Attach one pass/fail result per shared semantic fixture ID. A fixture marked
   hardware-required is pending until its device trace and state assertions are
   recorded; a green JVM inventory test is not evidence for that fixture.
-- Keep all 28 Security 2 and 21 session-transport IDs in the evidence registry.
+- Keep all 37 Security 2 and 22 session-transport IDs in the evidence registry.
   Do not count hardware-required entries as passed merely because the registry
   itself, a fake device, or a client-side rejection test succeeds.
 - Attach the shared fixture results and BLE traces for the positive flow and

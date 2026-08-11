@@ -8,7 +8,7 @@ recovery through `GetAuthorization`.
 
 The canonical wire contract is pinned as the `contracts/provisioning` Git
 submodule. The gitlink is authoritative; this revision pins
-`2467db1051748d0828f7b3c0763b8ae058d59ef3`. Generated Java lite protobuf classes are build
+`02827e7db8ff1ba77a5157badca9b312972bf6af`. Generated Java lite protobuf classes are build
 output and are never committed. The Security 2 client is a minimal Apache-2.0
 fork of Espressif `esp-idf-provisioning-android` (`Security2`, `srp6a`) with
 `byte[]` credentials and best-effort zeroization of retained mutable buffers;

@@ -51,6 +51,7 @@ class FakeLinkDeviceProtocol(
     val deviceAuthId: ByteArray = (0x40..0x4f).map { it.toByte() }.toByteArray()
     var committed = false
     var commitRequestCount = 0
+    var onCommitRequest: (() -> Unit)? = null
     var onCommitSuccess: (() -> Unit)? = null
     val observedRequests = mutableListOf<ObservedLinkRequest>()
 
@@ -109,6 +110,7 @@ class FakeLinkDeviceProtocol(
 
     private fun commit(request: Request): Response {
         commitRequestCount++
+        onCommitRequest?.invoke()
         val commit = request.authorizeCommit
         val valid = commit.authorizationTxnId == txnId &&
             commit.credentialId.toByteArray().contentEquals(credentialId)

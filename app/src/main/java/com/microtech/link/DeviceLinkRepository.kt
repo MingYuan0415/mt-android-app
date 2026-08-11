@@ -622,7 +622,6 @@ class DeviceLinkRepository(
         confirmationDeadlineMonotonicMillis: Long,
     ) {
         var pending = prepared
-        mutableState.value = RepositoryState.AwaitingConfirmation(pending.expiresAtMillis!!)
         val bootId = activeTransport.readPublicState().bootId
         while (true) {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()

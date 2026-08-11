@@ -468,6 +468,31 @@ class DeviceLinkRepositoryTest {
     }
 
     @Test
+    fun confirmationIsNotExposedUntilTheCommitProbeResponds() = runTest {
+        val protocol = FakeLinkDeviceProtocol(confirmationsRequired = 1)
+        val fixture = harness(protocol, this)
+        val probeResponse = CompletableDeferred<Unit>()
+        protocol.onCommitRequest = {
+            protocol.onCommitRequest = null
+            fixture.transport.exchangeResponseGate = probeResponse
+        }
+
+        fixture.repository.startBinding(validQr())
+        runCurrent()
+
+        assertEquals(1, protocol.commitRequestCount)
+        assertEquals(RepositoryState.Committing, fixture.repository.state.value)
+        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+
+        probeResponse.complete(Unit)
+        runCurrent()
+
+        assertTrue(fixture.repository.state.value is RepositoryState.AwaitingConfirmation)
+        assertEquals(BindingJournalState.PREPARED, fixture.store.load()?.state)
+        fixture.repository.shutdown()
+    }
+
+    @Test
     fun ambiguousCommitCredentialPreservesCommitUnknown() = runTest {
         val protocol = FakeLinkDeviceProtocol(commitCredentialMatches = false)
         val fixture = harness(protocol, this)

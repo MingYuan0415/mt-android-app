@@ -1,0 +1,148 @@
+package com.microtech.link
+
+import com.microtech.link.security.Security2
+import com.microtech.link.security.Security2Exception
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+class LinkSession(
+    private val transport: LinkTransport,
+) : AutoCloseable {
+    private val mutex = Mutex()
+    private val stateLock = Any()
+    private var security: Security2? = null
+    private var sessionGeneration = 0L
+
+    suspend fun bootstrap(password: ByteArray) = mutex.withLock {
+        require(password.isNotEmpty()) { "SRP password must not be empty" }
+        val bootstrapGeneration = replaceSession()
+        val candidate = Security2(LinkConstants.SECURITY_USERNAME.toByteArray(Charsets.US_ASCII), password, SECURITY_PATCH_VERSION)
+        var previous: ByteArray? = null
+        try {
+            while (true) {
+                ensureGenerationActive(bootstrapGeneration)
+                val request = candidate.getNextRequestInSession(previous)
+                previous?.fill(0)
+                previous = null
+                if (request == null) break
+                ensureGenerationActive(bootstrapGeneration)
+                val wireRequest = handshakeFramed(request)
+                val response = try {
+                    transport.exchange(LinkChannel.SESSION, wireRequest)
+                } finally {
+                    request.fill(0)
+                    wireRequest.fill(0)
+                }
+                val responseBody = try {
+                    unframed(response)
+                } finally {
+                    response.fill(0)
+                }
+                try {
+                    if (responseBody.type != LinkConstants.SESSION_TRANSPORT_HANDSHAKE) {
+                        throw LinkException.Protocol("unexpected transport type in handshake response")
+                    }
+                    previous = responseBody.payload.copyOf()
+                } finally {
+                    responseBody.payload.fill(0)
+                }
+            }
+            synchronized(stateLock) {
+                if (sessionGeneration != bootstrapGeneration) {
+                    candidate.close()
+                    throw LinkException.InvalidWire("Security 2 session closed during bootstrap")
+                }
+                security = candidate
+            }
+        } catch (error: Throwable) {
+            candidate.close()
+            throw classifiedSecurityFailure("Security 2 bootstrap failed", error)
+        } finally {
+            previous?.fill(0)
+        }
+    }
+
+    suspend fun request(channel: LinkChannel, plaintext: ByteArray): ByteArray = mutex.withLock {
+        val active = synchronized(stateLock) { security }
+            ?: throw LinkException.InvalidWire("Security 2 session is not established")
+        try {
+            val ciphertext = active.encrypt(plaintext)
+                ?: throw LinkException.InvalidWire("Security 2 encryption failed")
+            val wireRequest = framed(ciphertext)
+            val response = try {
+                transport.exchange(channel, wireRequest)
+            } finally {
+                ciphertext.fill(0)
+                wireRequest.fill(0)
+            }
+            val responseBody = try {
+                unframed(response)
+            } finally {
+                response.fill(0)
+            }
+            try {
+                if (responseBody.type != LinkConstants.SESSION_TRANSPORT_ENCRYPTED) {
+                    throw LinkException.Protocol("unexpected transport type in response")
+                }
+                active.decrypt(responseBody.payload)
+                    ?: throw LinkException.InvalidWire("Security 2 decryption failed")
+            } finally {
+                responseBody.payload.fill(0)
+            }
+        } catch (error: Throwable) {
+            replaceSession()
+            throw classifiedSecurityFailure("Security 2 request failed", error)
+        }
+    }
+
+    override fun close() {
+        replaceSession()
+    }
+
+    private fun replaceSession(): Long = synchronized(stateLock) {
+        sessionGeneration++
+        val active = security
+        security = null
+        active?.close()
+        sessionGeneration
+    }
+
+    private fun ensureGenerationActive(expectedGeneration: Long) {
+        synchronized(stateLock) {
+            if (sessionGeneration != expectedGeneration) {
+                throw LinkException.InvalidWire("Security 2 session was closed")
+            }
+        }
+    }
+
+    private fun framed(payload: ByteArray): ByteArray =
+        byteArrayOf(LinkConstants.SESSION_TRANSPORT_ENCRYPTED.toByte()) + payload
+
+    private fun handshakeFramed(payload: ByteArray): ByteArray =
+        byteArrayOf(LinkConstants.SESSION_TRANSPORT_HANDSHAKE.toByte()) + payload
+
+    private fun unframed(wire: ByteArray): TransportBody {
+        if (wire.isEmpty()) {
+            throw LinkException.Protocol("empty transport message")
+        }
+        return TransportBody(wire[0].toInt() and 0xff, wire.copyOfRange(1, wire.size))
+    }
+
+    private data class TransportBody(val type: Int, val payload: ByteArray)
+
+    private fun classifiedSecurityFailure(message: String, error: Throwable): Throwable = when (error) {
+        is CancellationException -> error
+        is LinkException -> error
+        is Security2Exception -> when (error.kind) {
+            Security2Exception.Kind.AUTHENTICATION -> LinkException.Authentication(message, error)
+            Security2Exception.Kind.PROTOCOL -> LinkException.Protocol(message, error)
+            Security2Exception.Kind.SESSION -> LinkException.Internal(message, error)
+        }
+        else -> LinkException.Internal(message, error)
+    }
+
+    private companion object {
+        const val SECURITY_PATCH_VERSION = 1
+    }
+}

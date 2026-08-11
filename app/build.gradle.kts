@@ -11,19 +11,46 @@ val protocClassifier = when {
     else -> "linux-x86_64"
 }
 val protocCompiler = configurations.create("protocCompiler")
+
 val contractProtoDir = rootProject.layout.projectDirectory.dir("contracts/provisioning/proto")
 val generatedContractProtoDir = layout.buildDirectory.dir("generated/source/contractProto/main/java")
-val contractProtoFiles = fileTree(contractProtoDir) { include("**/*.proto") }
+val contractProtoFiles = fileTree(contractProtoDir) { include("microtech/link/v1/*.proto") }
 val generatedContractProto = generatedContractProtoDir.get().asFile.apply { mkdirs() }
 
 val generateContractProto = tasks.register<Exec>("generateContractProto") {
     inputs.files(contractProtoFiles)
     outputs.dir(generatedContractProto)
+    doFirst {
+        val outputDir = outputs.files.singleFile
+        outputDir.deleteRecursively()
+        outputDir.mkdirs()
+    }
     executable(protocCompiler.singleFile.absolutePath)
     args(
         "--proto_path=${contractProtoDir.asFile.absolutePath}",
         "--java_out=lite:${generatedContractProto.absolutePath}",
         *contractProtoFiles.files.sortedBy { it.absolutePath }.map { it.absolutePath }.toTypedArray(),
+    )
+}
+
+val securityProtoDir = project.layout.projectDirectory.dir("src/main/proto")
+val generatedSecurityProtoDir = layout.buildDirectory.dir("generated/source/securityProto/main/java")
+val securityProtoFiles = fileTree(securityProtoDir) { include("**/*.proto") }
+val generatedSecurityProto = generatedSecurityProtoDir.get().asFile.apply { mkdirs() }
+
+val generateSecurityProto = tasks.register<Exec>("generateSecurityProto") {
+    inputs.files(securityProtoFiles)
+    outputs.dir(generatedSecurityProto)
+    doFirst {
+        val outputDir = outputs.files.singleFile
+        outputDir.deleteRecursively()
+        outputDir.mkdirs()
+    }
+    executable(protocCompiler.singleFile.absolutePath)
+    args(
+        "--proto_path=${securityProtoDir.asFile.absolutePath}",
+        "--java_out=lite:${generatedSecurityProto.absolutePath}",
+        *securityProtoFiles.files.sortedBy { it.absolutePath }.map { it.absolutePath }.toTypedArray(),
     )
 }
 
@@ -60,11 +87,12 @@ android {
     }
     sourceSets {
         getByName("main").java.srcDir(generatedContractProto.absolutePath)
+        getByName("main").java.srcDir(generatedSecurityProto.absolutePath)
         getByName("test").resources.srcDir("${rootDir}/contracts/provisioning/fixtures")
     }
 }
 
-tasks.named("preBuild").configure { dependsOn(generateContractProto) }
+tasks.named("preBuild").configure { dependsOn(generateContractProto, generateSecurityProto) }
 
 dependencies {
     protocCompiler("com.google.protobuf:protoc:${libs.versions.protobuf.get()}:$protocClassifier@exe")
@@ -85,10 +113,11 @@ dependencies {
     implementation(libs.androidx.lifecycle.viewmodel.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.core.splashscreen)
+    implementation(libs.androidx.datastore.preferences)
     implementation(libs.androidx.material.icons.extended)
-    implementation(libs.espressif.provisioning)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.mlkit.barcode.scanning)
+    implementation(libs.moshi)
     implementation(libs.protobuf.javalite)
     testImplementation(libs.junit)
     testImplementation(libs.json.jvm)

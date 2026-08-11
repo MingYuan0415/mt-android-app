@@ -1,0 +1,754 @@
+package com.microtech.link
+
+import com.microtech.link.qr.LinkQrParser
+import com.microtech.link.storage.BindingJournal
+import com.microtech.link.storage.BindingJournalState
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.runCurrent
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class DeviceLinkRepositoryTest {
+    @Test
+    fun refreshRestoresLongTermSessionBeforeReadingSnapshot() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(), this)
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+
+        fixture.repository.refreshSnapshot()
+        advanceUntilIdle()
+
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+        assertEquals(2, fixture.transport.connectCount)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun rapidReplacementWaitsForEntirePredecessorChain() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(), this)
+        val gate = CompletableDeferred<Unit>()
+        fixture.transport.connectGate = gate
+        fixture.transport.ignoreConnectCancellation = true
+
+        fixture.repository.startBinding(validQr())
+        runCurrent()
+        assertTrue(fixture.repository.state.value is RepositoryState.Connecting)
+
+        fixture.repository.recover()
+        fixture.repository.clearLocalBinding()
+        runCurrent()
+
+        assertTrue(fixture.repository.state.value is RepositoryState.Connecting)
+        fixture.transport.emitDisconnected()
+        runCurrent()
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Idle, fixture.repository.state.value)
+        assertEquals(1, fixture.transport.connectCount)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun staleClearConfirmationCannotDeleteANewerJournal() = runTest {
+        val protocol = FakeLinkDeviceProtocol()
+        val fixture = harness(protocol, this)
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+        val updatedAtMillis = requireNotNull(fixture.store.load()).updatedAtMillis
+
+        fixture.repository.clearLocalBinding(expectedUpdatedAtMillis = updatedAtMillis + 1)
+        advanceUntilIdle()
+
+        assertEquals(BindingJournalState.COMMITTED, fixture.store.load()?.state)
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+        assertEquals(0, fixture.transport.disconnectCount)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun clearConfirmationCannotCancelAnInFlightRefresh() = runTest {
+        val protocol = FakeLinkDeviceProtocol()
+        val fixture = harness(protocol, this)
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+        val updatedAtMillis = requireNotNull(fixture.store.load()).updatedAtMillis
+        val reconnectGate = CompletableDeferred<Unit>()
+        fixture.transport.connectGate = reconnectGate
+
+        fixture.repository.refreshSnapshot()
+        runCurrent()
+        fixture.repository.clearLocalBinding(updatedAtMillis)
+        reconnectGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+        assertEquals(BindingJournalState.COMMITTED, fixture.store.load()?.state)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun clearStorageFailureIsVisible() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(), this)
+        fixture.store.clearFailure = IllegalStateException("storage unavailable")
+
+        fixture.repository.clearLocalBinding()
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.STORAGE),
+            fixture.repository.state.value,
+        )
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun unconditionalClearBypassesCorruptJournalLoad() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(), this)
+        fixture.store.loadFailure = IllegalArgumentException("journal is corrupt")
+
+        fixture.repository.clearLocalBinding()
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Idle, fixture.repository.state.value)
+        fixture.store.loadFailure = null
+        assertEquals(BindingJournalState.NONE, fixture.store.load()?.state)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun duplicateQrWhileBindingDoesNotRestartTransport() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(), this)
+        val duplicate = validQr()
+
+        fixture.repository.startBinding(validQr())
+        fixture.repository.startBinding(duplicate)
+        advanceUntilIdle()
+
+        assertEquals(1, fixture.transport.connectCount)
+        assertTrue(duplicate.popCopy().all { it == 0.toByte() })
+        assertTrue(duplicate.discriminatorCopy().all { it == 0.toByte() })
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun gattProfileFailureIsReportedSeparatelyFromTransportFailure() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(), this)
+        fixture.transport.connectFailure = LinkException.GattProfile(
+            "Device Link service is unavailable",
+        )
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.GATT_PROFILE),
+            fixture.repository.state.value,
+        )
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun gattSecurityFailureIsReportedSeparatelyFromProtocolAuthentication() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(), this)
+        fixture.transport.connectFailure = LinkException.GattSecurity(
+            status = 0x05,
+            message = "descriptor write rejected by GATT security (status=5)",
+        )
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.GATT_SECURITY),
+            fixture.repository.state.value,
+        )
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun bootstrapGattFailureKeepsItsErrorDomain() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(), this)
+        fixture.transport.failNextExchange = LinkException.GattSecurity(
+            status = 0x05,
+            message = "handshake write rejected",
+        )
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.GATT_SECURITY),
+            fixture.repository.state.value,
+        )
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun malformedEncryptedEnvelopeIsReportedAsProtocol() = runTest {
+        val protocol = FakeLinkDeviceProtocol(malformedEnvelopeResponseOnce = true)
+        val fixture = harness(protocol, this)
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.PROTOCOL),
+            fixture.repository.state.value,
+        )
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun cancellingPreparedBindingClearsPendingJournal() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(confirmationsRequired = 100), this)
+
+        fixture.repository.startBinding(validQr())
+        runCurrent()
+        assertEquals(BindingJournalState.PREPARED, fixture.store.load()?.state)
+
+        fixture.repository.cancelBinding()
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Idle, fixture.repository.state.value)
+        assertEquals(BindingJournalState.NONE, fixture.store.load()?.state)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun bindsWithConfirmationRetryAndBecomesReady() = runTest {
+        val protocol = FakeLinkDeviceProtocol(confirmationsRequired = 1)
+        val fixture = harness(protocol, this)
+        val repository = fixture.repository
+
+        repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertTrue("state=${repository.state.value}", repository.state.value is RepositoryState.Ready)
+        assertEquals(2, protocol.commitRequestCount)
+        val journal = fixture.store.load()
+        assertEquals(BindingJournalState.COMMITTED, journal?.state)
+        assertEquals(protocol.credentialId.toList(), journal!!.credentialId.toList())
+        assertEquals(protocol.deviceAuthId.toList(), journal.deviceAuthorizationId!!.toList())
+        repository.shutdown()
+    }
+
+    @Test
+    fun ambiguousCommitCredentialPreservesCommitUnknown() = runTest {
+        val protocol = FakeLinkDeviceProtocol(commitCredentialMatches = false)
+        val fixture = harness(protocol, this)
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Failed(LinkErrorDomain.PROTOCOL), fixture.repository.state.value)
+        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun malformedCommitSuccessPreservesCommitUnknown() = runTest {
+        val protocol = FakeLinkDeviceProtocol(commitMalformedSuccess = true)
+        val fixture = harness(protocol, this)
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Failed(LinkErrorDomain.PROTOCOL), fixture.repository.state.value)
+        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun commitInvalidArgumentIsADefinitiveNegativeResult() = runTest {
+        val protocol = FakeLinkDeviceProtocol(
+            commitError = com.microtech.link.contract.v1.LinkError.LINK_ERROR_INVALID_ARGUMENT,
+        )
+        val fixture = harness(protocol, this)
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Failed(LinkErrorDomain.PROTOCOL), fixture.repository.state.value)
+        assertEquals(BindingJournalState.NONE, fixture.store.load()?.state)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun ambiguousCommitErrorsPreserveCommitUnknown() = runTest {
+        val errors = listOf(
+            com.microtech.link.contract.v1.LinkError.LINK_ERROR_UNAVAILABLE,
+            com.microtech.link.contract.v1.LinkError.LINK_ERROR_STORAGE,
+            com.microtech.link.contract.v1.LinkError.LINK_ERROR_INTERNAL,
+        )
+        for (error in errors) {
+            val fixture = harness(FakeLinkDeviceProtocol(commitError = error), this)
+            fixture.repository.startBinding(validQr())
+            advanceUntilIdle()
+
+            assertEquals("error=$error", RepositoryState.Failed(LinkErrorDomain.PROTOCOL), fixture.repository.state.value)
+            assertEquals("error=$error", BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+            fixture.repository.shutdown()
+            advanceUntilIdle()
+        }
+
+        val fixture = harness(FakeLinkDeviceProtocol(commitErrorValue = 99), this)
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+        assertEquals(RepositoryState.Failed(LinkErrorDomain.PROTOCOL), fixture.repository.state.value)
+        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun recoversLostCommitResponseViaLongTermHandshakeAndGetAuthorization() = runTest {
+        val protocol = FakeLinkDeviceProtocol(failCommitOnce = LinkException.InvalidWire("disconnected"))
+        val fixture = harness(protocol, this)
+        val repository = fixture.repository
+
+        repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Failed(LinkErrorDomain.TRANSPORT), repository.state.value)
+        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+
+        repository.recover()
+        advanceUntilIdle()
+
+        assertTrue(repository.state.value is RepositoryState.Ready)
+        assertEquals(BindingJournalState.COMMITTED, fixture.store.load()?.state)
+        repository.shutdown()
+    }
+
+    @Test
+    fun confirmationTimeoutAbortsAndClearsJournal() = runTest {
+        val protocol = FakeLinkDeviceProtocol(confirmationsRequired = 100)
+        val fixture = harness(protocol, this)
+        val repository = fixture.repository
+
+        repository.startBinding(validQr())
+        advanceTimeBy(70_000)
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.CONFIRMATION_TIMEOUT),
+            repository.state.value,
+        )
+        assertEquals(BindingJournalState.NONE, fixture.store.load()?.state)
+        repository.shutdown()
+    }
+
+    @Test
+    fun recoveryNotFoundClearsJournal() = runTest {
+        val protocol = FakeLinkDeviceProtocol(recoveryAvailable = false)
+        protocol.committed = true
+        val fixture = harness(protocol, this, protocol.applicationPassword)
+        val repository = fixture.repository
+        fixture.store.save(commitUnknown(protocol))
+
+        repository.recover()
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Idle, repository.state.value)
+        assertEquals(BindingJournalState.NONE, fixture.store.load()?.state)
+        assertEquals(1, fixture.transport.disconnectCount)
+        repository.shutdown()
+    }
+
+    @Test
+    fun recoveryUnavailableKeepsCommitUnknownForRetry() = runTest {
+        val protocol = FakeLinkDeviceProtocol(
+            recoveryError = com.microtech.link.contract.v1.LinkError.LINK_ERROR_UNAVAILABLE,
+        )
+        protocol.committed = true
+        val fixture = harness(protocol, this, protocol.applicationPassword)
+        val repository = fixture.repository
+        fixture.store.save(commitUnknown(protocol))
+
+        repository.recover()
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.PROTOCOL),
+            repository.state.value,
+        )
+        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+        repository.shutdown()
+    }
+
+    @Test
+    fun malformedRecoverySuccessKeepsCommitUnknownForRetry() = runTest {
+        val protocol = FakeLinkDeviceProtocol(recoveryMalformedSuccess = true)
+        protocol.committed = true
+        val fixture = harness(protocol, this, protocol.applicationPassword)
+        fixture.store.save(commitUnknown(protocol))
+
+        fixture.repository.recover()
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.PROTOCOL),
+            fixture.repository.state.value,
+        )
+        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+        assertEquals(1, fixture.transport.disconnectCount)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun malformedRecoveryResultKeepsCommitUnknownForRetry() = runTest {
+        val protocol = FakeLinkDeviceProtocol(recoveryInvalidAuthorizationId = true)
+        protocol.committed = true
+        val fixture = harness(protocol, this, protocol.applicationPassword)
+        fixture.store.save(commitUnknown(protocol))
+
+        fixture.repository.recover()
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.PROTOCOL),
+            fixture.repository.state.value,
+        )
+        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun recoveryWithReplacedCredentialClearsJournal() = runTest {
+        val protocol = FakeLinkDeviceProtocol(recoveryCredentialMatches = false)
+        protocol.committed = true
+        val fixture = harness(protocol, this, protocol.applicationPassword)
+        val repository = fixture.repository
+        fixture.store.save(commitUnknown(protocol))
+
+        repository.recover()
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Idle, repository.state.value)
+        assertEquals(BindingJournalState.NONE, fixture.store.load()?.state)
+        repository.shutdown()
+    }
+
+    @Test
+    fun recoveryWithWrongLongTermCredentialKeepsCommitUnknownForRetry() = runTest {
+        val protocol = FakeLinkDeviceProtocol()
+        protocol.committed = true
+        val fixture = harness(protocol, this, protocol.applicationPassword)
+        val repository = fixture.repository
+        fixture.store.save(commitUnknown(protocol))
+        fixture.vault.unwrapPassword = ByteArray(16) { 0x55 }
+
+        repository.recover()
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Failed(LinkErrorDomain.AUTHENTICATION), repository.state.value)
+        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+        repository.shutdown()
+    }
+
+    @Test
+    fun laterGattFailureIsNotReplacedByEarlierAuthenticationFailure() = runTest {
+        val protocol = FakeLinkDeviceProtocol()
+        protocol.committed = true
+        val fixture = harness(protocol, this, protocol.applicationPassword)
+        fixture.store.save(commitUnknown(protocol))
+        fixture.vault.unwrapPassword = ByteArray(16) { 0x55 }
+        fixture.transport.connectAfterRejectFailure = LinkException.GattSecurity(
+            status = 0x05,
+            message = "reconnect rejected",
+        )
+
+        fixture.repository.recover()
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.GATT_SECURITY),
+            fixture.repository.state.value,
+        )
+        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun recoveryWithUnusableStoredCredentialReportsStorageAndKeepsUnknown() = runTest {
+        val protocol = FakeLinkDeviceProtocol()
+        protocol.committed = true
+        val fixture = harness(protocol, this, protocol.applicationPassword)
+        val repository = fixture.repository
+        fixture.store.save(commitUnknown(protocol))
+        fixture.vault.unwrapFailure = IllegalArgumentException("vault key lost")
+
+        repository.recover()
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Failed(LinkErrorDomain.STORAGE), repository.state.value)
+        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+        assertEquals(1, fixture.transport.disconnectCount)
+        repository.shutdown()
+    }
+
+    @Test
+    fun credentialWrapFailureIsReportedAsStorage() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(), this)
+        fixture.vault.wrapFailure = IllegalStateException("keystore unavailable")
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Failed(LinkErrorDomain.STORAGE), fixture.repository.state.value)
+        assertEquals(null, fixture.store.load())
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun recoveryClearsPreparedWithoutConnecting() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(), this)
+        val repository = fixture.repository
+        val prepared = BindingJournal.NONE.prepare(
+            bootId = 42,
+            authorizationTxnId = 7,
+            credentialId = (1..16).map { it.toByte() }.toByteArray(),
+            wrappedCredential = ByteArray(4) { 1 },
+            expiresAtMillis = 100_000,
+            nowMillis = 0,
+        )
+        fixture.store.save(prepared)
+
+        repository.recover()
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Idle, repository.state.value)
+        assertEquals(BindingJournalState.NONE, fixture.store.load()?.state)
+        assertEquals(0, fixture.transport.connectCount)
+        repository.shutdown()
+    }
+
+    @Test
+    fun recoveryOfCommittedJournalBecomesReady() = runTest {
+        val protocol = FakeLinkDeviceProtocol()
+        val fixture = harness(protocol, this)
+        val repository = fixture.repository
+
+        repository.startBinding(validQr())
+        advanceUntilIdle()
+        assertEquals(BindingJournalState.COMMITTED, fixture.store.load()?.state)
+
+        repository.shutdown()
+        repository.recover()
+        advanceUntilIdle()
+
+        assertTrue(repository.state.value is RepositoryState.Ready)
+        repository.shutdown()
+    }
+
+    @Test
+    fun idleRemoteDisconnectClosesReadySessionAndSurfacesTransportFailure() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(), this)
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+
+        fixture.transport.emitDisconnected()
+        runCurrent()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.TRANSPORT),
+            fixture.repository.state.value,
+        )
+        assertEquals(BindingJournalState.COMMITTED, fixture.store.load()?.state)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun remoteDisconnectDuringConfirmationClearsPreparedJournal() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(confirmationsRequired = 1), this)
+        fixture.repository.startBinding(validQr())
+        runCurrent()
+        assertTrue(fixture.repository.state.value is RepositoryState.AwaitingConfirmation)
+        assertEquals(BindingJournalState.PREPARED, fixture.store.load()?.state)
+
+        fixture.transport.emitDisconnected()
+        runCurrent()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.TRANSPORT),
+            fixture.repository.state.value,
+        )
+        assertEquals(BindingJournalState.NONE, fixture.store.load()?.state)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun bootChangeKeepsCommitUnknownAndRecovers() = runTest {
+        val protocol = FakeLinkDeviceProtocol()
+        protocol.committed = true
+        val fixture = harness(protocol, this, protocol.applicationPassword)
+        val repository = fixture.repository
+        fixture.store.save(commitUnknown(protocol))
+        fixture.transport.bootId = 99
+
+        repository.recover()
+        advanceUntilIdle()
+
+        val journal = fixture.store.load()
+        assertEquals(BindingJournalState.COMMITTED, journal?.state)
+        assertEquals(99L, journal!!.bootId)
+        assertTrue(repository.state.value is RepositoryState.Ready)
+        repository.shutdown()
+    }
+
+    @Test
+    fun bootChangeClearsPreparedJournal() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(), this)
+        val repository = fixture.repository
+        val prepared = BindingJournal.NONE.prepare(
+            bootId = 42,
+            authorizationTxnId = 7,
+            credentialId = (1..16).map { it.toByte() }.toByteArray(),
+            wrappedCredential = ByteArray(4) { 1 },
+            expiresAtMillis = 100_000,
+            nowMillis = 0,
+        )
+        fixture.store.save(prepared)
+        fixture.transport.bootId = 99
+
+        repository.recover()
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Idle, repository.state.value)
+        assertEquals(BindingJournalState.NONE, fixture.store.load()?.state)
+        repository.shutdown()
+    }
+
+    @Test
+    fun zeroEventSequenceSnapshotIsRejectedAsProtocol() = runTest {
+        val protocol = FakeLinkDeviceProtocol()
+        protocol.snapshotEventSequence = 0
+        val fixture = harness(protocol, this)
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.PROTOCOL),
+            fixture.repository.state.value,
+        )
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun snapshotEventSequenceRegressionIsRejectedAsProtocol() = runTest {
+        val protocol = FakeLinkDeviceProtocol()
+        protocol.snapshotEventSequence = 2
+        val fixture = harness(protocol, this)
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+
+        protocol.snapshotEventSequence = 1
+        fixture.repository.refreshSnapshot()
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.PROTOCOL),
+            fixture.repository.state.value,
+        )
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun snapshotEventSequenceComparesUnsignedAcrossSignBoundary() = runTest {
+        val protocol = FakeLinkDeviceProtocol()
+        protocol.snapshotEventSequence = Long.MAX_VALUE
+        val fixture = harness(protocol, this)
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+
+        protocol.snapshotEventSequence = Long.MIN_VALUE
+        fixture.repository.refreshSnapshot()
+        advanceUntilIdle()
+
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun snapshotEventSequenceResetOnBootChange() = runTest {
+        val protocol = FakeLinkDeviceProtocol()
+        protocol.snapshotEventSequence = 2
+        val fixture = harness(protocol, this)
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+
+        protocol.snapshotEventSequence = 1
+        fixture.transport.bootId = 99
+        fixture.repository.refreshSnapshot()
+        advanceUntilIdle()
+
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+        assertEquals(99L, (fixture.repository.state.value as RepositoryState.Ready).bootId)
+        fixture.repository.shutdown()
+    }
+
+    private fun commitUnknown(protocol: FakeLinkDeviceProtocol): BindingJournal =
+        BindingJournal.NONE.prepare(
+            bootId = 42,
+            authorizationTxnId = protocol.txnId,
+            credentialId = protocol.credentialId,
+            wrappedCredential = protocol.applicationPassword,
+            expiresAtMillis = 100_000,
+            nowMillis = 0,
+        ).markCommitInFlight(1)
+
+    private fun harness(
+        protocol: FakeLinkDeviceProtocol,
+        scope: TestScope,
+        initialDevicePassword: ByteArray = validQr().popCopy(),
+    ): Harness {
+        val device = FakeDeviceLinkDevice(
+            initialPassword = initialDevicePassword,
+            onRequest = protocol::handle,
+        )
+        protocol.onCommitSuccess = {
+            device.switchToLongTerm(protocol.applicationPassword)
+        }
+        val transport = FakeLinkTransport(device)
+        val store = FakeJournalStore()
+        val vault = FakeCredentialVault()
+        val repository = DeviceLinkRepository(
+            transportFactory = { _ -> transport },
+            vault = vault,
+            journalStore = store,
+            clock = { scope.testScheduler.currentTime },
+            monotonicClock = { scope.testScheduler.currentTime },
+            commitPollIntervalMillis = 1_000,
+            scope = scope,
+        )
+        return Harness(repository, transport, store, vault)
+    }
+
+    private fun validQr() = LinkQrParser.parse(
+        "{\"ver\":\"link-v1\",\"name\":\"MT\"," +
+            "\"service\":\"3e203192-b4bb-4e59-a28a-3d1157854ea3\"," +
+            "\"discriminator\":\"782r\",\"pop\":\"AAECAwQFBgcICQoLDA0ODw\"," +
+            "\"expires_in_ms\":600000}",
+    )
+
+    private data class Harness(
+        val repository: DeviceLinkRepository,
+        val transport: FakeLinkTransport,
+        val store: FakeJournalStore,
+        val vault: FakeCredentialVault,
+    )
+}

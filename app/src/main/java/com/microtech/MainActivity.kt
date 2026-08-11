@@ -9,29 +9,33 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
-import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.repeatOnLifecycle
-import com.microtech.ui.provisioning.ProvisioningApp
-import com.microtech.ui.provisioning.ProvisioningViewModel
-import com.microtech.ui.provisioning.ProvisioningViewModelFactory
-import com.microtech.ui.provisioning.UiEffect
+import com.microtech.ui.devicelink.DeviceLinkApp
+import com.microtech.ui.devicelink.DeviceLinkHostState
+import com.microtech.ui.devicelink.DeviceLinkViewModel
 import com.microtech.ui.theme.MicroTechTheme
-import kotlinx.coroutines.launch
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 
 class MainActivity : ComponentActivity() {
-    private val provisioningViewModel by viewModels<ProvisioningViewModel> {
-        ProvisioningViewModelFactory(this)
+    private var hostState by mutableStateOf(DeviceLinkHostState())
+    private var bluetoothPermissionRequestInFlight = false
+    private var bluetoothEnableRequestInFlight = false
+    private var bluetoothPermissionPrompted = false
+    private var bluetoothEnablePrompted = false
+
+    private val deviceLinkViewModel by viewModels<DeviceLinkViewModel> {
+        DeviceLinkViewModel.Factory(application as DeviceLinkApplication)
     }
 
     private val bluetoothStateReceiver = object : BroadcastReceiver() {
@@ -42,55 +46,42 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val cameraPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        provisioningViewModel.onCameraPermissionResult(
-            granted = granted,
-            permanentlyDenied = !granted && !ActivityCompat.shouldShowRequestPermissionRationale(
-                this,
-                Manifest.permission.CAMERA,
-            ),
-        )
-    }
-
     private val bluetoothPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions(),
+        androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions(),
     ) { result ->
+        bluetoothPermissionRequestInFlight = false
         val permissions = listOf(
             Manifest.permission.BLUETOOTH_SCAN,
             Manifest.permission.BLUETOOTH_CONNECT,
         )
         val granted = permissions.all { result[it] == true || hasPermission(it) }
-        val permanentlyDenied = !granted && permissions
-            .filterNot(::hasPermission)
-            .all { !ActivityCompat.shouldShowRequestPermissionRationale(this, it) }
-        provisioningViewModel.onBluetoothPermissionResult(
-            granted,
-            permanentlyDenied,
-            bluetoothEnabled = granted && isBluetoothEnabled(),
-        )
+        if (granted) updateHostEnvironment(allowInitialPrompt = true)
+        else updateHostEnvironment()
     }
 
     private val enableBluetoothLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult(),
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(),
     ) {
-        provisioningViewModel.onBluetoothEnabledResult(isBluetoothEnabled())
+        bluetoothEnableRequestInFlight = false
+        updateHostEnvironment()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        updateHostEnvironment()
-        lifecycleScope.launch {
-            repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
-                provisioningViewModel.effects.collect(::handleEffect)
-            }
-        }
+        val preferences = getPreferences(MODE_PRIVATE)
+        bluetoothPermissionPrompted = savedInstanceState?.getBoolean(KEY_PERMISSION_PROMPTED)
+            ?: preferences.getBoolean(KEY_PERMISSION_PROMPTED, false)
+        bluetoothEnablePrompted = savedInstanceState?.getBoolean(KEY_ENABLE_PROMPTED) ?: false
+        updateHostEnvironment(allowInitialPrompt = true)
         setContent {
             MicroTechTheme {
-                ProvisioningApp(provisioningViewModel)
+                DeviceLinkApp(
+                    viewModel = deviceLinkViewModel,
+                    hostState = hostState,
+                    onOpenHostSettings = ::openHostSettings,
+                )
             }
         }
     }
@@ -100,50 +91,78 @@ class MainActivity : ComponentActivity() {
         updateHostEnvironment()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(KEY_PERMISSION_PROMPTED, bluetoothPermissionPrompted)
+        outState.putBoolean(KEY_ENABLE_PROMPTED, bluetoothEnablePrompted)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onStart() {
         super.onStart()
         ContextCompat.registerReceiver(
             this,
             bluetoothStateReceiver,
             IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
-            ContextCompat.RECEIVER_NOT_EXPORTED,
+            ContextCompat.RECEIVER_EXPORTED,
         )
     }
 
     override fun onStop() {
-        provisioningViewModel.onHostStopped(isChangingConfigurations)
         unregisterReceiver(bluetoothStateReceiver)
         super.onStop()
     }
 
-    private fun updateHostEnvironment() {
-        provisioningViewModel.initializePermissions(
-            cameraGranted = hasPermission(Manifest.permission.CAMERA),
-            bluetoothGranted = hasPermission(Manifest.permission.BLUETOOTH_SCAN) &&
-                hasPermission(Manifest.permission.BLUETOOTH_CONNECT),
-            bluetoothEnabled = isBluetoothEnabled(),
+    private fun updateHostEnvironment(allowInitialPrompt: Boolean = false) {
+        val bluetoothGranted = hasPermission(Manifest.permission.BLUETOOTH_SCAN) &&
+            hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        if (!bluetoothGranted) {
+            hostState = DeviceLinkHostState(
+                bluetoothPermissionGranted = false,
+                bluetoothEnabled = false,
+                shouldOpenPermissionSettings = !bluetoothPermissionRequestInFlight &&
+                    (bluetoothPermissionPrompted || !allowInitialPrompt),
+            )
+            if (allowInitialPrompt && !bluetoothPermissionPrompted &&
+                !bluetoothPermissionRequestInFlight
+            ) {
+                bluetoothPermissionPrompted = true
+                getPreferences(MODE_PRIVATE).edit {
+                    putBoolean(KEY_PERMISSION_PROMPTED, true)
+                }
+                bluetoothPermissionRequestInFlight = true
+                bluetoothPermissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.BLUETOOTH_SCAN,
+                        Manifest.permission.BLUETOOTH_CONNECT,
+                    ),
+                )
+            }
+            return
+        }
+
+        val bluetoothEnabled = isBluetoothEnabled()
+        hostState = DeviceLinkHostState(
+            bluetoothPermissionGranted = true,
+            bluetoothEnabled = bluetoothEnabled,
         )
+        if (!bluetoothEnabled && allowInitialPrompt && !bluetoothEnablePrompted &&
+            !bluetoothEnableRequestInFlight
+        ) {
+            bluetoothEnablePrompted = true
+            bluetoothEnableRequestInFlight = true
+            enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+        }
     }
 
-    private fun handleEffect(effect: UiEffect) {
-        when (effect) {
-            UiEffect.RequestCameraPermission -> cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-            UiEffect.RequestBluetoothPermissions -> bluetoothPermissionLauncher.launch(
-                arrayOf(
-                    Manifest.permission.BLUETOOTH_SCAN,
-                    Manifest.permission.BLUETOOTH_CONNECT,
-                ),
-            )
-            UiEffect.RequestEnableBluetooth -> enableBluetoothLauncher.launch(
-                Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE),
-            )
-            UiEffect.OpenAppSettings -> startActivity(
-                Intent(
-                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.fromParts("package", packageName, null),
-                ),
-            )
+    private fun openHostSettings() {
+        val intent = if (!hostState.bluetoothPermissionGranted) {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = "package:$packageName".toUri()
+            }
+        } else {
+            Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
         }
+        startActivity(intent)
     }
 
     private fun hasPermission(permission: String): Boolean =
@@ -154,5 +173,10 @@ class MainActivity : ComponentActivity() {
         val manager = getSystemService(BluetoothManager::class.java)
         val canReadAdapter = hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
         return if (canReadAdapter) manager.adapter?.isEnabled == true else false
+    }
+
+    private companion object {
+        const val KEY_PERMISSION_PROMPTED = "bluetooth_permission_prompted"
+        const val KEY_ENABLE_PROMPTED = "bluetooth_enable_prompted"
     }
 }

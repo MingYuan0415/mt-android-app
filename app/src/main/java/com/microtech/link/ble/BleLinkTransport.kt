@@ -1,0 +1,1065 @@
+package com.microtech.link.ble
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.ParcelUuid
+import android.os.SystemClock
+import android.util.Log
+import androidx.annotation.RequiresPermission
+import androidx.core.content.ContextCompat
+import com.microtech.link.LinkChannel
+import com.microtech.link.LinkConnectionPhase
+import com.microtech.link.LinkConstants
+import com.microtech.link.LinkException
+import com.microtech.link.LinkTransport
+import com.microtech.link.LinkTransportEvent
+import com.microtech.link.LinkTransportInfo
+import com.microtech.link.contract.v1.PublicLinkState
+import com.microtech.link.discovery.LinkServiceDataParser
+import com.microtech.link.framing.LinkFragmenter
+import com.microtech.link.framing.LinkReassembler
+import com.microtech.link.framing.LinkReassembly
+import com.microtech.link.wire.LinkWire
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.ConcurrentHashMap
+
+@SuppressLint("MissingPermission")
+class BleLinkTransport(
+    context: Context,
+    private val discriminator: Int? = null,
+) : LinkTransport {
+    private val appContext = context.applicationContext
+    private val bluetoothManager = appContext.getSystemService(BluetoothManager::class.java)
+    private val lifecycleMutex = Mutex()
+    private val operationMutex = Mutex()
+    private val gattOperations = GattOperationCoordinator()
+    private val mutableEvents = MutableSharedFlow<LinkTransportEvent>(extraBufferCapacity = 8)
+    private val transportScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    override val events: Flow<LinkTransportEvent> = mutableEvents
+
+    @Volatile
+    private var activeGatt: BluetoothGatt? = null
+    @Volatile
+    private var activeConnectionGeneration = 0L
+    private var attemptId = 0L
+    private val rejectedCandidates = ConcurrentHashMap.newKeySet<String>()
+    private var negotiatedMtu = LinkConstants.DEFAULT_ATT_MTU
+
+    private var linkStateCharacteristic: BluetoothGattCharacteristic? = null
+    private var sessionRx: BluetoothGattCharacteristic? = null
+    private var sessionTx: BluetoothGattCharacteristic? = null
+    private var controlRx: BluetoothGattCharacteristic? = null
+    private var controlTx: BluetoothGattCharacteristic? = null
+
+    private var connectOp: PendingConnect? = null
+    private var bondOp: PendingBond? = null
+
+    private val sessionReassembler = LinkReassembler(LinkConstants.MAX_SESSION_MESSAGE_BYTES)
+    private val controlReassembler = LinkReassembler(LinkConstants.MAX_CONTROL_RX_REASSEMBLY_BYTES)
+    private val exchangeStateLock = Any()
+    @Volatile
+    private var exchangeDeferred: CompletableDeferred<ByteArray>? = null
+    @Volatile
+    private var exchangeChannel: LinkChannel? = null
+    @Volatile
+    private var exchangeToken = 0L
+    private var responseStartDeadlineMillis = 0L
+    private var idleJob: Job? = null
+
+    override suspend fun connect(): LinkTransportInfo = lifecycleMutex.withLock {
+        runCatching {
+            requireBluetoothPermissions()
+            disconnectInternal(emitEvent = false)
+            attemptId = NEXT_ATTEMPT_ID.incrementAndGet()
+            val adapter = bluetoothManager.adapter
+                ?: throw LinkException.InvalidWire("Bluetooth is not supported")
+            if (!adapter.isEnabled) throw LinkException.InvalidWire("Bluetooth is disabled")
+            emitPhase(LinkConnectionPhase.DISCOVERING)
+            val device = scanForDevice(adapter)
+            emitPhase(LinkConnectionPhase.CONNECTING)
+            val connection = connectGatt(device)
+            emitPhase(LinkConnectionPhase.NEGOTIATING)
+            negotiatedMtu = negotiateMtu(connection)
+            discoverService(connection)
+            bindCharacteristics(connection.gatt)
+            Log.i(LOG_TAG, "attempt=$attemptId gatt_profile=match")
+            emitPhase(LinkConnectionPhase.PAIRING)
+            ensureBonded(connection, device)
+            ensureIndicationCccd(connection, sessionTx ?: error("session TX is unavailable"))
+            ensureIndicationCccd(connection, controlTx ?: error("control TX is unavailable"))
+            val publicState = readPublicState()
+            LinkWire.validatePublicLinkState(publicState)
+            mutableEvents.tryEmit(LinkTransportEvent.Connected)
+            LinkTransportInfo(publicState.bootId, negotiatedMtu).also { info ->
+                Log.i(LOG_TAG, "attempt=$attemptId connect_complete mtu=${info.negotiatedMtu}")
+            }
+        }.onFailure { error ->
+            Log.e(
+                LOG_TAG,
+                "attempt=$attemptId connect_failed type=${error::class.simpleName} " +
+                    "detail=${error.message}",
+            )
+            disconnectInternal(emitEvent = false)
+        }.getOrElse { error -> throw normalizedBluetoothFailure(error) }
+    }
+
+    override suspend fun readPublicState(): PublicLinkState = try {
+        operationMutex.withLock {
+            val connection = activeConnection()
+            val characteristic = linkStateCharacteristic
+                ?: throw LinkException.InvalidWire("link state endpoint is unavailable")
+            val value = read(connection, characteristic)
+            try {
+                val state = runCatching {
+                    PublicLinkState.parseFrom(value)
+                }.getOrElse {
+                    throw LinkException.InvalidWire("malformed public link state", it)
+                }
+                LinkWire.validatePublicLinkState(state)
+                state
+            } finally {
+                value.fill(0)
+            }
+        }
+    } catch (error: SecurityException) {
+        throw normalizedBluetoothFailure(error)
+    }
+
+    override suspend fun exchange(channel: LinkChannel, wire: ByteArray): ByteArray = try {
+        operationMutex.withLock {
+            val rxCharacteristic = when (channel) {
+                LinkChannel.SESSION -> sessionRx
+                LinkChannel.CONTROL -> controlRx
+            } ?: throw LinkException.InvalidWire("RX endpoint is unavailable")
+            val txCharacteristic = when (channel) {
+                LinkChannel.SESSION -> sessionTx
+                LinkChannel.CONTROL -> controlTx
+            } ?: throw LinkException.InvalidWire("TX endpoint is unavailable")
+            val reassembler = when (channel) {
+                LinkChannel.SESSION -> sessionReassembler
+                LinkChannel.CONTROL -> controlReassembler
+            }
+            val deferred = CompletableDeferred<ByteArray>()
+            val token = NEXT_EXCHANGE_TOKEN.incrementAndGet()
+            val connection = activeConnection()
+            val exchangeGatt = synchronized(exchangeStateLock) {
+                exchangeToken = token
+                exchangeDeferred = deferred
+                exchangeChannel = channel
+                responseStartDeadlineMillis = 0L
+                connection.gatt
+            }
+            try {
+                sendFragments(connection, rxCharacteristic, wire)
+                synchronized(exchangeStateLock) {
+                    if (exchangeToken == token &&
+                        exchangeDeferred === deferred &&
+                        !deferred.isCompleted
+                    ) {
+                        responseStartDeadlineMillis =
+                            SystemClock.elapsedRealtime() + RESPONSE_START_TIMEOUT_MS
+                        idleJob?.cancel()
+                        idleJob = transportScope.launch { monitorReassemblyIdle(token) }
+                    }
+                }
+                deferred.await()
+            } catch (error: Throwable) {
+                /* A failed exchange quarantines the GATT generation. Any late
+                 * indication from it must be ignored by the next connection. */
+                disconnectInternal(
+                    emitEvent = false,
+                    expectedGeneration = connection.generation,
+                    expectedGatt = exchangeGatt,
+                )
+                throw error
+            } finally {
+                synchronized(exchangeStateLock) {
+                    if (exchangeToken == token && exchangeDeferred === deferred) {
+                        exchangeToken = 0L
+                        exchangeDeferred = null
+                        exchangeChannel = null
+                        responseStartDeadlineMillis = 0L
+                    }
+                }
+                idleJob?.cancel()
+                reassembler.reset()
+            }
+        }
+    } catch (error: SecurityException) {
+        throw normalizedBluetoothFailure(error)
+    }
+
+    override fun disconnect() {
+        disconnectInternal(emitEvent = false)
+    }
+
+    override fun rejectCurrentCandidate() {
+        activeGatt?.device?.address?.let(rejectedCandidates::add)
+        disconnectInternal(emitEvent = false)
+    }
+
+    private suspend fun monitorReassemblyIdle(token: Long) {
+        while (true) {
+            val active = synchronized(exchangeStateLock) {
+                if (exchangeToken != token) return
+                ExchangeDeadline(
+                    deferred = exchangeDeferred ?: return,
+                    channel = exchangeChannel ?: return,
+                    responseStartDeadlineMillis = responseStartDeadlineMillis,
+                )
+            }
+            val reassembler = when (active.channel) {
+                LinkChannel.SESSION -> sessionReassembler
+                LinkChannel.CONTROL -> controlReassembler
+            }
+            val deadline = reassembler.deadlineMillis()
+                ?: active.responseStartDeadlineMillis.takeIf { it > 0L }
+                ?: return
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0L) {
+                synchronized(exchangeStateLock) {
+                    if (exchangeToken == token && exchangeDeferred === active.deferred) {
+                        active.deferred.completeExceptionally(
+                            LinkException.InvalidWire(
+                                if (reassembler.isStarted) {
+                                    "reassembly idle timeout"
+                                } else {
+                                    "response start timed out"
+                                },
+                            ),
+                        )
+                    }
+                }
+                return
+            }
+            delay(remaining)
+        }
+    }
+
+    private fun emitPhase(phase: LinkConnectionPhase) {
+        Log.i(LOG_TAG, "attempt=$attemptId phase=${phase.name.lowercase()}")
+        mutableEvents.tryEmit(LinkTransportEvent.ConnectionPhaseChanged(phase))
+    }
+
+    private suspend fun sendFragments(
+        connection: BleConnection,
+        characteristic: BluetoothGattCharacteristic,
+        wire: ByteArray,
+    ) {
+        val frameId = nextFrameId()
+        val values = LinkFragmenter.fragment(wire, frameId, negotiatedMtu)
+        try {
+            for (value in values) {
+                write(connection, characteristic, value)
+            }
+        } finally {
+            values.forEach { value ->
+                value.fill(0)
+            }
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private suspend fun read(
+        connection: BleConnection,
+        characteristic: BluetoothGattCharacteristic,
+    ): ByteArray {
+        val gatt = connection.gatt
+        Log.i(LOG_TAG, "attempt=$attemptId read_start characteristic=${characteristic.uuid}")
+        val key = GattOperationKey(
+            connection.generation,
+            gatt,
+            GattOperationKind.READ,
+            characteristic,
+        )
+        return when (val result = gattOperations.execute(
+            key = key,
+            label = "read",
+            timeoutMillis = COMMAND_TIMEOUT_MS,
+            enqueue = { gatt.readCharacteristic(characteristic) },
+            quarantine = { disconnectInternal(false, connection.generation, gatt) },
+        )) {
+            is GattOperationResult.Read -> result.value
+            GattOperationResult.NotQueued -> throw LinkException.InvalidWire("read failed")
+            else -> throw LinkException.Internal("read completed with an invalid result")
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private suspend fun write(
+        connection: BleConnection,
+        characteristic: BluetoothGattCharacteristic,
+        value: ByteArray,
+    ) {
+        val gatt = connection.gatt
+        val key = GattOperationKey(
+            connection.generation,
+            gatt,
+            GattOperationKind.WRITE,
+            characteristic,
+        )
+        var enqueueStatus = BluetoothStatusCodes.ERROR_UNKNOWN
+        when (gattOperations.execute(
+            key = key,
+            label = "write",
+            timeoutMillis = COMMAND_TIMEOUT_MS,
+            enqueue = {
+                enqueueStatus = gatt.writeCharacteristic(
+                    characteristic,
+                    value,
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
+                )
+                enqueueStatus == BluetoothStatusCodes.SUCCESS
+            },
+            quarantine = { disconnectInternal(false, connection.generation, gatt) },
+        )) {
+            GattOperationResult.Complete -> Unit
+            GattOperationResult.NotQueued -> throw LinkException.InvalidWire(
+                "write failed with $enqueueStatus",
+            )
+            else -> throw LinkException.Internal("write completed with an invalid result")
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private suspend fun ensureIndicationCccd(
+        connection: BleConnection,
+        characteristic: BluetoothGattCharacteristic,
+    ) {
+        val gatt = connection.gatt
+        val descriptor = characteristic.getDescriptor(LinkConstants.CLIENT_CONFIGURATION_UUID)
+            ?: throw LinkException.GattProfile("missing client configuration descriptor")
+        Log.i(LOG_TAG, "attempt=$attemptId cccd_start characteristic=${characteristic.uuid}")
+        if (!gatt.setCharacteristicNotification(characteristic, true)) {
+            throw LinkException.InvalidWire("unable to enable notifications")
+        }
+        Log.i(
+            LOG_TAG,
+            "attempt=$attemptId cccd_write_start descriptor=${descriptor.uuid} value=02 00",
+        )
+        val key = GattOperationKey(
+            connection.generation,
+            gatt,
+            GattOperationKind.DESCRIPTOR_WRITE,
+            descriptor,
+        )
+        var enqueueStatus = BluetoothStatusCodes.ERROR_UNKNOWN
+        when (gattOperations.execute(
+            key = key,
+            label = "indication subscription",
+            timeoutMillis = COMMAND_TIMEOUT_MS,
+            enqueue = {
+                enqueueStatus = gatt.writeDescriptor(
+                    descriptor,
+                    BluetoothGattDescriptor.ENABLE_INDICATION_VALUE,
+                )
+                Log.i(
+                    LOG_TAG,
+                    "attempt=$attemptId cccd_write_queued descriptor=${descriptor.uuid} " +
+                        "result=$enqueueStatus",
+                )
+                enqueueStatus == BluetoothStatusCodes.SUCCESS
+            },
+            quarantine = { disconnectInternal(false, connection.generation, gatt) },
+        )) {
+            GattOperationResult.Complete -> Unit
+            GattOperationResult.NotQueued -> throw LinkException.InvalidWire(
+                "unable to enable indications (status=$enqueueStatus)",
+            )
+            else -> throw LinkException.Internal(
+                "indication subscription completed with an invalid result",
+            )
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    @RequiresPermission(
+        allOf = [Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT],
+    )
+    private suspend fun scanForDevice(adapter: BluetoothAdapter): BluetoothDevice =
+        withTimeoutOrNull(SCAN_TIMEOUT_MS) {
+            suspendCancellableCoroutine { continuation ->
+                val scanner = adapter.bluetoothLeScanner
+                    ?: run {
+                        continuation.resumeWithException(
+                            LinkException.InvalidWire("BLE scanner is unavailable"),
+                        )
+                        return@suspendCancellableCoroutine
+                    }
+                val callback = object : ScanCallback() {
+                    var callbackCount = 0
+
+                    override fun onScanResult(callbackType: Int, result: ScanResult) {
+                        if (!continuation.isActive) return
+                        callbackCount++
+                        if (result.device.address in rejectedCandidates) {
+                            Log.d(LOG_TAG, "attempt=$attemptId callback=$callbackCount reject=previous_candidate")
+                            return
+                        }
+                        val record = result.scanRecord
+                        if (record == null) {
+                            Log.d(LOG_TAG, "attempt=$attemptId callback=$callbackCount reject=no_record")
+                            return
+                        }
+                        val serviceData = record.getServiceData(SERVICE_PARCEL_UUID)
+                        Log.d(
+                            LOG_TAG,
+                            "attempt=$attemptId callback=$callbackCount raw_len=${record.bytes.size} " +
+                                "service_data_len=${serviceData?.size ?: 0} rssi=${result.rssi}",
+                        )
+                        if (serviceData == null) return
+                        if (discriminator == null && result.device.bondState != BluetoothDevice.BOND_BONDED) {
+                            Log.d(
+                                LOG_TAG,
+                                "attempt=$attemptId callback=$callbackCount reject=not_bonded",
+                            )
+                            return
+                        }
+                        val advertisement = runCatching {
+                            LinkServiceDataParser.parse(serviceData, record.deviceName)
+                        }.getOrElse {
+                            Log.d(
+                                LOG_TAG,
+                                "attempt=$attemptId callback=$callbackCount reject=invalid_service_data",
+                            )
+                            return
+                        }
+                        val matches = if (discriminator != null) {
+                            advertisement.bindable && advertisement.discriminator == discriminator
+                        } else {
+                            true
+                        }
+                        if (!matches) {
+                            Log.d(
+                                LOG_TAG,
+                                "attempt=$attemptId callback=$callbackCount reject=semantic_mismatch",
+                            )
+                            return
+                        }
+                        runCatching { scanner.stopScan(this) }
+                        Log.i(
+                            LOG_TAG,
+                            "attempt=$attemptId scan_match callbacks=$callbackCount rssi=${result.rssi}",
+                        )
+                        continuation.resume(result.device)
+                    }
+
+                    override fun onScanFailed(errorCode: Int) {
+                        if (continuation.isActive) {
+                            runCatching { scanner.stopScan(this) }
+                            continuation.resumeWithException(
+                                LinkException.InvalidWire("BLE scan failed with code $errorCode"),
+                            )
+                        }
+                    }
+                }
+                val settings = ScanSettings.Builder()
+                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                    .build()
+                val filterData = discriminator?.let {
+                    byteArrayOf(
+                        LinkConstants.ADVERTISING_VERSION.toByte(),
+                        BINDABLE_FLAG.toByte(),
+                        it.toByte(),
+                        (it shr 8).toByte(),
+                        (it shr 16).toByte(),
+                    )
+                } ?: byteArrayOf(LinkConstants.ADVERTISING_VERSION.toByte())
+                val filter = ScanFilter.Builder()
+                    .setServiceData(
+                        SERVICE_PARCEL_UUID,
+                        filterData,
+                        ByteArray(filterData.size) { 0xff.toByte() },
+                    )
+                    .build()
+                Log.i(LOG_TAG, "attempt=$attemptId scan_start filter_bytes=${filterData.size}")
+                scanner.startScan(listOf(filter), settings, callback)
+                continuation.invokeOnCancellation { runCatching { scanner.stopScan(callback) } }
+            }
+        } ?: run {
+            Log.w(LOG_TAG, "attempt=$attemptId scan_timeout")
+            if (discriminator == null && rejectedCandidates.isNotEmpty()) {
+                throw LinkException.NoRecoveryCandidate("no remaining recovery candidate")
+            }
+            throw LinkException.InvalidWire("device was not found")
+        }
+
+    private fun requireBluetoothPermissions() {
+        if (appContext.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) !=
+            PackageManager.PERMISSION_GRANTED ||
+            appContext.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            throw LinkException.InvalidWire("Bluetooth permissions are required")
+        }
+    }
+
+    private fun normalizedBluetoothFailure(error: Throwable): Throwable =
+        if (error is SecurityException) {
+            LinkException.InvalidWire("Bluetooth permission was revoked", error)
+        } else {
+            error
+        }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private suspend fun connectGatt(device: BluetoothDevice): BleConnection {
+        val generation = NEXT_CONNECTION_GENERATION.incrementAndGet()
+        val deferred = CompletableDeferred<BluetoothGatt>()
+        val op = PendingConnect(generation, deferred)
+        synchronized(exchangeStateLock) {
+            activeConnectionGeneration = generation
+            activeGatt = null
+            connectOp = op
+        }
+        val gatt = device.connectGatt(
+            appContext,
+            false,
+            createGattCallback(generation),
+            BluetoothDevice.TRANSPORT_LE,
+        )
+        synchronized(exchangeStateLock) {
+            if (activeConnectionGeneration == generation && activeGatt == null) {
+                activeGatt = gatt
+            }
+        }
+        return try {
+            val connected = withTimeoutOrNull(CONNECT_TIMEOUT_MS) { deferred.await() }
+                ?: run {
+                    disconnectInternal(false, generation, gatt)
+                    throw LinkException.InvalidWire("connection timed out; connection closed")
+                }
+            BleConnection(generation, connected)
+        } finally {
+            synchronized(exchangeStateLock) {
+                if (connectOp === op) connectOp = null
+            }
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private suspend fun negotiateMtu(connection: BleConnection): Int {
+        val key = GattOperationKey(
+            connection.generation,
+            connection.gatt,
+            GattOperationKind.MTU,
+        )
+        return when (val result = gattOperations.execute(
+            key = key,
+            label = "MTU negotiation",
+            timeoutMillis = COMMAND_TIMEOUT_MS,
+            enqueue = { connection.gatt.requestMtu(LinkConstants.PREFERRED_ATT_MTU) },
+            quarantine = {
+                disconnectInternal(false, connection.generation, connection.gatt)
+            },
+        )) {
+            is GattOperationResult.Mtu -> if (result.successful) {
+                result.value
+            } else {
+                LinkConstants.DEFAULT_ATT_MTU
+            }
+            GattOperationResult.NotQueued -> LinkConstants.DEFAULT_ATT_MTU
+            else -> throw LinkException.Internal("MTU negotiation completed with an invalid result")
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private suspend fun discoverService(connection: BleConnection) {
+        val key = GattOperationKey(
+            connection.generation,
+            connection.gatt,
+            GattOperationKind.SERVICES,
+        )
+        when (gattOperations.execute(
+            key = key,
+            label = "service discovery",
+            timeoutMillis = COMMAND_TIMEOUT_MS,
+            enqueue = { connection.gatt.discoverServices() },
+            quarantine = {
+                disconnectInternal(false, connection.generation, connection.gatt)
+            },
+        )) {
+            GattOperationResult.Complete -> Unit
+            GattOperationResult.NotQueued -> throw LinkException.InvalidWire(
+                "unable to start BLE service discovery",
+            )
+            else -> throw LinkException.Internal(
+                "service discovery completed with an invalid result",
+            )
+        }
+    }
+
+    private fun bindCharacteristics(gatt: BluetoothGatt) {
+        val service = gatt.getService(LinkConstants.SERVICE_UUID)
+            ?: throw LinkException.GattProfile("Device Link service is unavailable")
+        linkStateCharacteristic = service.getCharacteristic(LinkConstants.LINK_STATE_UUID)
+            ?: throw LinkException.GattProfile("link state endpoint is unavailable")
+        if (linkStateCharacteristic!!.properties and
+            BluetoothGattCharacteristic.PROPERTY_READ == 0
+        ) {
+            throw LinkException.GattProfile("link state must be readable")
+        }
+        sessionRx = service.getCharacteristic(LinkConstants.SESSION_RX_UUID)
+            ?: throw LinkException.GattProfile("session RX endpoint is unavailable")
+        sessionTx = service.getCharacteristic(LinkConstants.SESSION_TX_UUID)
+            ?: throw LinkException.GattProfile("session TX endpoint is unavailable")
+        controlRx = service.getCharacteristic(LinkConstants.CONTROL_RX_UUID)
+            ?: throw LinkException.GattProfile("control RX endpoint is unavailable")
+        controlTx = service.getCharacteristic(LinkConstants.CONTROL_TX_UUID)
+            ?: throw LinkException.GattProfile("control TX endpoint is unavailable")
+        if (sessionRx!!.properties and BluetoothGattCharacteristic.PROPERTY_WRITE == 0) {
+            throw LinkException.GattProfile("session RX must be writable")
+        }
+        if (sessionTx!!.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE == 0) {
+            throw LinkException.GattProfile("session TX must support indications")
+        }
+        if (controlRx!!.properties and BluetoothGattCharacteristic.PROPERTY_WRITE == 0) {
+            throw LinkException.GattProfile("control RX must be writable")
+        }
+        if (controlTx!!.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE == 0) {
+            throw LinkException.GattProfile("control TX must support indications")
+        }
+    }
+
+    private fun logGattProfile(gatt: BluetoothGatt) {
+        val services = gatt.services.orEmpty()
+        Log.i(LOG_TAG, "attempt=$attemptId gatt_services=${services.size}")
+        services.forEach { service ->
+            Log.i(
+                LOG_TAG,
+                "attempt=$attemptId gatt_service uuid=${service.uuid} " +
+                    "characteristics=${service.characteristics.size}",
+            )
+            service.characteristics.forEach { characteristic ->
+                Log.i(
+                    LOG_TAG,
+                    "attempt=$attemptId gatt_characteristic service=${service.uuid} " +
+                        "uuid=${characteristic.uuid} " +
+                        "properties=0x${characteristic.properties.toString(16)} " +
+                        "descriptors=${characteristic.descriptors.size}",
+                )
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private suspend fun ensureBonded(connection: BleConnection, device: BluetoothDevice) {
+        Log.i(LOG_TAG, "attempt=$attemptId bond_state=${device.bondState}")
+        if (device.bondState == BluetoothDevice.BOND_BONDED) return
+        if (discriminator == null) {
+            throw LinkException.InvalidWire("unbound device outside a pairing window")
+        }
+        val deferred = CompletableDeferred<Unit>()
+        val operation = PendingBond(connection.generation, device.address, deferred)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED ||
+                    !isActiveConnection(connection.generation, connection.gatt)
+                ) {
+                    return
+                }
+                val changedDevice = intent.getParcelableExtra(
+                    BluetoothDevice.EXTRA_DEVICE,
+                    BluetoothDevice::class.java,
+                )
+                if (changedDevice?.address != operation.address) return
+                when (intent.getIntExtra(
+                    BluetoothDevice.EXTRA_BOND_STATE,
+                    BluetoothDevice.BOND_NONE,
+                )) {
+                    BluetoothDevice.BOND_BONDED -> operation.deferred.complete(Unit)
+                    BluetoothDevice.BOND_NONE -> operation.deferred.completeExceptionally(
+                        LinkException.InvalidWire("bonding was rejected"),
+                    )
+                }
+            }
+        }
+        synchronized(exchangeStateLock) { bondOp = operation }
+        try {
+            ContextCompat.registerReceiver(
+                appContext,
+                receiver,
+                IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED),
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+            when (device.bondState) {
+                BluetoothDevice.BOND_BONDED -> return
+                BluetoothDevice.BOND_BONDING -> Unit
+                else -> if (!device.createBond()) {
+                    throw LinkException.InvalidWire("unable to start bonding")
+                }
+            }
+            withTimeoutOrNull(BOND_TIMEOUT_MS) { deferred.await() }
+                ?: run {
+                    disconnectInternal(false, connection.generation, connection.gatt)
+                    throw LinkException.InvalidWire("bonding timed out; connection closed")
+                }
+        } finally {
+            runCatching { appContext.unregisterReceiver(receiver) }
+            synchronized(exchangeStateLock) {
+                if (bondOp === operation) bondOp = null
+            }
+        }
+    }
+
+    private fun disconnectInternal(
+        emitEvent: Boolean = true,
+        expectedGeneration: Long? = null,
+        expectedGatt: BluetoothGatt? = null,
+    ) {
+        val error = LinkException.InvalidWire("BLE connection closed")
+        val disconnected = synchronized(exchangeStateLock) {
+            if (expectedGeneration != null &&
+                activeConnectionGeneration != expectedGeneration
+            ) {
+                return
+            }
+            if (expectedGatt != null && activeGatt !== expectedGatt) return
+            val generation = activeConnectionGeneration
+            val pendingConnect = connectOp
+            val pendingBond = bondOp
+            val pendingExchange = exchangeDeferred
+            connectOp = null
+            bondOp = null
+            exchangeToken = 0L
+            exchangeDeferred = null
+            exchangeChannel = null
+            responseStartDeadlineMillis = 0L
+            val oldIdleJob = idleJob
+            idleJob = null
+            val oldGatt = activeGatt
+            activeGatt = null
+            activeConnectionGeneration = 0L
+            linkStateCharacteristic = null
+            sessionRx = null
+            sessionTx = null
+            controlRx = null
+            controlTx = null
+            negotiatedMtu = LinkConstants.DEFAULT_ATT_MTU
+            DisconnectedGeneration(
+                generation,
+                oldGatt,
+                oldIdleJob,
+                pendingConnect,
+                pendingBond,
+                pendingExchange,
+            )
+        }
+        disconnected.connect?.deferred?.completeExceptionally(error)
+        disconnected.bond?.deferred?.completeExceptionally(error)
+        disconnected.exchange?.completeExceptionally(error)
+        disconnected.gatt?.let { gatt ->
+            gattOperations.failGeneration(disconnected.generation, gatt, error)
+        }
+        disconnected.idleJob?.cancel()
+        sessionReassembler.reset()
+        controlReassembler.reset()
+        runCatching { disconnected.gatt?.disconnect() }
+        runCatching { disconnected.gatt?.close() }
+        if (emitEvent && disconnected.gatt != null) {
+            mutableEvents.tryEmit(LinkTransportEvent.Disconnected)
+        }
+    }
+
+    private class PendingConnect(
+        val generation: Long,
+        val deferred: CompletableDeferred<BluetoothGatt>,
+    )
+
+    private class PendingBond(
+        val generation: Long,
+        val address: String,
+        val deferred: CompletableDeferred<Unit>,
+    )
+
+    private fun createGattCallback(generation: Long): BluetoothGattCallback =
+        object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            if (!acceptGattCallback(generation, gatt)) return
+            if (status == BluetoothGatt.GATT_SUCCESS &&
+                newState == BluetoothProfile.STATE_CONNECTED
+            ) {
+                val operation = synchronized(exchangeStateLock) {
+                    connectOp?.takeIf { it.generation == generation }
+                }
+                operation?.deferred?.complete(gatt)
+                return
+            }
+            if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                /* Full teardown: fail pending operations, clear every GATT
+                 * reference, wipe the reassembly slots, close the GATT
+                 * object, and emit exactly one Disconnected event. */
+                Log.i(
+                    LOG_TAG,
+                    "attempt=$attemptId remote_disconnect status=$status",
+                )
+                disconnectInternal(
+                    emitEvent = true,
+                    expectedGeneration = generation,
+                    expectedGatt = gatt,
+                )
+            } else if (status != BluetoothGatt.GATT_SUCCESS) {
+                disconnectInternal(
+                    emitEvent = false,
+                    expectedGeneration = generation,
+                    expectedGatt = gatt,
+                )
+            }
+        }
+
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            if (!isActiveConnection(generation, gatt)) return
+            gattOperations.complete(
+                GattOperationKey(generation, gatt, GattOperationKind.MTU),
+                GattOperationResult.Mtu(
+                    value = mtu,
+                    successful = status == BluetoothGatt.GATT_SUCCESS,
+                ),
+            )
+        }
+
+        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            if (!isActiveConnection(generation, gatt)) return
+            Log.i(LOG_TAG, "attempt=$attemptId services_discovered status=$status")
+            val key = GattOperationKey(generation, gatt, GattOperationKind.SERVICES)
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                logGattProfile(gatt)
+                gattOperations.complete(key, GattOperationResult.Complete)
+            } else {
+                gattOperations.fail(
+                    key,
+                    LinkException.InvalidWire("service discovery failed with status $status"),
+                )
+            }
+        }
+
+        override fun onCharacteristicRead(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+            status: Int,
+        ) {
+            if (!isActiveConnection(generation, gatt)) return
+            val key = GattOperationKey(
+                generation,
+                gatt,
+                GattOperationKind.READ,
+                characteristic,
+            )
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                Log.i(
+                    LOG_TAG,
+                    "attempt=$attemptId read_complete characteristic=${characteristic.uuid} " +
+                        "value_len=${value.size}",
+                )
+                gattOperations.complete(key, GattOperationResult.Read(value.copyOf()))
+            } else {
+                Log.w(
+                    LOG_TAG,
+                    "attempt=$attemptId read_failed characteristic=${characteristic.uuid} status=$status",
+                )
+                gattOperations.fail(key, gattFailure("read", status))
+            }
+        }
+
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int,
+        ) {
+            if (!isActiveConnection(generation, gatt)) return
+            val key = GattOperationKey(
+                generation,
+                gatt,
+                GattOperationKind.WRITE,
+                characteristic,
+            )
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                gattOperations.complete(key, GattOperationResult.Complete)
+            } else {
+                gattOperations.fail(key, gattFailure("write", status))
+            }
+        }
+
+        override fun onDescriptorWrite(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int,
+        ) {
+            if (!isActiveConnection(generation, gatt)) return
+            val key = GattOperationKey(
+                generation,
+                gatt,
+                GattOperationKind.DESCRIPTOR_WRITE,
+                descriptor,
+            )
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                Log.i(
+                    LOG_TAG,
+                    "attempt=$attemptId descriptor_complete uuid=${descriptor.uuid}",
+                )
+                gattOperations.complete(key, GattOperationResult.Complete)
+            } else {
+                Log.w(
+                    LOG_TAG,
+                    "attempt=$attemptId descriptor_failed uuid=${descriptor.uuid} status=$status",
+                )
+                gattOperations.fail(key, gattFailure("descriptor write", status))
+            }
+        }
+
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+        ) {
+            if (!isActiveConnection(generation, gatt)) return
+            synchronized(exchangeStateLock) {
+                if (activeConnectionGeneration != generation || gatt !== activeGatt) return
+                /* A stale indication from a superseded exchange must be
+                 * discarded, never fed into the current reassembly slot. */
+                val token = exchangeToken
+                if (token == 0L) return
+                /* Route by characteristic identity, not by UUID: a duplicate
+                 * instance with the same UUID must never feed or fail the
+                 * current exchange. */
+                val channel = responseChannelFor(characteristic, sessionTx, controlTx) ?: return
+                val activeChannel = exchangeChannel
+                val deferred = exchangeDeferred ?: return
+                if (activeChannel != channel) {
+                    /* Wrong-channel indication with a live exchange is a
+                     * protocol violation: fail the exchange so the caller
+                     * closes the Security 2 session. */
+                    deferred.completeExceptionally(
+                        LinkException.InvalidWire(
+                            "unexpected response on ${channel.name} while ${activeChannel?.name} " +
+                                "exchange is in flight",
+                        ),
+                    )
+                    return
+                }
+                val reassembler = when (channel) {
+                    LinkChannel.SESSION -> sessionReassembler
+                    LinkChannel.CONTROL -> controlReassembler
+                }
+                val fragment = value.copyOf()
+                val result = try {
+                    reassembler.accept(fragment, SystemClock.elapsedRealtime())
+                } catch (error: LinkException) {
+                    deferred.completeExceptionally(error)
+                    return
+                } finally {
+                    fragment.fill(0)
+                }
+                if (result is LinkReassembly.Complete) {
+                    deferred.complete(result.message)
+                } else {
+                    idleJob?.cancel()
+                    idleJob = transportScope.launch { monitorReassemblyIdle(token) }
+                }
+            }
+        }
+    }
+
+    private fun acceptGattCallback(generation: Long, gatt: BluetoothGatt): Boolean =
+        synchronized(exchangeStateLock) {
+            if (activeConnectionGeneration != generation) return@synchronized false
+            if (activeGatt == null) activeGatt = gatt
+            activeGatt === gatt
+        }
+
+    private fun isActiveConnection(generation: Long, gatt: BluetoothGatt): Boolean =
+        synchronized(exchangeStateLock) {
+            activeConnectionGeneration == generation && activeGatt === gatt
+        }
+
+    private fun activeConnection(): BleConnection = synchronized(exchangeStateLock) {
+        val gatt = activeGatt ?: throw LinkException.InvalidWire("BLE connection is unavailable")
+        val generation = activeConnectionGeneration
+        if (generation == 0L) throw LinkException.InvalidWire("BLE connection is unavailable")
+        BleConnection(generation, gatt)
+    }
+
+    private fun nextFrameId(): Int = NEXT_FRAME_ID.getAndUpdate { current ->
+        if (current >= 0xffffL) 1L else current + 1L
+    }.toInt()
+
+    private data class BleConnection(
+        val generation: Long,
+        val gatt: BluetoothGatt,
+    )
+
+    private data class ExchangeDeadline(
+        val deferred: CompletableDeferred<ByteArray>,
+        val channel: LinkChannel,
+        val responseStartDeadlineMillis: Long,
+    )
+
+    private data class DisconnectedGeneration(
+        val generation: Long,
+        val gatt: BluetoothGatt?,
+        val idleJob: Job?,
+        val connect: PendingConnect?,
+        val bond: PendingBond?,
+        val exchange: CompletableDeferred<ByteArray>?,
+    )
+
+    private companion object {
+        const val LOG_TAG = "DeviceLink.Ble"
+        const val BINDABLE_FLAG = 0x01
+        const val SCAN_TIMEOUT_MS = 15_000L
+        const val CONNECT_TIMEOUT_MS = 15_000L
+        const val COMMAND_TIMEOUT_MS = 10_000L
+        const val BOND_TIMEOUT_MS = 15_000L
+        const val RESPONSE_START_TIMEOUT_MS = 15_000L
+        val SERVICE_PARCEL_UUID = ParcelUuid(LinkConstants.SERVICE_UUID)
+        val NEXT_ATTEMPT_ID = AtomicLong(0)
+        val NEXT_CONNECTION_GENERATION = AtomicLong(0)
+        val NEXT_EXCHANGE_TOKEN = AtomicLong(0)
+        val NEXT_FRAME_ID = AtomicLong(1)
+    }
+}
+
+internal fun <T : Any> responseChannelFor(
+    characteristic: T,
+    sessionTx: T?,
+    controlTx: T?,
+): LinkChannel? = when {
+    characteristic === sessionTx -> LinkChannel.SESSION
+    characteristic === controlTx -> LinkChannel.CONTROL
+    else -> null
+}

@@ -1,13 +1,20 @@
 # MicroTech Android
 
 Android companion application for MicroTech devices. The current milestone
-implements the provisioning foundation: QR bootstrap, BLE transport,
-Protocomm Security 2, encrypted status notifications, Wi-Fi operations, and
-state models for a later Compose user interface.
+implements the Device Link v1 binding flow: QR bootstrap, BLE discovery with
+discriminator matching, Secure Connections bonding, Protocomm Security 2 with
+raw byte credentials, local confirmation, durable binding journal, and
+recovery through `GetAuthorization`.
 
 The canonical wire contract is pinned as the `contracts/provisioning` Git
-submodule. Generated Java lite protobuf classes are build output and are never
-committed.
+submodule (commit `4da86fd`). Generated Java lite protobuf classes are build
+output and are never committed. The Security 2 client is a minimal Apache-2.0
+fork of Espressif `esp-idf-provisioning-android` (`Security2`, `srp6a`) with
+`byte[]` credentials and best-effort zeroization of retained mutable buffers;
+JVM-managed immutable values and library-internal copies cannot be guaranteed
+to be physically erased. Upstream copyright notices are preserved in the
+vendored sources. The Android build generates only Device Link protobufs; the
+shared contract keeps provisioning v1 schemas as historical artifacts.
 
 ## Build
 

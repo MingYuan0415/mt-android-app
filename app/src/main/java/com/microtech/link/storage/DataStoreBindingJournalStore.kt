@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.preferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import java.util.Base64
 
@@ -30,10 +31,21 @@ class DataStoreBindingJournalStore internal constructor(
         val encoded = preferences[KEY] ?: return null
         return try {
             JournalCodec.decode(Base64.getDecoder().decode(encoded))
-        } catch (error: BindingJournalCorruptedException) {
-            throw error
-        } catch (error: Throwable) {
-            throw BindingJournalCorruptedException("binding journal payload is corrupt", error)
+        } catch (error: Exception) {
+            val corruption = BindingJournalCorruptedException(
+                "binding journal payload is corrupt",
+                error,
+            )
+            try {
+                dataStore.edit { current ->
+                    if (current[KEY] == encoded) current[CORRUPTED] = true
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (markerError: Exception) {
+                corruption.addSuppressed(markerError)
+            }
+            throw corruption
         }
     }
 

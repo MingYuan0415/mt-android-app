@@ -96,6 +96,9 @@ object JournalCodec {
     }
 
     private fun validate(journal: BindingJournal) {
+        require(journal.updatedAtMillis in 0 until Long.MAX_VALUE) {
+            "journal revision is invalid"
+        }
         when (journal.state) {
             BindingJournalState.NONE -> require(
                 journal.bootId == 0L &&

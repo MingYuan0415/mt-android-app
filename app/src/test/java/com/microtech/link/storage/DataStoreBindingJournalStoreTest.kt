@@ -9,6 +9,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.file.Files
+import java.util.Base64
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class DataStoreBindingJournalStoreTest {
@@ -36,6 +37,25 @@ class DataStoreBindingJournalStoreTest {
         val store = DataStoreBindingJournalStore(dataStore)
 
         assertTrue(runCatching { store.load() }.exceptionOrNull() is BindingJournalCorruptedException)
+        assertTrue(runCatching { store.save(prepared()) }.exceptionOrNull() is BindingJournalCorruptedException)
+        store.clear()
+        assertNull(store.load())
+    }
+
+    @Test
+    fun invalidJournalPayloadIsMarkedUntilExplicitClear() = runTest {
+        val dataStore = newDataStore(
+            Files.createTempDirectory("journal-codec").resolve("journal.preferences_pb"),
+        )
+        dataStore.edit {
+            it[DataStoreBindingJournalStore.KEY] = Base64.getEncoder()
+                .encodeToString("not-a-journal".toByteArray())
+        }
+        val store = DataStoreBindingJournalStore(dataStore)
+
+        assertTrue(runCatching { store.load() }.exceptionOrNull() is BindingJournalCorruptedException)
+        assertTrue(runCatching { store.save(prepared()) }.exceptionOrNull() is BindingJournalCorruptedException)
+
         store.clear()
         assertNull(store.load())
     }

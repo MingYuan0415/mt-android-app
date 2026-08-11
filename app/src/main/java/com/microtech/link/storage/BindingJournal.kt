@@ -64,7 +64,7 @@ class BindingJournal internal constructor(
             wrappedCredential = wrappedCredential,
             deviceAuthorizationId = null,
             expiresAtMillis = expiresAtMillis,
-            updatedAtMillis = nowMillis,
+            updatedAtMillis = nextRevision(nowMillis),
         )
     }
 
@@ -72,7 +72,7 @@ class BindingJournal internal constructor(
         check(state == BindingJournalState.PREPARED) { "commit in flight requires PREPARED" }
         newInstance(
             state = BindingJournalState.COMMIT_UNKNOWN,
-            updatedAtMillis = nowMillis,
+            updatedAtMillis = nextRevision(nowMillis),
         )
     }
 
@@ -82,7 +82,7 @@ class BindingJournal internal constructor(
         }
         newInstance(
             state = BindingJournalState.PREPARED,
-            updatedAtMillis = nowMillis,
+            updatedAtMillis = nextRevision(nowMillis),
         )
     }
 
@@ -102,7 +102,7 @@ class BindingJournal internal constructor(
             state = BindingJournalState.COMMITTED,
             deviceAuthorizationId = deviceAuthorizationId,
             expiresAtMillis = null,
-            updatedAtMillis = nowMillis,
+            updatedAtMillis = nextRevision(nowMillis),
         )
     }
 
@@ -119,7 +119,7 @@ class BindingJournal internal constructor(
         }
         newInstance(
             state = BindingJournalState.RECOVERY_BLOCKED,
-            updatedAtMillis = nowMillis,
+            updatedAtMillis = nextRevision(nowMillis),
         )
     }
 
@@ -135,7 +135,7 @@ class BindingJournal internal constructor(
         } else {
             newInstance(
                 bootId = newBootId,
-                updatedAtMillis = nowMillis,
+                updatedAtMillis = nextRevision(nowMillis),
             )
         }
     }
@@ -165,8 +165,14 @@ class BindingJournal internal constructor(
         wrappedCredential = ByteArray(0),
         deviceAuthorizationId = null,
         expiresAtMillis = null,
-        updatedAtMillis = nowMillis,
+        updatedAtMillis = nextRevision(nowMillis),
     )
+
+    private fun nextRevision(nowMillis: Long): Long {
+        require(nowMillis >= 0L) { "journal time must not be negative" }
+        check(updatedAtMillis != Long.MAX_VALUE) { "journal revision is exhausted" }
+        return maxOf(nowMillis, updatedAtMillis + 1L)
+    }
 
     private fun newInstance(
         state: BindingJournalState = this.state,

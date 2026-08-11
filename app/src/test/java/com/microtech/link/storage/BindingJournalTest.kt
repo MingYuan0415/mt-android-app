@@ -230,6 +230,27 @@ class BindingJournalTest {
     }
 
     @Test
+    fun revisionStrictlyIncreasesWithinOneMillisecondAndAcrossClockRollback() {
+        val prepared = BindingJournal.NONE.prepare(
+            bootId = 42,
+            authorizationTxnId = 7,
+            credentialId = credential(1),
+            wrappedCredential = ByteArray(8) { 9 },
+            expiresAtMillis = 10_000,
+            nowMillis = 1_000,
+        )
+        val inFlight = prepared.markCommitInFlight(nowMillis = 1_000)
+        val committed = inFlight.markCommitted(
+            deviceAuthorizationId = deviceAuthorizationId(0x40),
+            nowMillis = 500,
+        )
+
+        assertEquals(1_000L, prepared.updatedAtMillis)
+        assertEquals(1_001L, inFlight.updatedAtMillis)
+        assertEquals(1_002L, committed.updatedAtMillis)
+    }
+
+    @Test
     fun ownsSensitiveBuffersAndReturnsDefensiveCopies() {
         val credential = credential(1)
         val wrapped = ByteArray(8) { 9 }

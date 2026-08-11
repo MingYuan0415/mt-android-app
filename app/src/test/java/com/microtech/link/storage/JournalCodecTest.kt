@@ -98,6 +98,13 @@ class JournalCodecTest {
         assertThrows(IllegalArgumentException::class.java) {
             JournalCodec.decode(preparedAsCommitted)
         }
+
+        val exhaustedRevision = JournalCodec.encode(prepare())
+        repeat(7) { offset -> exhaustedRevision[exhaustedRevision.size - 8 + offset] = 0xff.toByte() }
+        exhaustedRevision[exhaustedRevision.lastIndex] = 0x7f
+        assertThrows(IllegalArgumentException::class.java) {
+            JournalCodec.decode(exhaustedRevision)
+        }
     }
 
     private fun prepare(): BindingJournal = BindingJournal.NONE.prepare(

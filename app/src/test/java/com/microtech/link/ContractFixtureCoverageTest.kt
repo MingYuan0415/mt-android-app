@@ -1,7 +1,6 @@
 package com.microtech.link
 
 import com.microtech.link.ble.GattOperationCoordinatorTest
-import com.microtech.link.ble.ResponseChannelRoutingTest
 import com.microtech.link.contract.v1.Envelope
 import com.microtech.link.contract.v1.PublicLinkState
 import com.microtech.link.contract.v1.Request
@@ -102,15 +101,15 @@ class ContractFixtureCoverageTest {
     }
 
     @Test
-    fun shortCiphertextResponseClosesProtectedSession() = runTest {
-        assertProtectedResponseRejected { response ->
+    fun appRejectsShortCiphertextResponseAndClosesProtectedSession() = runTest {
+        assertMalformedProtectedResponseRejectedByApp { response ->
             byteArrayOf(response.first()) + ByteArray(8)
         }
     }
 
     @Test
-    fun failedAuthenticationTagClosesProtectedSession() = runTest {
-        assertProtectedResponseRejected { response ->
+    fun appRejectsFailedAuthenticationTagResponseAndClosesProtectedSession() = runTest {
+        assertMalformedProtectedResponseRejectedByApp { response ->
             response.copyOf().also { mutated ->
                 mutated[mutated.lastIndex] = (mutated.last().toInt() xor 0x01).toByte()
             }
@@ -122,10 +121,23 @@ class ContractFixtureCoverageTest {
         jvmEvidence: Map<String, JvmEvidence>,
         hardwareRequired: Set<String>,
     ) {
-        val fixtureIds = LinkFixtures.jsonArray(path).ids()
+        val fixtures = LinkFixtures.jsonArray(path)
+        val fixtureIds = fixtures.ids()
         assertTrue("semantic evidence sets overlap", jvmEvidence.keys.intersect(hardwareRequired).isEmpty())
         assertEquals(fixtureIds, jvmEvidence.keys + hardwareRequired)
         jvmEvidence.forEach { (fixtureId, evidence) ->
+            val fixture = (0 until fixtures.length())
+                .map(fixtures::getJSONObject)
+                .single { it.getString("id") == fixtureId }
+            assertEquals(
+                "semantic fixture $fixtureId has fields without JVM evidence",
+                fixture.keysSet() - "id",
+                evidence.expectedFields.keys,
+            )
+            evidence.expectedFields.forEach { (field, expected) ->
+                val actual = if (fixture.isNull(field)) null else fixture.get(field)
+                assertEquals("semantic fixture $fixtureId field $field drifted", expected, actual)
+            }
             assertTrue("semantic fixture $fixtureId has no executable evidence", evidence.tests.isNotEmpty())
             evidence.tests.forEach { executeEvidence(fixtureId, it) }
         }
@@ -143,7 +155,11 @@ class ContractFixtureCoverageTest {
         }
     }
 
-    private suspend fun assertProtectedResponseRejected(mutate: (ByteArray) -> ByteArray) {
+    /* These are App-consumer defenses. The similarly named semantic cases
+     * describe firmware receiving malformed requests and remain hardware pending. */
+    private suspend fun assertMalformedProtectedResponseRejectedByApp(
+        mutate: (ByteArray) -> ByteArray,
+    ) {
         val password = (0x20..0x2f).map { it.toByte() }.toByteArray()
         val device = FakeDeviceLinkDevice(password) { _, plaintext -> plaintext }
         val transport = FakeLinkTransport(device)
@@ -335,11 +351,12 @@ class ContractFixtureCoverageTest {
     }
 
     private fun assertJsonKeys(json: JSONObject, expected: Set<String>) {
-        val actual = buildSet {
-            val keys = json.keys()
-            while (keys.hasNext()) add(keys.next())
-        }
-        assertEquals(expected, actual)
+        assertEquals(expected, json.keysSet())
+    }
+
+    private fun JSONObject.keysSet(): Set<String> = buildSet {
+        val names = keys()
+        while (names.hasNext()) add(names.next())
     }
 
     private fun JSONArray.ids(): Set<String> =
@@ -376,47 +393,32 @@ class ContractFixtureCoverageTest {
             "microtech.link.v1.PublicLinkState",
         )
         val SECURITY_JVM_EVIDENCE = mapOf(
-            "commit-response-lost-authenticated" to evidence(
-                DeviceLinkRepositoryTest::class.java,
-                "recoversLostCommitResponseViaLongTermHandshakeAndGetAuthorization",
-            ),
-            "lost-commit-response-query-recovers" to evidence(
-                DeviceLinkRepositoryTest::class.java,
-                "recoversLostCommitResponseViaLongTermHandshakeAndGetAuthorization",
-            ),
-            "get-authorization-wrong-credential-rejected" to evidence(
-                DeviceLinkRepositoryTest::class.java,
-                "recoveryWithReplacedCredentialClearsJournal",
-            ),
-            "wrong-app-credential-rejected" to evidence(
-                DeviceLinkRepositoryTest::class.java,
-                "recoveryWithWrongLongTermCredentialKeepsCommitUnknownForRetry",
-            ),
             "late-callback-ignored" to evidence(
+                mapOf("generation" to "STALE", "effect" to "NONE"),
                 GattOperationCoordinatorTest::class.java,
                 "cancellationQuarantinesAndRejectsLateCallback",
             ),
-            "indication-timeout-closes-session" to evidence(
-                LinkSessionDiagnosticTest::class.java,
-                "indicationFailureClosesProtectedSession",
-            ),
             "ambiguous-mutation-queries-first" to evidence(
+                mapOf(
+                    "blind_retry" to false,
+                    "recovery" to "QUERY_SNAPSHOT_OR_OPERATION",
+                ),
                 DeviceLinkRepositoryTest::class.java,
                 "recoversLostCommitResponseViaLongTermHandshakeAndGetAuthorization",
-            ),
-            "boot-id-resets-sequence" to evidence(
-                DeviceLinkRepositoryTest::class.java,
-                "snapshotEventSequenceResetOnBootChange",
             ),
         )
         val SECURITY_HARDWARE_REQUIRED = setOf(
             "prepare-without-commit-clears",
             "commit-nvs-failure-keeps-unbound",
+            "commit-response-lost-authenticated",
+            "lost-commit-response-query-recovers",
+            "get-authorization-wrong-credential-rejected",
             "prepare-refetch-same-transaction",
             "idempotent-authorize-commit",
             "bond-without-authorization-deleted",
             "authorization-without-bond-invalidated",
             "app-credential-lost-requires-rebind",
+            "wrong-app-credential-rejected",
             "replacement-crash-unbound-not-dual",
             "local-revoke-journal-recoverable",
             "factory-reset-journal-recoverable",
@@ -426,50 +428,16 @@ class ContractFixtureCoverageTest {
             "restored-cccd-not-authorizing",
             "sc-only-no-legacy",
             "identity-key-not-rpa",
+            "indication-timeout-closes-session",
             "event-gap-snapshot-recovery",
+            "boot-id-resets-sequence",
             "duplicate-request-id-conflict",
             "event-sequence-no-wrap",
             "snapshot-atomic-baseline",
         )
-        val SESSION_JVM_EVIDENCE = mapOf(
-            "handshake-before-ciphertext" to evidence(
-                LinkSessionDiagnosticTest::class.java,
-                "bootstrapCompletesAgainstFakeDevice",
-            ),
-            "short-ciphertext" to evidence(
-                ContractFixtureCoverageTest::class.java,
-                "shortCiphertextResponseClosesProtectedSession",
-            ),
-            "failed-tag-closes" to evidence(
-                ContractFixtureCoverageTest::class.java,
-                "failedAuthenticationTagClosesProtectedSession",
-            ),
-            "wrong-credential-rejected" to evidence(
-                DeviceLinkRepositoryTest::class.java,
-                "recoveryWithWrongLongTermCredentialKeepsCommitUnknownForRetry",
-            ),
-            "bound-verifier" to evidence(
-                DeviceLinkRepositoryTest::class.java,
-                "recoveryOfCommittedJournalBecomesReady",
-            ),
-            "bootstrap-verifier" to evidence(
-                LinkSessionDiagnosticTest::class.java,
-                "bootstrapWithQrPopPassword",
-            ),
-            "protected-response-routing" to evidence(
-                test(LinkSessionDiagnosticTest::class.java, "protectedRequestRoundTripsAgainstFakeDevice"),
-                test(ResponseChannelRoutingTest::class.java, "routesSessionByCharacteristicIdentity"),
-            ),
-            "get-capabilities-on-session-channel" to evidence(
-                DeviceLinkRepositoryTest::class.java,
-                "bindsWithConfirmationRetryAndBecomesReady",
-            ),
-            "get-authorization-recovery-query" to evidence(
-                DeviceLinkRepositoryTest::class.java,
-                "recoversLostCommitResponseViaLongTermHandshakeAndGetAuthorization",
-            ),
-        )
+        val SESSION_JVM_EVIDENCE = emptyMap<String, JvmEvidence>()
         val SESSION_HARDWARE_REQUIRED = setOf(
+            "handshake-before-ciphertext",
             "ciphertext-before-handshake",
             "handshake-on-control",
             "protected-on-control",
@@ -478,8 +446,16 @@ class ContractFixtureCoverageTest {
             "re-handshake-replaces",
             "malformed-handshake",
             "wrong-sec-version",
+            "short-ciphertext",
+            "failed-tag-closes",
+            "wrong-credential-rejected",
             "window-closed-no-verifier",
+            "bootstrap-verifier",
+            "bound-verifier",
             "replacement-window-bound-peer",
+            "protected-response-routing",
+            "get-capabilities-on-session-channel",
+            "get-authorization-recovery-query",
             "authorize-prepare-on-control-rejected",
             "subscribe-events-unadvertised",
         )
@@ -493,13 +469,16 @@ private data class TestReference(
     val label: String = "${testClass.simpleName}.$methodName"
 }
 
-private data class JvmEvidence(val tests: List<TestReference>)
+private data class JvmEvidence(
+    val expectedFields: Map<String, Any?>,
+    val tests: List<TestReference>,
+)
 
 private fun test(testClass: Class<*>, methodName: String): TestReference =
     TestReference(testClass, methodName)
 
-private fun evidence(testClass: Class<*>, methodName: String): JvmEvidence =
-    JvmEvidence(listOf(test(testClass, methodName)))
-
-private fun evidence(vararg tests: TestReference): JvmEvidence =
-    JvmEvidence(tests.toList())
+private fun evidence(
+    expectedFields: Map<String, Any?>,
+    testClass: Class<*>,
+    methodName: String,
+): JvmEvidence = JvmEvidence(expectedFields, listOf(test(testClass, methodName)))

@@ -8,7 +8,9 @@ an immutable Android commit and firmware commit complete this checklist.
 - Confirm Flags `0x06`, Device Link service data, and short name `MT` are all
   present in the primary legacy advertisement rather than the scan response.
 - Confirm `link_state` and `control_tx` notification properties and the static
-  Transfer service with all three contract characteristics.
+  Transfer service with all three contract characteristics. These are
+  diagnostic-only for the current Android binding flow, but remain mandatory
+  parts of the frozen device profile.
 - Exercise scan, connect, cancellation, indication timeout, disconnect, and
   reconnect recovery on at least the minimum MTU and preferred MTU.
 
@@ -19,9 +21,10 @@ an immutable Android commit and firmware commit complete this checklist.
   first authorized snapshot.
 - Disconnect after Commit, establish a new Security 2 session with the stored
   long-term credential, and recover authorization with `GetAuthorization`.
-- Poll `GetLinkSnapshot` on the authorized control channel and confirm Android
-  never sends `SubscribeEvents` in v1. Exercise the device's unsupported
-  optional-event response without losing the authenticated session.
+- Poll `GetLinkSnapshot` through the protected session channel used by Android
+  v1. Confirm the app does not use CONTROL, Transfer, or encrypted events and
+  never sends `SubscribeEvents`; validate those profile surfaces separately
+  against the contract without treating them as Android binding prerequisites.
 - Exercise the security semantic cases classified as hardware-required by
   `ContractFixtureCoverageTest`. Record a separate result for every fixture ID,
   including NVS failure, orphan-bond cleanup, replacement crashes,
@@ -36,10 +39,18 @@ an immutable Android commit and firmware commit complete this checklist.
 
 ## Evidence
 
+- Current fixture classification is deliberately conservative: only
+  `late-callback-ignored` and `ambiguous-mutation-queries-first` have complete
+  App-side JVM evidence. The other 26 Security cases and all 21 session
+  transport cases remain hardware-required; fake-device or reverse-direction
+  client defenses do not change that status.
 - Record Android, firmware, and contract commits plus device/OS identifiers.
 - Attach one pass/fail result per shared semantic fixture ID. A fixture marked
   hardware-required is pending until its device trace and state assertions are
   recorded; a green JVM inventory test is not evidence for that fixture.
+- Keep all 28 Security 2 and 21 session-transport IDs in the evidence registry.
+  Do not count hardware-required entries as passed merely because the registry
+  itself, a fake device, or a client-side rejection test succeeds.
 - Attach the shared fixture results and BLE traces for the positive flow and
   every failure. Record the negotiated MTU, GATT channel, request type, result,
   and post-condition needed by each case.

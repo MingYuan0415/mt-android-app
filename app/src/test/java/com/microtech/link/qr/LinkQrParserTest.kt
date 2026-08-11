@@ -3,9 +3,12 @@ package com.microtech.link.qr
 import com.microtech.link.LinkConstants
 import com.microtech.link.LinkException
 import com.microtech.link.LinkFixtures.jsonArray
+import com.microtech.link.LinkFixtures.jsonObject
+import java.util.Base64
+import java.util.UUID
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -13,20 +16,24 @@ import org.junit.Test
 class LinkQrParserTest {
     @Test
     fun parsesValidQr() {
-        val qr = LinkQrParser.parse(VALID_QR)
+        val documented = validQrFixture()
+        val qr = LinkQrParser.parse(documented.toString())
         try {
-            assertEquals(LinkConstants.SHORT_NAME, qr.name)
-            assertEquals(LinkConstants.SERVICE_UUID, qr.serviceUuid)
-            assertEquals(0xABCDEF, qr.discriminatorValue)
-            assertTrue(qr.discriminatorCopy().contentEquals(byteArrayOf(0xEF.toByte(), 0xCD.toByte(), 0xAB.toByte())))
+            assertEquals(documented.getString("ver"), LinkConstants.QR_VERSION)
+            assertEquals(documented.getString("name"), qr.name)
+            assertEquals(UUID.fromString(documented.getString("service")), qr.serviceUuid)
+            val discriminator = Base64.getUrlDecoder().decode(documented.getString("discriminator"))
+            assertEquals(littleEndianU24(discriminator), qr.discriminatorValue)
+            assertTrue(qr.discriminatorCopy().contentEquals(discriminator))
             val pop = qr.popCopy()
             try {
-                assertEquals(LinkConstants.QR_POP_BYTES, pop.size)
-                assertTrue(pop.any { it != 0.toByte() })
+                assertTrue(
+                    pop.contentEquals(Base64.getUrlDecoder().decode(documented.getString("pop"))),
+                )
             } finally {
                 pop.fill(0)
             }
-            assertEquals(600_000L, qr.expiresInMs)
+            assertEquals(documented.getLong("expires_in_ms"), qr.expiresInMs)
         } finally {
             qr.close()
         }
@@ -34,11 +41,15 @@ class LinkQrParserTest {
 
     @Test
     fun ignoresUnknownFields() {
-        val withUnknown = JSONObject(VALID_QR)
+        val documented = validQrFixture()
+        val expectedDiscriminator = littleEndianU24(
+            Base64.getUrlDecoder().decode(documented.getString("discriminator")),
+        )
+        val withUnknown = documented
             .put("future", JSONObject().put("ignored", true))
         val qr = LinkQrParser.parse(withUnknown.toString())
         try {
-            assertEquals(0xABCDEF, qr.discriminatorValue)
+            assertEquals(expectedDiscriminator, qr.discriminatorValue)
         } finally {
             qr.close()
         }
@@ -46,11 +57,12 @@ class LinkQrParserTest {
 
     @Test
     fun rejectsLenientJsonAndDuplicateFields() {
+        val validQr = validQrFixture().toString()
         listOf(
             "{'ver':'link-v1'}",
             "{ver:\"link-v1\"}",
-            VALID_QR.dropLast(1) + ",}",
-            VALID_QR.dropLast(1) + ",\"ver\":\"link-v1\"}",
+            validQr.dropLast(1) + ",}",
+            validQr.dropLast(1) + ",\"ver\":\"link-v1\"}",
         ).forEach { candidate ->
             assertThrows(LinkException.InvalidQr::class.java) {
                 LinkQrParser.parse(candidate)
@@ -60,7 +72,7 @@ class LinkQrParserTest {
 
     @Test
     fun closeZeroizesEphemeralSecrets() {
-        val qr = LinkQrParser.parse(VALID_QR)
+        val qr = LinkQrParser.parse(validQrFixture().toString())
         qr.close()
         assertTrue(qr.popCopy().all { it == 0.toByte() })
         assertTrue(qr.discriminatorCopy().all { it == 0.toByte() })
@@ -69,9 +81,16 @@ class LinkQrParserTest {
     @Test
     fun rejectsEveryInvalidFixtureMutation() {
         val cases = jsonArray("/qr/device-link-invalid-v1.json")
+        assertEquals(EXPECTED_INVALID_IDS, cases.ids())
         for (index in 0 until cases.length()) {
             val fixture = cases.getJSONObject(index)
-            val candidate = JSONObject(VALID_QR).apply {
+            val mutationField = when {
+                fixture.has("remove") && !fixture.has("replace") -> "remove"
+                fixture.has("replace") && !fixture.has("remove") -> "replace"
+                else -> throw AssertionError("fixture ${fixture.getString("id")} must have one mutation")
+            }
+            assertJsonKeys(fixture, setOf("id", mutationField))
+            val candidate = validQrFixture().apply {
                 fixture.optJSONArray("remove")?.let { removals ->
                     for (removalIndex in 0 until removals.length()) {
                         remove(removals.getString(removalIndex))
@@ -87,11 +106,54 @@ class LinkQrParserTest {
         }
     }
 
-    companion object {
-        const val VALID_QR =
-            "{\"ver\":\"link-v1\",\"name\":\"MT\"," +
-                "\"service\":\"3e203192-b4bb-4e59-a28a-3d1157854ea3\"," +
-                "\"discriminator\":\"782r\",\"pop\":\"AAECAwQFBgcICQoLDA0ODw\"," +
-                "\"expires_in_ms\":600000}"
+    private fun validQrFixture(): JSONObject =
+        jsonObject("/qr/device-link-valid-v1.json").also { fixture ->
+            assertJsonKeys(
+                fixture,
+                setOf("ver", "name", "service", "discriminator", "pop", "expires_in_ms"),
+            )
+        }
+
+    private fun assertJsonKeys(json: JSONObject, expected: Set<String>) {
+        assertEquals(expected, json.keysSet())
+    }
+
+    private fun JSONObject.keysSet(): Set<String> = buildSet {
+        val names = keys()
+        while (names.hasNext()) add(names.next())
+    }
+
+    private fun JSONArray.ids(): Set<String> =
+        (0 until length()).mapTo(linkedSetOf()) { getJSONObject(it).getString("id") }
+
+    private fun littleEndianU24(value: ByteArray): Int {
+        assertEquals(LinkConstants.QR_DISCRIMINATOR_BYTES, value.size)
+        return (value[0].toInt() and 0xff) or
+            ((value[1].toInt() and 0xff) shl 8) or
+            ((value[2].toInt() and 0xff) shl 16)
+    }
+
+    private companion object {
+        val EXPECTED_INVALID_IDS = setOf(
+            "missing-discriminator",
+            "padded-discriminator",
+            "short-discriminator",
+            "bad-discriminator-character",
+            "zero-discriminator",
+            "missing-pop",
+            "padded-pop",
+            "short-pop",
+            "invalid-pop-character",
+            "zero-pop",
+            "non-canonical-pop",
+            "wrong-ver",
+            "wrong-service",
+            "wrong-name",
+            "missing-expires",
+            "zero-expires",
+            "negative-expires",
+            "oversized-expires",
+            "string-expires",
+        )
     }
 }

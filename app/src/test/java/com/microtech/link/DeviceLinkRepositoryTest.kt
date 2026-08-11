@@ -405,6 +405,55 @@ class DeviceLinkRepositoryTest {
     }
 
     @Test
+    fun transportTimeoutsKeepTheirExactFailureStage() = runTest {
+        val cases = listOf(
+            LinkTransportTimeoutKind.GATT_COMMAND to
+                LinkDiagnosticCheck.GATT_COMMAND_TIMEOUT,
+            LinkTransportTimeoutKind.RESPONSE_START to
+                LinkDiagnosticCheck.RESPONSE_START_TIMEOUT,
+            LinkTransportTimeoutKind.REASSEMBLY_IDLE to
+                LinkDiagnosticCheck.REASSEMBLY_IDLE_TIMEOUT,
+        )
+        for ((kind, check) in cases) {
+            val diagnostics = mutableListOf<LinkDiagnosticEvent>()
+            val fixture = harness(
+                FakeLinkDeviceProtocol(),
+                this,
+                diagnostics = diagnostics,
+            )
+            fixture.transport.failNextExchange = LinkException.TransportTimeout(
+                kind,
+                "canary timeout details",
+            )
+
+            fixture.repository.startBinding(validQr())
+            advanceUntilIdle()
+
+            assertEquals(
+                "kind=$kind",
+                RepositoryState.Failed(LinkErrorDomain.TRANSPORT),
+                fixture.repository.state.value,
+            )
+            assertEquals(
+                "kind=$kind",
+                listOf(
+                    LinkDiagnosticEvent(
+                        operation = LinkDiagnosticOperation.BIND,
+                        stage = LinkDiagnosticStage.SECURITY_BOOTSTRAP,
+                        domain = LinkErrorDomain.TRANSPORT,
+                        reason = LinkDiagnosticReason.TRANSPORT,
+                        check = check,
+                        journalState = LinkDiagnosticJournalState.NONE,
+                    ),
+                ),
+                diagnostics,
+            )
+            fixture.repository.shutdown()
+            advanceUntilIdle()
+        }
+    }
+
+    @Test
     fun existingBondReplacementRequiresAnExplicitSystemReset() = runTest {
         val fixture = harness(FakeLinkDeviceProtocol(), this)
         fixture.transport.connectFailure = LinkException.BondReplacementRequired(

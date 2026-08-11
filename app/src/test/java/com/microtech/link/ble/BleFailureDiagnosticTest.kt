@@ -1,6 +1,7 @@
 package com.microtech.link.ble
 
 import com.microtech.link.LinkException
+import com.microtech.link.LinkTransportTimeoutKind
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Test
@@ -21,6 +22,19 @@ class BleFailureDiagnosticTest {
         assertEquals(
             BleFailureDiagnostic.GATT_SECURITY,
             classifyBleFailure(LinkException.GattSecurity(5, "dynamic platform message")),
+        )
+    }
+
+    @Test
+    fun transportTimeoutClassificationPreservesTheTimeoutKind() {
+        assertEquals(
+            BleFailureDiagnostic.RESPONSE_START_TIMEOUT,
+            classifyBleFailure(
+                LinkException.TransportTimeout(
+                    LinkTransportTimeoutKind.RESPONSE_START,
+                    "canary timeout details",
+                ),
+            ),
         )
     }
 }

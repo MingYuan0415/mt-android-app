@@ -1,6 +1,7 @@
 package com.microtech.link.ble
 
 import com.microtech.link.LinkException
+import com.microtech.link.LinkTransportTimeoutKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
@@ -56,7 +57,11 @@ internal class GattOperationCoordinator {
         } catch (error: TimeoutCancellationException) {
             clear(operation)
             if (enqueued) quarantine()
-            throw LinkException.InvalidWire("$label timed out; connection closed", error)
+            throw LinkException.TransportTimeout(
+                LinkTransportTimeoutKind.GATT_COMMAND,
+                "$label timed out; connection closed",
+                error,
+            )
         } catch (error: CancellationException) {
             clear(operation)
             if (enqueued) quarantine()

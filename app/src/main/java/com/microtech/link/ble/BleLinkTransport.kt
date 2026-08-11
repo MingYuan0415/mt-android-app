@@ -32,6 +32,7 @@ import com.microtech.link.LinkException
 import com.microtech.link.LinkTransport
 import com.microtech.link.LinkTransportEvent
 import com.microtech.link.LinkTransportInfo
+import com.microtech.link.LinkTransportTimeoutKind
 import com.microtech.link.contract.v1.PublicLinkState
 import com.microtech.link.discovery.LinkServiceDataParser
 import com.microtech.link.framing.LinkFragmenter
@@ -291,17 +292,21 @@ class BleLinkTransport(
                         return
                     }
                     val now = SystemClock.elapsedRealtime()
-                    val timeout = when (currentExchangeTimeout(
+                    val timeout = currentExchangeTimeout(
                         reassembler = reassembler,
                         responseStartDeadlineMillis = responseStartDeadlineMillis,
                         nowMillis = now,
-                    )) {
-                        ExchangeTimeout.REASSEMBLY_IDLE -> "reassembly idle timeout"
-                        ExchangeTimeout.RESPONSE_START -> "response start timed out"
-                        null -> null
-                    }
+                    )
                     if (timeout != null) {
-                        active.deferred.completeExceptionally(LinkException.InvalidWire(timeout))
+                        val kind = when (timeout) {
+                            ExchangeTimeout.REASSEMBLY_IDLE ->
+                                LinkTransportTimeoutKind.REASSEMBLY_IDLE
+                            ExchangeTimeout.RESPONSE_START ->
+                                LinkTransportTimeoutKind.RESPONSE_START
+                        }
+                        active.deferred.completeExceptionally(
+                            LinkException.TransportTimeout(kind, "exchange timed out"),
+                        )
                     }
                     timeout != null
                 }
@@ -1202,6 +1207,9 @@ internal enum class BleFailureDiagnostic {
     BOND_REPLACEMENT_REQUIRED,
     AUTHENTICATION,
     SESSION_EXHAUSTED,
+    GATT_COMMAND_TIMEOUT,
+    RESPONSE_START_TIMEOUT,
+    REASSEMBLY_IDLE_TIMEOUT,
     NO_RECOVERY_CANDIDATE,
     INTERNAL,
     UNEXPECTED,
@@ -1220,6 +1228,12 @@ internal fun classifyBleFailure(error: Throwable): BleFailureDiagnostic = when (
         BleFailureDiagnostic.BOND_REPLACEMENT_REQUIRED
     is LinkException.Authentication -> BleFailureDiagnostic.AUTHENTICATION
     is LinkException.SessionExhausted -> BleFailureDiagnostic.SESSION_EXHAUSTED
+    is LinkException.TransportTimeout -> when (error.kind) {
+        LinkTransportTimeoutKind.GATT_COMMAND -> BleFailureDiagnostic.GATT_COMMAND_TIMEOUT
+        LinkTransportTimeoutKind.RESPONSE_START -> BleFailureDiagnostic.RESPONSE_START_TIMEOUT
+        LinkTransportTimeoutKind.REASSEMBLY_IDLE ->
+            BleFailureDiagnostic.REASSEMBLY_IDLE_TIMEOUT
+    }
     is LinkException.NoRecoveryCandidate -> BleFailureDiagnostic.NO_RECOVERY_CANDIDATE
     is LinkException.Internal -> BleFailureDiagnostic.INTERNAL
     else -> BleFailureDiagnostic.UNEXPECTED

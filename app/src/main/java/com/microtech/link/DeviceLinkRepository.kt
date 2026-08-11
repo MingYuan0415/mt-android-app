@@ -1228,6 +1228,7 @@ class DeviceLinkRepository(
                 error,
                 diagnosticStage = diagnosticStage,
                 diagnosticReason = diagnosticReason(error),
+                diagnosticCheck = diagnosticCheck(error),
             )
         } finally {
             serialized.fill(0)
@@ -1512,8 +1513,16 @@ class DeviceLinkRepository(
         else -> LinkDiagnosticReason.INTERNAL
     }
 
-    private fun diagnosticCheck(error: Throwable): LinkDiagnosticCheck? =
-        (error as? LinkRepositoryException)?.diagnosticCheck
+    private fun diagnosticCheck(error: Throwable): LinkDiagnosticCheck? = when (error) {
+        is LinkRepositoryException -> error.diagnosticCheck
+        is LinkException.TransportTimeout -> when (error.kind) {
+            LinkTransportTimeoutKind.GATT_COMMAND -> LinkDiagnosticCheck.GATT_COMMAND_TIMEOUT
+            LinkTransportTimeoutKind.RESPONSE_START -> LinkDiagnosticCheck.RESPONSE_START_TIMEOUT
+            LinkTransportTimeoutKind.REASSEMBLY_IDLE ->
+                LinkDiagnosticCheck.REASSEMBLY_IDLE_TIMEOUT
+        }
+        else -> null
+    }
 
     private fun reportFailure(
         operation: LinkDiagnosticOperation,

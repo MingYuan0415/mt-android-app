@@ -1,6 +1,7 @@
 package com.microtech.link.ble
 
 import com.microtech.link.LinkException
+import com.microtech.link.LinkTransportTimeoutKind
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -84,7 +85,11 @@ class GattOperationCoordinatorTest {
         advanceTimeBy(101)
         runCurrent()
         assertTrue(quarantined)
-        assertTrue(failure is LinkException.InvalidWire)
+        assertTrue(failure is LinkException.TransportTimeout)
+        assertEquals(
+            LinkTransportTimeoutKind.GATT_COMMAND,
+            (failure as LinkException.TransportTimeout).kind,
+        )
         operation.join()
         assertFalse(coordinator.complete(key, GattOperationResult.Complete))
     }

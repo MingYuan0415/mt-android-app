@@ -11,6 +11,7 @@
     <string name="device_link_initializing_body">正在读取受保护的绑定记录。</string>
     <string name="device_link_storage_read_failed">无法读取本地授权</string>
     <string name="device_link_storage_read_failed_body">绑定记录损坏或存储暂时不可用。为避免覆盖未确认的授权，必须明确清除本地记录后才能重新绑定。</string>
+    <string name="device_link_retry_initialization">重试读取</string>
 
     <string name="device_link_unbound_title">尚未绑定设备</string>
     <string name="device_link_unbound_body">当前 App 没有可用于访问设备的长期授权凭据。</string>

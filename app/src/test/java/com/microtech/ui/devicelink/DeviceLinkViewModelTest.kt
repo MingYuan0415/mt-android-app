@@ -7,12 +7,15 @@ import com.microtech.link.FakeJournalStore
 import com.microtech.link.FakeLinkDeviceProtocol
 import com.microtech.link.FakeLinkTransport
 import com.microtech.link.LinkErrorDomain
+import com.microtech.link.RepositoryInitializationState
 import com.microtech.link.RepositoryState
 import com.microtech.link.contract.v1.LinkError
 import com.microtech.link.storage.BindingJournal
+import com.microtech.link.storage.BindingJournalState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -53,7 +56,7 @@ class DeviceLinkViewModelTest {
         runCurrent()
         assertTrue(fixture.repository.operationBusy.value)
 
-        viewModel.onHostStateChanged(
+        viewModel.onAppForegrounded(
             DeviceLinkHostState(bluetoothPermissionGranted = true, bluetoothEnabled = true),
         )
         loadGate.complete(Unit)
@@ -73,7 +76,7 @@ class DeviceLinkViewModelTest {
         runCurrent()
 
         val ready = DeviceLinkHostState(bluetoothPermissionGranted = true, bluetoothEnabled = true)
-        viewModel.onHostStateChanged(ready)
+        viewModel.onAppForegrounded(ready)
         advanceUntilIdle()
         val connectionsAfterRecovery = fixture.transport.connectCount
 
@@ -94,7 +97,7 @@ class DeviceLinkViewModelTest {
         val viewModel = DeviceLinkViewModel(fixture.repository)
         runCurrent()
 
-        viewModel.onHostStateChanged(
+        viewModel.onAppForegrounded(
             DeviceLinkHostState(bluetoothPermissionGranted = true, bluetoothEnabled = true),
         )
         advanceUntilIdle()
@@ -104,6 +107,12 @@ class DeviceLinkViewModelTest {
             fixture.repository.state.value,
         )
         val connectionsAfterFailure = fixture.transport.connectCount
+        advanceUntilIdle()
+        assertEquals(connectionsAfterFailure, fixture.transport.connectCount)
+
+        viewModel.onAppForegrounded(
+            DeviceLinkHostState(bluetoothPermissionGranted = true, bluetoothEnabled = true),
+        )
         advanceUntilIdle()
         assertEquals(connectionsAfterFailure, fixture.transport.connectCount)
 
@@ -131,9 +140,147 @@ class DeviceLinkViewModelTest {
         fixture.repository.shutdown()
     }
 
+    @Test
+    fun scannerReturnsHomeWhenHostIsLost() = runTest {
+        val fixture = fixture(withJournal = false)
+        fixture.repository.initialize()
+        advanceUntilIdle()
+        val viewModel = DeviceLinkViewModel(fixture.repository)
+        runCurrent()
+        val ready = DeviceLinkHostState(
+            bluetoothPermissionGranted = true,
+            bluetoothEnabled = true,
+        )
+
+        viewModel.onAppForegrounded(ready)
+        viewModel.showScanner()
+        assertEquals(DeviceLinkRoute.SCANNER, viewModel.state.first().route)
+
+        viewModel.onHostStateChanged(
+            DeviceLinkHostState(
+                bluetoothPermissionGranted = false,
+                bluetoothEnabled = false,
+            ),
+        )
+
+        assertEquals(DeviceLinkRoute.HOME, viewModel.state.first().route)
+        advanceUntilIdle()
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun backgroundSuppressesRecoveryAndDoesNotReconnectAnAlreadyReadyBinding() = runTest {
+        val fixture = fixture()
+        fixture.repository.initialize()
+        advanceUntilIdle()
+        val viewModel = DeviceLinkViewModel(fixture.repository)
+        runCurrent()
+        val ready = DeviceLinkHostState(
+            bluetoothPermissionGranted = true,
+            bluetoothEnabled = true,
+        )
+
+        viewModel.onHostStateChanged(ready)
+        advanceUntilIdle()
+        assertEquals(0, fixture.transport.connectCount)
+
+        viewModel.onAppForegrounded(ready)
+        advanceUntilIdle()
+        assertEquals(1, fixture.transport.connectCount)
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+
+        viewModel.onAppBackgrounded()
+        advanceUntilIdle()
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+        viewModel.onHostStateChanged(ready)
+        advanceUntilIdle()
+        assertEquals(1, fixture.transport.connectCount)
+
+        viewModel.onAppForegrounded(ready)
+        advanceUntilIdle()
+        assertEquals(1, fixture.transport.connectCount)
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun failedInitializationCanBeRetried() = runTest {
+        val fixture = fixture()
+        fixture.store.loadFailure = IllegalStateException("storage unavailable")
+        fixture.repository.initialize()
+        advanceUntilIdle()
+        assertEquals(
+            RepositoryInitializationState.Failed,
+            fixture.repository.initialization.value,
+        )
+        val viewModel = DeviceLinkViewModel(fixture.repository)
+        fixture.store.loadFailure = null
+
+        viewModel.retryInitialization()
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryInitializationState.Ready,
+            fixture.repository.initialization.value,
+        )
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun clearIsIgnoredWhileAnotherOperationIsBusy() = runTest {
+        val fixture = fixture()
+        fixture.repository.initialize()
+        advanceUntilIdle()
+        val viewModel = DeviceLinkViewModel(fixture.repository)
+        val expectedUpdatedAt = fixture.repository.journal.value?.updatedAtMillis
+        val loadGate = CompletableDeferred<Unit>()
+        fixture.store.loadGate = loadGate
+        fixture.repository.disconnectForHostLoss()
+        runCurrent()
+        assertTrue(fixture.repository.operationBusy.value)
+
+        viewModel.clearBinding(expectedUpdatedAt)
+        loadGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(
+            BindingJournalState.COMMITTED,
+            fixture.repository.journal.value?.state,
+        )
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun storageFailureForcesClearWithoutReloadingStaleJournalRevision() = runTest {
+        val fixture = fixture()
+        fixture.repository.initialize()
+        advanceUntilIdle()
+        val viewModel = DeviceLinkViewModel(fixture.repository)
+        val staleRevision = requireNotNull(fixture.repository.journal.value).updatedAtMillis
+
+        fixture.store.loadFailure = IllegalArgumentException("journal is corrupt")
+        fixture.repository.cancelBinding()
+        advanceUntilIdle()
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.STORAGE),
+            fixture.repository.state.value,
+        )
+        assertEquals(staleRevision, fixture.repository.journal.value?.updatedAtMillis)
+
+        viewModel.clearBinding(staleRevision)
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Idle, fixture.repository.state.value)
+        assertEquals(null, fixture.repository.journal.value)
+        fixture.store.loadFailure = null
+        assertEquals(null, fixture.store.load())
+        fixture.repository.shutdown()
+    }
+
     private suspend fun kotlinx.coroutines.test.TestScope.fixture(
         recoveryError: LinkError? = null,
         commitUnknown: Boolean = false,
+        withJournal: Boolean = true,
     ): Fixture {
         val protocol = FakeLinkDeviceProtocol(recoveryError = recoveryError).also { it.committed = true }
         val device = FakeDeviceLinkDevice(protocol.applicationPassword, protocol::handle)
@@ -152,7 +299,7 @@ class DeviceLinkViewModelTest {
         } else {
             unknownJournal.markCommitted(protocol.deviceAuthId, 2)
         }
-        store.save(journal)
+        if (withJournal) store.save(journal)
         val repository = DeviceLinkRepository(
             transportFactory = { transport },
             vault = FakeCredentialVault(),

@@ -68,6 +68,7 @@ fun DeviceLinkHomeScreen(
     state: DeviceLinkUiState,
     hostState: DeviceLinkHostState = DeviceLinkHostState(),
     onOpenHostSettings: () -> Unit = {},
+    onRetryInitialization: () -> Unit = {},
     onScan: () -> Unit,
     onRecover: () -> Unit,
     onRefresh: () -> Unit,
@@ -77,9 +78,12 @@ fun DeviceLinkHomeScreen(
     var confirmClear by remember { mutableStateOf(false) }
     var clearTargetUpdatedAtMillis by remember { mutableStateOf<Long?>(null) }
     val hostReady = hostState.bluetoothPermissionGranted && hostState.bluetoothEnabled
+    val actionsEnabled = !state.operationBusy
     val requestClear = {
-        clearTargetUpdatedAtMillis = state.journal?.updatedAtMillis
-        confirmClear = true
+        if (actionsEnabled) {
+            clearTargetUpdatedAtMillis = state.journal?.updatedAtMillis
+            confirmClear = true
+        }
     }
     val localClearAvailable = when (state.repositoryState) {
         RepositoryState.Idle,
@@ -111,35 +115,57 @@ fun DeviceLinkHomeScreen(
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
             Spacer(Modifier.height(28.dp))
 
+            if (!state.initializing && !hostReady &&
+                (localClearAvailable || state.initializationFailed)
+            ) {
+                BluetoothHostEnvironmentContent(hostState, onOpenHostSettings)
+                Spacer(Modifier.height(28.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+                Spacer(Modifier.height(28.dp))
+            }
+
             if (state.initializing) {
                 InitializingContent()
             } else if (state.initializationFailed) {
-                StorageInitializationError(requestClear)
+                StorageInitializationError(
+                    onRetry = onRetryInitialization,
+                    onClear = requestClear,
+                    actionsEnabled = actionsEnabled,
+                )
             } else if ((!hostState.bluetoothPermissionGranted || !hostState.bluetoothEnabled) &&
                 !localClearAvailable
             ) {
                 BluetoothHostEnvironmentContent(hostState, onOpenHostSettings)
             } else when (val repositoryState = state.repositoryState) {
                 RepositoryState.Idle -> when (state.journal?.state) {
-                    BindingJournalState.NONE, null -> UnboundContent(onScan)
-                    BindingJournalState.RECOVERY_BLOCKED -> RecoveryBlockedContent(requestClear)
+                    BindingJournalState.NONE, null -> UnboundContent(
+                        onScan = onScan,
+                        scanEnabled = hostReady && actionsEnabled,
+                    )
+                    BindingJournalState.RECOVERY_BLOCKED -> RecoveryBlockedContent(
+                        onClear = requestClear,
+                        clearEnabled = actionsEnabled,
+                    )
                     BindingJournalState.PREPARED -> PendingContent(
                         state = state.journal.state,
                         onRecover = onRecover,
                         onClear = requestClear,
-                        recoveryEnabled = true,
+                        recoveryEnabled = actionsEnabled,
+                        clearEnabled = actionsEnabled,
                     )
                     BindingJournalState.COMMIT_UNKNOWN -> PendingContent(
                         state = state.journal.state,
                         onRecover = onRecover,
                         onClear = requestClear,
-                        recoveryEnabled = hostReady,
+                        recoveryEnabled = hostReady && actionsEnabled,
+                        clearEnabled = actionsEnabled,
                     )
                     BindingJournalState.COMMITTED -> PendingContent(
                         state = state.journal.state,
                         onRecover = onRecover,
                         onClear = requestClear,
-                        recoveryEnabled = hostReady,
+                        recoveryEnabled = hostReady && actionsEnabled,
+                        clearEnabled = actionsEnabled,
                     )
                 }
                 is RepositoryState.Connecting,
@@ -153,9 +179,13 @@ fun DeviceLinkHomeScreen(
                     bootId = repositoryState.bootId,
                     onRefresh = onRefresh,
                     onClear = requestClear,
-                    refreshEnabled = hostReady,
+                    refreshEnabled = hostReady && actionsEnabled,
+                    clearEnabled = actionsEnabled,
                 )
-                RepositoryState.RecoveryBlocked -> RecoveryBlockedContent(requestClear)
+                RepositoryState.RecoveryBlocked -> RecoveryBlockedContent(
+                    onClear = requestClear,
+                    clearEnabled = actionsEnabled,
+                )
                 is RepositoryState.Failed -> {
                     val journalState = state.journal?.state
                     val canRecover = journalState == BindingJournalState.COMMIT_UNKNOWN ||
@@ -166,17 +196,19 @@ fun DeviceLinkHomeScreen(
                         journalState == BindingJournalState.PREPARED ||
                         repositoryState.domain == LinkErrorDomain.STORAGE
                     val primaryClears = canClear && !canRecover
+                    val actionNeedsHost = canRecover || !primaryClears
                     FailedContent(
                         domain = repositoryState.domain,
                         canRecover = canRecover,
                         primaryClears = primaryClears,
-                        actionEnabled = !canRecover || hostReady,
+                        actionEnabled = actionsEnabled && (!actionNeedsHost || hostReady),
                         onAction = when {
                             canRecover -> onRecover
                             primaryClears -> requestClear
                             else -> onScan
                         },
                         onClear = if (canClear && !primaryClears) requestClear else null,
+                        clearEnabled = actionsEnabled,
                     )
                 }
             }
@@ -192,6 +224,7 @@ fun DeviceLinkHomeScreen(
             text = { Text(stringResource(R.string.device_link_clear_body)) },
             confirmButton = {
                 TextButton(
+                    enabled = actionsEnabled,
                     onClick = {
                         confirmClear = false
                         onClear(clearTargetUpdatedAtMillis)
@@ -244,14 +277,10 @@ private fun BluetoothHostEnvironmentContent(
         style = MaterialTheme.typography.bodyLarge,
     )
     Spacer(Modifier.height(24.dp))
-    if (state.bluetoothPermissionGranted || state.shouldOpenPermissionSettings) {
-        OutlinedButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
-            Icon(Icons.Rounded.Settings, contentDescription = null)
-            Spacer(Modifier.size(8.dp))
-            Text(stringResource(R.string.device_link_open_settings))
-        }
-    } else {
-        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+    OutlinedButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
+        Icon(Icons.Rounded.Settings, contentDescription = null)
+        Spacer(Modifier.size(8.dp))
+        Text(stringResource(R.string.device_link_open_settings))
     }
 }
 
@@ -272,7 +301,11 @@ private fun InitializingContent() {
 }
 
 @Composable
-private fun StorageInitializationError(onClear: () -> Unit) {
+private fun StorageInitializationError(
+    onRetry: () -> Unit,
+    onClear: () -> Unit,
+    actionsEnabled: Boolean,
+) {
     Icon(
         Icons.Rounded.ErrorOutline,
         contentDescription = null,
@@ -291,7 +324,20 @@ private fun StorageInitializationError(onClear: () -> Unit) {
         style = MaterialTheme.typography.bodyLarge,
     )
     Spacer(Modifier.height(24.dp))
-    OutlinedButton(onClick = onClear, modifier = Modifier.fillMaxWidth()) {
+    Button(
+        onClick = onRetry,
+        enabled = actionsEnabled,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Icon(Icons.Rounded.Refresh, contentDescription = null)
+        Spacer(Modifier.size(8.dp))
+        Text(stringResource(R.string.device_link_retry_initialization))
+    }
+    TextButton(
+        onClick = onClear,
+        enabled = actionsEnabled,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
         Icon(Icons.Rounded.DeleteOutline, contentDescription = null)
         Spacer(Modifier.size(8.dp))
         Text(stringResource(R.string.device_link_clear))
@@ -332,7 +378,7 @@ private fun DeviceLinkHeader(state: DeviceLinkUiState, hostState: DeviceLinkHost
 }
 
 @Composable
-private fun UnboundContent(onScan: () -> Unit) {
+private fun UnboundContent(onScan: () -> Unit, scanEnabled: Boolean) {
     Icon(
         Icons.Rounded.Devices,
         contentDescription = null,
@@ -351,7 +397,11 @@ private fun UnboundContent(onScan: () -> Unit) {
         style = MaterialTheme.typography.bodyLarge,
     )
     Spacer(Modifier.height(28.dp))
-    Button(onClick = onScan, modifier = Modifier.fillMaxWidth()) {
+    Button(
+        onClick = onScan,
+        enabled = scanEnabled,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
         Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
         Spacer(Modifier.size(10.dp))
         Text(stringResource(R.string.device_link_scan_action))
@@ -480,6 +530,7 @@ private fun PendingContent(
     onRecover: () -> Unit,
     onClear: (() -> Unit)? = null,
     recoveryEnabled: Boolean = true,
+    clearEnabled: Boolean = true,
 ) {
     val commitUncertain = state == BindingJournalState.COMMIT_UNKNOWN ||
         state == BindingJournalState.COMMITTED
@@ -522,7 +573,11 @@ private fun PendingContent(
         )
     }
     if (onClear != null) {
-        TextButton(onClick = onClear, modifier = Modifier.fillMaxWidth()) {
+        TextButton(
+            onClick = onClear,
+            enabled = clearEnabled,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
             Icon(Icons.Rounded.DeleteOutline, contentDescription = null)
             Spacer(Modifier.size(8.dp))
             Text(stringResource(R.string.device_link_clear))
@@ -537,6 +592,7 @@ private fun ReadyContent(
     onRefresh: () -> Unit,
     onClear: () -> Unit,
     refreshEnabled: Boolean,
+    clearEnabled: Boolean,
 ) {
     Icon(
         Icons.Rounded.CheckCircle,
@@ -590,7 +646,11 @@ private fun ReadyContent(
         Spacer(Modifier.size(8.dp))
         Text(stringResource(R.string.device_link_refresh))
     }
-    TextButton(onClick = onClear, modifier = Modifier.fillMaxWidth()) {
+    TextButton(
+        onClick = onClear,
+        enabled = clearEnabled,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
         Icon(Icons.Rounded.DeleteOutline, contentDescription = null)
         Spacer(Modifier.size(8.dp))
         Text(stringResource(R.string.device_link_clear))
@@ -623,7 +683,7 @@ private fun VerificationRow(label: String, verified: Boolean) {
 }
 
 @Composable
-private fun RecoveryBlockedContent(onClear: () -> Unit) {
+private fun RecoveryBlockedContent(onClear: () -> Unit, clearEnabled: Boolean) {
     Icon(
         Icons.Rounded.ErrorOutline,
         contentDescription = null,
@@ -642,7 +702,11 @@ private fun RecoveryBlockedContent(onClear: () -> Unit) {
         style = MaterialTheme.typography.bodyLarge,
     )
     Spacer(Modifier.height(24.dp))
-    OutlinedButton(onClick = onClear, modifier = Modifier.fillMaxWidth()) {
+    OutlinedButton(
+        onClick = onClear,
+        enabled = clearEnabled,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
         Icon(Icons.Rounded.DeleteOutline, contentDescription = null)
         Spacer(Modifier.size(8.dp))
         Text(stringResource(R.string.device_link_clear))
@@ -657,6 +721,7 @@ private fun FailedContent(
     actionEnabled: Boolean,
     onAction: () -> Unit,
     onClear: (() -> Unit)?,
+    clearEnabled: Boolean,
 ) {
     val copy = errorCopy(domain)
     Icon(
@@ -699,7 +764,11 @@ private fun FailedContent(
         )
     }
     if (onClear != null) {
-        TextButton(onClick = onClear, modifier = Modifier.fillMaxWidth()) {
+        TextButton(
+            onClick = onClear,
+            enabled = clearEnabled,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
             Icon(Icons.Rounded.DeleteOutline, contentDescription = null)
             Spacer(Modifier.size(8.dp))
             Text(stringResource(R.string.device_link_clear))

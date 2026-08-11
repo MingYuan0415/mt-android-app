@@ -45,6 +45,7 @@ fun DeviceLinkApp(
                 state = state,
                 hostState = hostState,
                 onOpenHostSettings = onOpenHostSettings,
+                onRetryInitialization = viewModel::retryInitialization,
                 onScan = viewModel::showScanner,
                 onRecover = viewModel::recover,
                 onRefresh = viewModel::refresh,

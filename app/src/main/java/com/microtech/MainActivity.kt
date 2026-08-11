@@ -89,6 +89,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         updateHostEnvironment()
+        deviceLinkViewModel.onAppForegrounded(hostState)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -108,6 +109,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        if (!isChangingConfigurations) deviceLinkViewModel.onAppBackgrounded()
         unregisterReceiver(bluetoothStateReceiver)
         super.onStop()
     }

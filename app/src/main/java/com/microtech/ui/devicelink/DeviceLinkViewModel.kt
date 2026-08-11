@@ -40,7 +40,13 @@ class DeviceLinkViewModel(
 ) : ViewModel() {
     private val mutableRoute = MutableStateFlow(DeviceLinkRoute.HOME)
     private val hostAvailability = MutableStateFlow(HostAvailability())
+    private var appInForeground = false
+    private var latestHostState = DeviceLinkHostState(
+        bluetoothPermissionGranted = false,
+        bluetoothEnabled = false,
+    )
     private var lastAutomaticRecovery: AutomaticRecoveryKey? = null
+    private var cancellationRequested = false
 
     val state: Flow<DeviceLinkUiState> = combine(
         mutableRoute,
@@ -75,43 +81,63 @@ class DeviceLinkViewModel(
                 repository.operationBusy,
                 ::automaticRecoveryKey,
             ).distinctUntilChanged().collect { key ->
-                if (key != null && key != lastAutomaticRecovery) {
+                if (key != null && key == currentAutomaticRecoveryKey() &&
+                    key != lastAutomaticRecovery
+                ) {
                     lastAutomaticRecovery = key
                     repository.recover()
                 }
             }
         }
+        viewModelScope.launch {
+            repository.state.collect { state ->
+                if (!state.isCancellableOperation()) cancellationRequested = false
+            }
+        }
     }
 
     fun onHostStateChanged(state: DeviceLinkHostState) {
-        val ready = state.bluetoothPermissionGranted && state.bluetoothEnabled
+        latestHostState = state
+        updateHostAvailability()
+    }
+
+    fun onAppForegrounded(state: DeviceLinkHostState) {
+        latestHostState = state
+        appInForeground = true
+        updateHostAvailability()
+    }
+
+    fun onAppBackgrounded() {
+        appInForeground = false
+        updateHostAvailability()
+    }
+
+    private fun updateHostAvailability() {
+        val ready = appInForeground && latestHostState.bluetoothPermissionGranted &&
+            latestHostState.bluetoothEnabled
         val previous = hostAvailability.value
         hostAvailability.value = HostAvailability(
             ready = ready,
             generation = if (ready && !previous.ready) previous.generation + 1L else previous.generation,
         )
-        val wasReady = previous.ready
-        if (!ready && (wasReady || repository.operationBusy.value ||
-                repository.state.value is RepositoryState.Ready)
-        ) {
+        if (!ready) mutableRoute.value = DeviceLinkRoute.HOME
+        val repositoryState = repository.state.value
+        val pendingBleOperation = repository.initialization.value ==
+            RepositoryInitializationState.Ready && repository.operationBusy.value &&
+            repositoryState !is RepositoryState.Ready
+        val operationMayOwnBle = repositoryState.isCancellableOperation() || pendingBleOperation
+        if (!ready && previous.ready && operationMayOwnBle) {
             repository.disconnectForHostLoss()
         }
     }
 
     fun showScanner() {
+        val host = hostAvailability.value
         val initialization = repository.initialization.value
         val journal = repository.journal.value
-        if (!hostAvailability.value.ready || initialization != RepositoryInitializationState.Ready ||
-            repository.operationBusy.value ||
-            (journal != null && journal.state != BindingJournalState.NONE) ||
-            repository.state.value !is RepositoryState.Idle &&
-            repository.state.value !is RepositoryState.Failed ||
-            repository.state.value is RepositoryState.Failed &&
-                (repository.state.value as RepositoryState.Failed).domain ==
-                com.microtech.link.LinkErrorDomain.STORAGE
-        ) {
-            return
-        }
+        val operationBusy = repository.operationBusy.value
+        val repositoryState = repository.state.value
+        if (!canShowScanner(host, initialization, journal, operationBusy, repositoryState)) return
         mutableRoute.value = DeviceLinkRoute.SCANNER
     }
 
@@ -120,9 +146,16 @@ class DeviceLinkViewModel(
     }
 
     fun onQrDetected(qr: LinkQr) {
-        if (hostAvailability.value.ready &&
-            mutableRoute.compareAndSet(DeviceLinkRoute.SCANNER, DeviceLinkRoute.HOME)
-        ) {
+        val wasScanning = mutableRoute.compareAndSet(DeviceLinkRoute.SCANNER, DeviceLinkRoute.HOME)
+        val canBind = wasScanning && canShowScanner(
+            host = hostAvailability.value,
+            initialization = repository.initialization.value,
+            journal = repository.journal.value,
+            operationBusy = repository.operationBusy.value,
+            repositoryState = repository.state.value,
+        )
+        if (canBind) {
+            cancellationRequested = false
             repository.startBinding(qr)
         } else {
             qr.close()
@@ -131,7 +164,10 @@ class DeviceLinkViewModel(
 
     fun recover() {
         val journal = repository.journal.value
-        if (hostAvailability.value.ready || journal?.state == BindingJournalState.PREPARED) {
+        if (repository.initialization.value == RepositoryInitializationState.Ready &&
+            !repository.operationBusy.value &&
+            (hostAvailability.value.ready || journal?.state == BindingJournalState.PREPARED)
+        ) {
             lastAutomaticRecovery = journal?.let {
                 AutomaticRecoveryKey(it.updatedAtMillis, hostAvailability.value.generation)
             }
@@ -140,16 +176,69 @@ class DeviceLinkViewModel(
     }
 
     fun refresh() {
-        if (hostAvailability.value.ready) repository.refreshSnapshot()
+        if (hostAvailability.value.ready &&
+            repository.initialization.value == RepositoryInitializationState.Ready &&
+            !repository.operationBusy.value
+        ) {
+            repository.refreshSnapshot()
+        }
     }
 
     fun cancelBinding() {
+        val repositoryState = repository.state.value
+        if (cancellationRequested || !repositoryState.isCancellableOperation()) return
+        cancellationRequested = true
         repository.cancelBinding()
     }
 
     fun clearBinding(expectedUpdatedAtMillis: Long?) {
+        if (repository.operationBusy.value) return
         lastAutomaticRecovery = null
-        repository.clearLocalBinding(expectedUpdatedAtMillis)
+        val forceClearCorruptStorage = repository.initialization.value ==
+            RepositoryInitializationState.Failed ||
+            (repository.state.value as? RepositoryState.Failed)?.domain == LinkErrorDomain.STORAGE
+        repository.clearLocalBinding(
+            expectedUpdatedAtMillis = expectedUpdatedAtMillis.takeUnless {
+                forceClearCorruptStorage
+            },
+        )
+    }
+
+    fun retryInitialization() {
+        if (!repository.operationBusy.value &&
+            repository.initialization.value == RepositoryInitializationState.Failed
+        ) {
+            repository.initialize()
+        }
+    }
+
+    private fun canShowScanner(
+        host: HostAvailability,
+        initialization: RepositoryInitializationState,
+        journal: BindingJournal?,
+        operationBusy: Boolean,
+        repositoryState: RepositoryState,
+    ): Boolean {
+        if (!host.ready || initialization != RepositoryInitializationState.Ready || operationBusy ||
+            journal?.state?.let { it != BindingJournalState.NONE } == true
+        ) {
+            return false
+        }
+        return when (repositoryState) {
+            RepositoryState.Idle -> true
+            is RepositoryState.Failed -> repositoryState.domain != LinkErrorDomain.STORAGE
+            else -> false
+        }
+    }
+
+    private fun RepositoryState.isCancellableOperation(): Boolean = when (this) {
+        is RepositoryState.Connecting,
+        RepositoryState.Authenticating,
+        is RepositoryState.AwaitingConfirmation,
+        RepositoryState.Committing,
+        RepositoryState.Restoring,
+        -> true
+        else -> false
     }
 
     private fun automaticRecoveryKey(
@@ -175,6 +264,14 @@ class DeviceLinkViewModel(
         }
         return AutomaticRecoveryKey(journal.updatedAtMillis, host.generation)
     }
+
+    private fun currentAutomaticRecoveryKey(): AutomaticRecoveryKey? = automaticRecoveryKey(
+        host = hostAvailability.value,
+        initialization = repository.initialization.value,
+        journal = repository.journal.value,
+        state = repository.state.value,
+        operationBusy = repository.operationBusy.value,
+    )
 
     class Factory(
         private val application: DeviceLinkApplication,

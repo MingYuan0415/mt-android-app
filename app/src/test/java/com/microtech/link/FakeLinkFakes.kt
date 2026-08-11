@@ -334,8 +334,11 @@ class FakeJournalStore : BindingJournalStore {
     private var journal: com.microtech.link.storage.BindingJournal? = null
     var loadFailure: Throwable? = null
     var saveFailure: Throwable? = null
+    var saveReturnFailure: Throwable? = null
     var clearFailure: Throwable? = null
+    var clearReturnFailure: Throwable? = null
     var loadGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+    var saveReturnGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
 
     override suspend fun load(): com.microtech.link.storage.BindingJournal? {
         loadGate?.await()
@@ -346,10 +349,19 @@ class FakeJournalStore : BindingJournalStore {
     override suspend fun save(journal: com.microtech.link.storage.BindingJournal) {
         saveFailure?.let { throw it }
         this.journal = journal.copyOf()
+        val returnGate = saveReturnGate
+        saveReturnGate = null
+        returnGate?.await()
+        val returnFailure = saveReturnFailure
+        saveReturnFailure = null
+        returnFailure?.let { throw it }
     }
 
     override suspend fun clear() {
         clearFailure?.let { throw it }
-        journal = com.microtech.link.storage.BindingJournal.NONE
+        journal = null
+        val returnFailure = clearReturnFailure
+        clearReturnFailure = null
+        returnFailure?.let { throw it }
     }
 }

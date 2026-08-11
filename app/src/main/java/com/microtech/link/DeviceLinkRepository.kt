@@ -120,13 +120,18 @@ class DeviceLinkRepository(
     fun initialize() {
         if (!initializationStarted.compareAndSet(false, true)) return
         val started = launchOperation(replaceActive = false, nonCancellable = true) {
+            var initialized = false
             try {
+                mutableInitialization.value = RepositoryInitializationState.Loading
                 mutableJournal.value = loadJournal()
                 mutableInitialization.value = RepositoryInitializationState.Ready
                 mutableState.value = RepositoryState.Idle
+                initialized = true
             } catch (error: Throwable) {
                 mutableInitialization.value = RepositoryInitializationState.Failed
                 mutableState.value = RepositoryState.Failed(LinkErrorDomain.STORAGE)
+            } finally {
+                if (!initialized) initializationStarted.set(false)
             }
         }
         if (!started) initializationStarted.set(false)
@@ -159,11 +164,13 @@ class DeviceLinkRepository(
                         mutableJournal.value = cleared
                         mutableState.value = RepositoryState.Idle
                     }
-                    BindingJournalState.COMMIT_UNKNOWN,
-                    BindingJournalState.COMMITTED,
-                    -> {
+                    BindingJournalState.COMMIT_UNKNOWN -> {
                         mutableJournal.value = current
-                        mutableState.value = RepositoryState.Failed(LinkErrorDomain.CANCELLED)
+                        mutableState.value = RepositoryState.Failed(LinkErrorDomain.RECOVERY_PENDING)
+                    }
+                    BindingJournalState.COMMITTED -> {
+                        mutableJournal.value = current
+                        mutableState.value = RepositoryState.Failed(LinkErrorDomain.TRANSPORT)
                     }
                     BindingJournalState.RECOVERY_BLOCKED -> {
                         mutableJournal.value = current
@@ -251,7 +258,6 @@ class DeviceLinkRepository(
 
     private suspend fun runBinding(discriminator: Int, pop: ByteArray) {
         teardownSession()
-        var retainSession = false
         try {
             val activeTransport = connectAndValidate(discriminator = discriminator)
             try {
@@ -265,7 +271,6 @@ class DeviceLinkRepository(
                 pop.fill(0)
             }
             restoreLongTerm()
-            retainSession = true
         } catch (error: Throwable) {
             val cleanupError = try {
                 withContext(NonCancellable) { clearPreparedJournal() }
@@ -274,29 +279,38 @@ class DeviceLinkRepository(
                 cleanup
             }
             if (error is kotlinx.coroutines.CancellationException) {
-                if (cleanupError != null) {
-                    mutableState.value = RepositoryState.Failed(errorDomain(cleanupError))
-                } else if (mutableJournal.value?.state == BindingJournalState.COMMIT_UNKNOWN) {
-                    mutableState.value = RepositoryState.Failed(LinkErrorDomain.RECOVERY_PENDING)
+                if (kotlinx.coroutines.currentCoroutineContext().isActive) {
+                    handleFailure(
+                        cleanupError ?: LinkRepositoryException(
+                            LinkErrorDomain.TRANSPORT,
+                            "transport cancelled the binding exchange",
+                            error,
+                        ),
+                    )
+                } else {
+                    if (cleanupError != null) {
+                        mutableState.value = RepositoryState.Failed(errorDomain(cleanupError))
+                    } else {
+                        reconcileInterruptedOperation()
+                    }
                 }
                 return
             }
             handleFailure(cleanupError ?: error)
         } finally {
-            if (!retainSession) teardownSession()
+            teardownSession()
         }
     }
 
     private suspend fun runRecovery() {
         teardownSession()
-        var retainSession = false
         try {
             val current = loadJournal()
+            mutableJournal.value = current
             if (current == null) {
                 mutableState.value = RepositoryState.Idle
                 return
             }
-            mutableJournal.value = current
             when (current.state) {
                 BindingJournalState.PREPARED -> {
                     val cleared = current.clear(clock())
@@ -308,12 +322,16 @@ class DeviceLinkRepository(
                 BindingJournalState.COMMIT_UNKNOWN,
                 -> {
                     val candidateTransport = transportFactory(null)
+                    val recoveryOwnerJob = kotlinx.coroutines.currentCoroutineContext()[Job]
                     var restored: BindingJournal? = null
                     var lastAuthenticationError: LinkException.Authentication? = null
                     val recoveryCompleted = withTimeoutOrNull(RECOVERY_TIMEOUT_MS) {
                         while (restored == null) {
                             try {
-                                connectAndValidate(suppliedTransport = candidateTransport)
+                                connectAndValidate(
+                                    suppliedTransport = candidateTransport,
+                                    operationOwnerJob = recoveryOwnerJob,
+                                )
                                 val candidateBootId = candidateTransport.readPublicState().bootId
                                 val adjusted = if (current.bootId != 0L &&
                                     current.bootId != candidateBootId
@@ -364,7 +382,6 @@ class DeviceLinkRepository(
                             saveJournal(recovered)
                             mutableJournal.value = recovered
                             publishSnapshot(recovered)
-                            retainSession = true
                         }
                         BindingJournalState.NONE -> {
                             saveJournal(recovered)
@@ -386,16 +403,28 @@ class DeviceLinkRepository(
                 }
             }
         } catch (error: Throwable) {
-            if (error is kotlinx.coroutines.CancellationException) return
-            handleFailure(error)
+            if (error is kotlinx.coroutines.CancellationException) {
+                if (!kotlinx.coroutines.currentCoroutineContext().isActive) {
+                    reconcileInterruptedOperation()
+                } else {
+                    handleFailure(
+                        LinkRepositoryException(
+                            LinkErrorDomain.TRANSPORT,
+                            "transport cancelled the recovery exchange",
+                            error,
+                        ),
+                    )
+                }
+            } else {
+                handleFailure(error)
+            }
         } finally {
-            if (!retainSession) teardownSession()
+            teardownSession()
         }
     }
 
     private suspend fun runRefreshSnapshot() {
         teardownSession()
-        var retainSession = false
         try {
             val current = mutableJournal.value
             if (current == null || current.state != BindingJournalState.COMMITTED) {
@@ -414,23 +443,36 @@ class DeviceLinkRepository(
             saveJournal(restored)
             mutableJournal.value = restored
             publishSnapshot(restored)
-            retainSession = true
         } catch (error: Throwable) {
-            if (error is kotlinx.coroutines.CancellationException) return
-            handleFailure(error)
+            if (error is kotlinx.coroutines.CancellationException) {
+                if (!kotlinx.coroutines.currentCoroutineContext().isActive) {
+                    reconcileInterruptedOperation()
+                } else {
+                    handleFailure(
+                        LinkRepositoryException(
+                            LinkErrorDomain.TRANSPORT,
+                            "transport cancelled the snapshot refresh",
+                            error,
+                        ),
+                    )
+                }
+            } else {
+                handleFailure(error)
+            }
         } finally {
-            if (!retainSession) teardownSession()
+            teardownSession()
         }
     }
 
     private suspend fun connectAndValidate(
         discriminator: Int? = null,
         suppliedTransport: LinkTransport? = null,
+        operationOwnerJob: Job? = null,
     ): LinkTransport {
         mutableState.value = RepositoryState.Connecting()
         val activeTransport = suppliedTransport ?: transportFactory(discriminator)
         val generation = connectionGenerations.incrementAndGet()
-        val ownerJob = kotlinx.coroutines.currentCoroutineContext()[Job]
+        val ownerJob = operationOwnerJob ?: kotlinx.coroutines.currentCoroutineContext()[Job]
         synchronized(connectionStateLock) {
             activeConnectionGeneration = generation
             transport = activeTransport
@@ -474,6 +516,14 @@ class DeviceLinkRepository(
             throw LinkRepositoryException(
                 LinkErrorDomain.PROTOCOL,
                 "unsupported protocol or profile version",
+            )
+        }
+        if (discriminator != null &&
+            publicState.stateFlags and LinkConstants.PUBLIC_LINK_FLAG_BINDABLE == 0
+        ) {
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "device is no longer in a binding window",
             )
         }
         if (!isActiveConnection(generation, activeTransport)) {
@@ -550,7 +600,7 @@ class DeviceLinkRepository(
             applicationPassword.fill(0)
         }
         val now = clock()
-        val prepared = BindingJournal.NONE.prepare(
+        val prepared = (current ?: BindingJournal.NONE).prepare(
             bootId = bootId,
             authorizationTxnId = prepare.authorizationTxnId,
             credentialId = prepare.credentialId.toByteArray(),
@@ -791,9 +841,10 @@ class DeviceLinkRepository(
     }
 
     private suspend fun publishSnapshot(committed: BindingJournal) {
+        val connection = activeConnectionSnapshot()
         val bootId = committed.bootId
         val response = request(
-            requireNotNull(session),
+            connection.session,
             LinkChannel.SESSION,
             bootId,
         ) {
@@ -836,9 +887,30 @@ class DeviceLinkRepository(
                 "snapshot does not match the committed binding",
             )
         }
-        lastSnapshotEventSequenceBootId = bootId
-        lastSnapshotEventSequence = eventSequence
-        mutableState.value = RepositoryState.Ready(linkState, bootId)
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        val releasedConnection = synchronized(connectionStateLock) {
+            if (activeConnectionGeneration != connection.generation ||
+                transport !== connection.transport ||
+                session !== connection.session
+            ) {
+                throw kotlinx.coroutines.CancellationException(
+                    "connection changed before snapshot publication",
+                )
+            }
+            lastSnapshotEventSequenceBootId = bootId
+            lastSnapshotEventSequence = eventSequence
+            activeConnectionGeneration = connectionGenerations.incrementAndGet()
+            val oldEventJob = transportEventsJob
+            transportEventsJob = null
+            session = null
+            transport = null
+            connectionOwnerJob = null
+            mutableState.value = RepositoryState.Ready(linkState, bootId)
+            ReleasedConnection(oldEventJob, connection.session, connection.transport)
+        }
+        releasedConnection.eventJob?.cancel()
+        releasedConnection.session.close()
+        releasedConnection.transport.disconnect()
     }
 
     private fun validateCapabilities(capabilities: Capabilities) {
@@ -853,11 +925,11 @@ class DeviceLinkRepository(
             framing.preferredAttMtu != LinkConstants.PREFERRED_ATT_MTU ||
             framing.maximumSessionMessageBytes != LinkConstants.MAX_SESSION_MESSAGE_BYTES ||
             framing.maximumControlMessageBytes != LinkConstants.MAX_CONTROL_RX_REASSEMBLY_BYTES ||
-            security.protocommSecurityVersion != 2 ||
-            security.protocommSecurityPatchVersion != 1 ||
+            security.protocommSecurityVersion != LinkConstants.PROTOCOMM_SECURITY_VERSION ||
+            security.protocommSecurityPatchVersion != LinkConstants.PROTOCOMM_SECURITY_PATCH_VERSION ||
             !security.leSecureConnectionsOnly ||
-            security.encryptionKeyBytes != 16 ||
-            security.maximumBonds != 1 ||
+            security.encryptionKeyBytes != LinkConstants.SECURITY_ENCRYPTION_KEY_BYTES ||
+            security.maximumBonds != LinkConstants.MAXIMUM_BONDS ||
             !security.localConfirmationRequired ||
             !security.applicationCredentialRequired
         ) {
@@ -930,25 +1002,56 @@ class DeviceLinkRepository(
     }
 
     private suspend fun handleFailure(error: Throwable) {
+        if (error is kotlinx.coroutines.CancellationException) throw error
         teardownSession()
-        val journal = runCatching { loadJournal() }.getOrElse {
-            mutableState.value = RepositoryState.Failed(LinkErrorDomain.STORAGE)
-            return
+        withContext(NonCancellable) {
+            val journalResult = runCatching { loadJournal() }
+            val journal = journalResult.getOrElse {
+                mutableState.value = RepositoryState.Failed(LinkErrorDomain.STORAGE)
+                return@withContext
+            }
+            mutableJournal.value = journal
+            val domain = errorDomain(error)
+            val recoveryDomain = if (journal?.state == BindingJournalState.COMMIT_UNKNOWN &&
+                domain in setOf(
+                    LinkErrorDomain.TRANSPORT,
+                    LinkErrorDomain.UNKNOWN,
+                    LinkErrorDomain.RECOVERY_PENDING,
+                )
+            ) {
+                LinkErrorDomain.RECOVERY_PENDING
+            } else {
+                domain
+            }
+            mutableState.value = RepositoryState.Failed(recoveryDomain)
         }
-        mutableJournal.value = journal
-        val domain = errorDomain(error)
-        val recoveryDomain = if (journal?.state == BindingJournalState.COMMIT_UNKNOWN &&
-            domain in setOf(
-                LinkErrorDomain.TRANSPORT,
-                LinkErrorDomain.UNKNOWN,
-                LinkErrorDomain.RECOVERY_PENDING,
-            )
-        ) {
-            LinkErrorDomain.RECOVERY_PENDING
-        } else {
-            domain
+    }
+
+    private suspend fun reconcileInterruptedOperation() {
+        withContext(NonCancellable) {
+            val previouslyPublished = mutableJournal.value
+            val journalResult = runCatching { loadJournal() }
+            val durable = journalResult.getOrElse {
+                mutableState.value = RepositoryState.Failed(LinkErrorDomain.STORAGE)
+                return@withContext
+            }
+            mutableJournal.value = durable
+            mutableState.value = when (durable?.state) {
+                BindingJournalState.COMMIT_UNKNOWN ->
+                    RepositoryState.Failed(LinkErrorDomain.RECOVERY_PENDING)
+                BindingJournalState.COMMITTED -> RepositoryState.Failed(LinkErrorDomain.TRANSPORT)
+                BindingJournalState.RECOVERY_BLOCKED -> RepositoryState.RecoveryBlocked
+                BindingJournalState.PREPARED ->
+                    (mutableState.value as? RepositoryState.Failed)
+                        ?: RepositoryState.Failed(LinkErrorDomain.TRANSPORT)
+                BindingJournalState.NONE -> if (previouslyPublished?.state != BindingJournalState.NONE) {
+                    RepositoryState.Idle
+                } else {
+                    (mutableState.value as? RepositoryState.Failed) ?: RepositoryState.Idle
+                }
+                null -> (mutableState.value as? RepositoryState.Failed) ?: RepositoryState.Idle
+            }
         }
-        mutableState.value = RepositoryState.Failed(recoveryDomain)
     }
 
     private suspend fun clearPreparedJournal() {
@@ -1017,6 +1120,18 @@ class DeviceLinkRepository(
         activeTransport?.disconnect()
     }
 
+    private fun activeConnectionSnapshot(): ActiveConnectionSnapshot =
+        synchronized(connectionStateLock) {
+            ActiveConnectionSnapshot(
+                generation = activeConnectionGeneration.takeIf { it != 0L }
+                    ?: throw LinkException.InvalidWire("BLE connection is unavailable"),
+                transport = transport
+                    ?: throw LinkException.InvalidWire("BLE connection is unavailable"),
+                session = session
+                    ?: throw LinkException.InvalidWire("Security 2 session is unavailable"),
+            )
+        }
+
     private fun handleRemoteDisconnect(source: LinkTransport, generation: Long) {
         val cleanup = synchronized(connectionStateLock) {
             if (!isActiveConnection(generation, source)) return@synchronized null
@@ -1046,9 +1161,9 @@ class DeviceLinkRepository(
         val eventJob = cleanup.eventJob
         val activeSession = cleanup.session
         val activeJob = cleanup.ownerJob
-        eventJob?.cancel()
         activeSession?.close()
         activeJob?.cancel()
+        eventJob?.cancel()
     }
 
     private fun isActiveConnection(generation: Long, source: LinkTransport): Boolean =
@@ -1110,6 +1225,18 @@ class DeviceLinkRepository(
         val eventJob: Job?,
         val session: LinkSession?,
         val ownerJob: Job?,
+    )
+
+    private data class ActiveConnectionSnapshot(
+        val generation: Long,
+        val transport: LinkTransport,
+        val session: LinkSession,
+    )
+
+    private data class ReleasedConnection(
+        val eventJob: Job?,
+        val session: LinkSession,
+        val transport: LinkTransport,
     )
 
     private data class PreparedBinding(

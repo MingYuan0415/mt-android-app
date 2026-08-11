@@ -1,4 +1,7 @@
 <resources>
+    <string name="device_link_error_bond_replacement_title">需要重置蓝牙配对</string>
+    <string name="device_link_error_bond_replacement_body">手机仍保存此设备的旧蓝牙配对。请先在系统蓝牙设置中忘记该设备，再返回 App 重新扫描当前绑定码。</string>
+    <string name="device_link_open_bluetooth_settings">打开蓝牙设置</string>
     <string name="app_name">MicroTech Device Link</string>
     <string name="brand_wordmark">MICROTECH</string>
 

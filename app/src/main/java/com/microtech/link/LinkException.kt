@@ -13,6 +13,7 @@ sealed class LinkException(message: String, cause: Throwable? = null) : Exceptio
         message: String,
         cause: Throwable? = null,
     ) : LinkException(message, cause)
+    class BondReplacementRequired(message: String) : LinkException(message)
     class Authentication(message: String, cause: Throwable? = null) : LinkException(message, cause)
     class SessionExhausted(message: String, cause: Throwable? = null) : LinkException(message, cause)
     class NoRecoveryCandidate(message: String, cause: Throwable? = null) :

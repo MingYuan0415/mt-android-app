@@ -43,6 +43,7 @@ enum class LinkErrorDomain {
     TRANSPORT,
     GATT_PROFILE,
     GATT_SECURITY,
+    BOND_REPLACEMENT_REQUIRED,
     PROTOCOL,
     AUTHENTICATION,
     CONFIRMATION_TIMEOUT,
@@ -1097,6 +1098,7 @@ class DeviceLinkRepository(
         is LinkException.InvalidFrame -> LinkErrorDomain.PROTOCOL
         is LinkException.GattProfile -> LinkErrorDomain.GATT_PROFILE
         is LinkException.GattSecurity -> LinkErrorDomain.GATT_SECURITY
+        is LinkException.BondReplacementRequired -> LinkErrorDomain.BOND_REPLACEMENT_REQUIRED
         is LinkException.Internal -> LinkErrorDomain.UNKNOWN
         is LinkException -> LinkErrorDomain.TRANSPORT
         else -> LinkErrorDomain.UNKNOWN

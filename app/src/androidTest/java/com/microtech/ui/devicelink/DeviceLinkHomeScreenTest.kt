@@ -85,6 +85,24 @@ class DeviceLinkHomeScreenTest {
     }
 
     @Test
+    fun replacementBondFailureOpensSettingsAndKeepsRescanAvailable() {
+        var settingsOpens = 0
+        show(
+            state = DeviceLinkUiState(
+                repositoryState = RepositoryState.Failed(
+                    LinkErrorDomain.BOND_REPLACEMENT_REQUIRED,
+                ),
+            ),
+            onOpenHostSettings = { settingsOpens++ },
+        )
+
+        composeRule.onNodeWithText("需要重置蓝牙配对").assertIsDisplayed()
+        composeRule.onNodeWithText("打开蓝牙设置").performClick()
+        composeRule.runOnIdle { assertEquals(1, settingsOpens) }
+        composeRule.onNodeWithText("重新扫码").assertIsEnabled()
+    }
+
+    @Test
     fun pendingUnknownCommitOffersConfirmedLocalClear() {
         show(DeviceLinkUiState(journal = commitUnknownJournal()))
 
@@ -194,12 +212,14 @@ class DeviceLinkHomeScreenTest {
         state: DeviceLinkUiState,
         hostState: DeviceLinkHostState = DeviceLinkHostState(),
         onRetryInitialization: () -> Unit = {},
+        onOpenHostSettings: () -> Unit = {},
     ) {
         composeRule.setContent {
             MicroTechTheme {
                 DeviceLinkHomeScreen(
                     state = state,
                     hostState = hostState,
+                    onOpenHostSettings = onOpenHostSettings,
                     onRetryInitialization = onRetryInitialization,
                     onScan = {},
                     onRecover = {},

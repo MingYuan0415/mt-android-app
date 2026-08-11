@@ -124,10 +124,21 @@ class BleLinkTransport(
             bindCharacteristics(connection.gatt)
             Log.i(LOG_TAG, "attempt=$attemptId gatt_binding_profile=compatible")
             emitPhase(LinkConnectionPhase.PAIRING)
+            val hadExistingBond = device.bondState == BluetoothDevice.BOND_BONDED
             ensureBonded(connection, device)
             ensureIndicationCccd(connection, sessionTx ?: error("session TX is unavailable"))
             val publicState = readPublicState()
             LinkWire.validatePublicLinkState(publicState)
+            if (requiresBondResetBeforeBootstrap(
+                    hasQrDiscriminator = discriminator != null,
+                    hadExistingBond = hadExistingBond,
+                    publicStateFlags = publicState.stateFlags,
+                )
+            ) {
+                throw LinkException.BondReplacementRequired(
+                    "existing Android bond must be removed before replacement bootstrap",
+                )
+            }
             mutableEvents.tryEmit(LinkTransportEvent.Connected)
             LinkTransportInfo(publicState.bootId, negotiatedMtu).also { info ->
                 Log.i(LOG_TAG, "attempt=$attemptId connect_complete mtu=${info.negotiatedMtu}")
@@ -1182,6 +1193,14 @@ internal fun normalizeNegotiatedMtu(value: Int): Int {
 
 internal fun hasGattProperties(actual: Int?, required: Int): Boolean =
     actual != null && actual and required == required
+
+internal fun requiresBondResetBeforeBootstrap(
+    hasQrDiscriminator: Boolean,
+    hadExistingBond: Boolean,
+    publicStateFlags: Int,
+): Boolean = hasQrDiscriminator && hadExistingBond &&
+    publicStateFlags and LinkConstants.PUBLIC_LINK_FLAG_BOUND != 0 &&
+    publicStateFlags and LinkConstants.PUBLIC_LINK_FLAG_BINDABLE != 0
 
 internal data class GattProfileAssessment(
     val requiredViolation: String?,

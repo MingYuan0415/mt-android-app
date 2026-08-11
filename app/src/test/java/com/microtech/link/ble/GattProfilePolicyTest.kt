@@ -1,10 +1,29 @@
 package com.microtech.link.ble
 
+import com.microtech.link.LinkConstants
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 class GattProfilePolicyTest {
+    @Test
+    fun existingBondRequiresResetOnlyForABoundReplacementWindow() {
+        val replacementFlags = LinkConstants.PUBLIC_LINK_FLAG_BOUND or
+            LinkConstants.PUBLIC_LINK_FLAG_BINDABLE
+
+        assertEquals(true, requiresBondResetBeforeBootstrap(true, true, replacementFlags))
+        assertEquals(false, requiresBondResetBeforeBootstrap(false, true, replacementFlags))
+        assertEquals(false, requiresBondResetBeforeBootstrap(true, false, replacementFlags))
+        assertEquals(
+            false,
+            requiresBondResetBeforeBootstrap(
+                true,
+                true,
+                LinkConstants.PUBLIC_LINK_FLAG_BINDABLE,
+            ),
+        )
+    }
+
     @Test
     fun completeV1ProfileHasNoBindingViolationOrAdvisory() {
         val assessment = assessGattProfile(

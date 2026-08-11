@@ -196,17 +196,23 @@ fun DeviceLinkHomeScreen(
                         journalState == BindingJournalState.PREPARED ||
                         repositoryState.domain == LinkErrorDomain.STORAGE
                     val primaryClears = canClear && !canRecover
-                    val actionNeedsHost = canRecover || !primaryClears
+                    val requiresBondReset = repositoryState.domain ==
+                        LinkErrorDomain.BOND_REPLACEMENT_REQUIRED
+                    val actionNeedsHost = canRecover || !primaryClears && !requiresBondReset
                     FailedContent(
                         domain = repositoryState.domain,
                         canRecover = canRecover,
                         primaryClears = primaryClears,
+                        opensSettings = requiresBondReset,
                         actionEnabled = actionsEnabled && (!actionNeedsHost || hostReady),
                         onAction = when {
                             canRecover -> onRecover
                             primaryClears -> requestClear
+                            requiresBondReset -> onOpenHostSettings
                             else -> onScan
                         },
+                        onRescan = onScan.takeIf { requiresBondReset },
+                        rescanEnabled = hostReady && actionsEnabled,
                         onClear = if (canClear && !primaryClears) requestClear else null,
                         clearEnabled = actionsEnabled,
                     )
@@ -718,8 +724,11 @@ private fun FailedContent(
     domain: LinkErrorDomain,
     canRecover: Boolean,
     primaryClears: Boolean,
+    opensSettings: Boolean,
     actionEnabled: Boolean,
     onAction: () -> Unit,
+    onRescan: (() -> Unit)?,
+    rescanEnabled: Boolean,
     onClear: (() -> Unit)?,
     clearEnabled: Boolean,
 ) {
@@ -748,6 +757,7 @@ private fun FailedContent(
             when {
                 canRecover -> Icons.Rounded.Refresh
                 primaryClears -> Icons.Rounded.DeleteOutline
+                opensSettings -> Icons.Rounded.Settings
                 else -> Icons.Rounded.QrCodeScanner
             },
             contentDescription = null,
@@ -758,10 +768,22 @@ private fun FailedContent(
                 when {
                     canRecover -> R.string.device_link_recover
                     primaryClears -> R.string.device_link_clear
+                    opensSettings -> R.string.device_link_open_bluetooth_settings
                     else -> R.string.device_link_rescan
                 },
             ),
         )
+    }
+    if (onRescan != null) {
+        TextButton(
+            onClick = onRescan,
+            enabled = rescanEnabled,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
+            Spacer(Modifier.size(8.dp))
+            Text(stringResource(R.string.device_link_rescan))
+        }
     }
     if (onClear != null) {
         TextButton(
@@ -860,6 +882,10 @@ private fun errorCopy(domain: LinkErrorDomain): ErrorCopy = when (domain) {
     LinkErrorDomain.GATT_SECURITY -> ErrorCopy(
         R.string.device_link_error_gatt_security_title,
         R.string.device_link_error_gatt_security_body,
+    )
+    LinkErrorDomain.BOND_REPLACEMENT_REQUIRED -> ErrorCopy(
+        R.string.device_link_error_bond_replacement_title,
+        R.string.device_link_error_bond_replacement_body,
     )
     LinkErrorDomain.PROTOCOL -> ErrorCopy(
         R.string.device_link_error_protocol_title,

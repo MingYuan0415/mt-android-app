@@ -364,6 +364,24 @@ class DeviceLinkRepositoryTest {
     }
 
     @Test
+    fun existingBondReplacementRequiresAnExplicitSystemReset() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(), this)
+        fixture.transport.connectFailure = LinkException.BondReplacementRequired(
+            "existing Android bond must be removed before replacement bootstrap",
+        )
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.BOND_REPLACEMENT_REQUIRED),
+            fixture.repository.state.value,
+        )
+        assertNull(fixture.store.load())
+        fixture.repository.shutdown()
+    }
+
+    @Test
     fun bootstrapGattFailureKeepsItsErrorDomain() = runTest {
         val fixture = harness(FakeLinkDeviceProtocol(), this)
         fixture.transport.failNextExchange = LinkException.GattSecurity(

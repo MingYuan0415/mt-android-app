@@ -2,6 +2,7 @@ package com.microtech.link.framing
 
 import com.microtech.link.LinkConstants
 import com.microtech.link.LinkException
+import com.microtech.link.LinkTransportTimeoutKind
 import com.microtech.link.LinkFixtures.jsonObject
 import com.microtech.link.hexBytes
 import org.json.JSONArray
@@ -155,9 +156,10 @@ class LinkReassemblerTest {
         val reassembler = LinkReassembler(CAPACITY, idleTimeoutMs = 5_000)
         reassembler.accept(TWO_FRAGMENT_FIRST.hexBytes(), 0)
 
-        assertThrows(LinkException.InvalidWire::class.java) {
+        val failure = assertThrows(LinkException.TransportTimeout::class.java) {
             reassembler.accept(TWO_FRAGMENT_FIRST.hexBytes(), 5_000)
         }
+        assertEquals(LinkTransportTimeoutKind.REASSEMBLY_IDLE, failure.kind)
         assertFalse(reassembler.isStarted)
     }
 

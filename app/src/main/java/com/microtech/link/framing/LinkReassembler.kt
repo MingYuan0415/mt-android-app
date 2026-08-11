@@ -2,6 +2,7 @@ package com.microtech.link.framing
 
 import com.microtech.link.LinkConstants
 import com.microtech.link.LinkException
+import com.microtech.link.LinkTransportTimeoutKind
 
 sealed interface LinkReassembly {
     data object InProgress : LinkReassembly
@@ -70,7 +71,10 @@ class LinkReassembler(
     private fun acceptLocked(value: ByteArray, nowMillis: Long): LinkReassembly {
         if (started && nowMillis - lastActivityMillis >= idleTimeoutMs) {
             resetLocked()
-            throw LinkException.InvalidWire("reassembly idle timeout")
+            throw LinkException.TransportTimeout(
+                LinkTransportTimeoutKind.REASSEMBLY_IDLE,
+                "reassembly idle timeout",
+            )
         }
         val frame = LinkFrameCodec.parse(value)
         return try {

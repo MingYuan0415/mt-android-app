@@ -454,6 +454,40 @@ class DeviceLinkRepositoryTest {
     }
 
     @Test
+    fun confirmationPublicStateReadUsesTheConfirmationStage() = runTest {
+        val diagnostics = mutableListOf<LinkDiagnosticEvent>()
+        val fixture = harness(
+            FakeLinkDeviceProtocol(),
+            this,
+            diagnostics = diagnostics,
+        )
+        fixture.transport.failPublicStateReadAtCall = 3
+        fixture.transport.publicStateReadFailure = LinkException.TransportTimeout(
+            LinkTransportTimeoutKind.GATT_COMMAND,
+            "canary timeout details",
+        )
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Failed(LinkErrorDomain.TRANSPORT), fixture.repository.state.value)
+        assertEquals(
+            listOf(
+                LinkDiagnosticEvent(
+                    operation = LinkDiagnosticOperation.BIND,
+                    stage = LinkDiagnosticStage.CONFIRMATION,
+                    domain = LinkErrorDomain.TRANSPORT,
+                    reason = LinkDiagnosticReason.TRANSPORT,
+                    check = LinkDiagnosticCheck.GATT_COMMAND_TIMEOUT,
+                    journalState = LinkDiagnosticJournalState.NONE,
+                ),
+            ),
+            diagnostics,
+        )
+        fixture.repository.shutdown()
+    }
+
+    @Test
     fun existingBondReplacementRequiresAnExplicitSystemReset() = runTest {
         val fixture = harness(FakeLinkDeviceProtocol(), this)
         fixture.transport.connectFailure = LinkException.BondReplacementRequired(
@@ -995,7 +1029,13 @@ class DeviceLinkRepositoryTest {
     fun recoveryWithWrongLongTermCredentialKeepsCommitUnknownForRetry() = runTest {
         val protocol = FakeLinkDeviceProtocol()
         protocol.committed = true
-        val fixture = harness(protocol, this, protocol.applicationPassword)
+        val diagnostics = mutableListOf<LinkDiagnosticEvent>()
+        val fixture = harness(
+            protocol,
+            this,
+            protocol.applicationPassword,
+            diagnostics,
+        )
         val repository = fixture.repository
         fixture.store.save(commitUnknown(protocol))
         fixture.vault.unwrapPassword = ByteArray(16) { 0x55 }
@@ -1005,6 +1045,19 @@ class DeviceLinkRepositoryTest {
 
         assertEquals(RepositoryState.Failed(LinkErrorDomain.AUTHENTICATION), repository.state.value)
         assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+        assertEquals(
+            listOf(
+                LinkDiagnosticEvent(
+                    operation = LinkDiagnosticOperation.RECOVER,
+                    stage = LinkDiagnosticStage.SECURITY_BOOTSTRAP,
+                    domain = LinkErrorDomain.AUTHENTICATION,
+                    reason = LinkDiagnosticReason.AUTHENTICATION,
+                    check = LinkDiagnosticCheck.RECOVERY_CANDIDATES,
+                    journalState = LinkDiagnosticJournalState.COMMIT_UNKNOWN,
+                ),
+            ),
+            diagnostics,
+        )
         repository.shutdown()
     }
 

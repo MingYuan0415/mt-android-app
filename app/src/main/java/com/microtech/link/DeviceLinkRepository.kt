@@ -420,6 +420,9 @@ class DeviceLinkRepository(
                                         LinkErrorDomain.AUTHENTICATION,
                                         "no recovery candidate accepted the stored credential",
                                         it,
+                                        diagnosticStage = LinkDiagnosticStage.SECURITY_BOOTSTRAP,
+                                        diagnosticReason = LinkDiagnosticReason.AUTHENTICATION,
+                                        diagnosticCheck = LinkDiagnosticCheck.RECOVERY_CANDIDATES,
                                     )
                                 }
                                 throw error
@@ -434,11 +437,17 @@ class DeviceLinkRepository(
                                 LinkErrorDomain.AUTHENTICATION,
                                 "recovery candidates timed out",
                                 it,
+                                diagnosticStage = LinkDiagnosticStage.SECURITY_BOOTSTRAP,
+                                diagnosticReason = LinkDiagnosticReason.AUTHENTICATION,
+                                diagnosticCheck = LinkDiagnosticCheck.RECOVERY_TIMEOUT,
                             )
                         }
                         throw LinkRepositoryException(
                             LinkErrorDomain.TRANSPORT,
                             "recovery candidates timed out",
+                            diagnosticStage = LinkDiagnosticStage.CONNECT,
+                            diagnosticReason = LinkDiagnosticReason.TRANSPORT,
+                            diagnosticCheck = LinkDiagnosticCheck.RECOVERY_TIMEOUT,
                         )
                     }
                     val recovered = restored ?: throw LinkRepositoryException(
@@ -759,8 +768,8 @@ class DeviceLinkRepository(
         confirmationDeadlineMonotonicMillis: Long,
     ) {
         var pending = prepared
-        val bootId = activeTransport.readPublicState().bootId
         activeDiagnosticStage = LinkDiagnosticStage.CONFIRMATION
+        val bootId = activeTransport.readPublicState().bootId
         while (true) {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val now = clock()

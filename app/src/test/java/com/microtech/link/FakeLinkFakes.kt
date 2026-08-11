@@ -264,6 +264,9 @@ class FakeLinkTransport(
     var exchangeResponseGate: CompletableDeferred<Unit>? = null
     var publicProtocolMajor = 1
     var publicProfileMajor = 1
+    var publicStateReadCount = 0
+    var failPublicStateReadAtCall: Int? = null
+    var publicStateReadFailure: Throwable? = null
     var ignoreConnectCancellation = false
     private var candidateRejected = false
 
@@ -284,13 +287,18 @@ class FakeLinkTransport(
         return LinkTransportInfo(bootId, 498)
     }
 
-    override suspend fun readPublicState(): com.microtech.link.contract.v1.PublicLinkState =
-        com.microtech.link.contract.v1.PublicLinkState.newBuilder()
+    override suspend fun readPublicState(): com.microtech.link.contract.v1.PublicLinkState {
+        publicStateReadCount++
+        if (publicStateReadCount == failPublicStateReadAtCall) {
+            throw requireNotNull(publicStateReadFailure)
+        }
+        return com.microtech.link.contract.v1.PublicLinkState.newBuilder()
             .setProtocolMajor(publicProtocolMajor)
             .setProfileMajor(publicProfileMajor)
             .setBootId(bootId)
             .setStateFlags(if (bindable) 1 else 0)
             .build()
+    }
 
     override suspend fun exchange(channel: LinkChannel, wire: ByteArray): ByteArray {
         failNextExchange?.let {

@@ -1,5 +1,6 @@
 package com.microtech.link
 
+import com.microtech.link.contract.v1.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -28,5 +29,17 @@ class SessionRequestIdsTest {
         val ids = SessionRequestIds { 0L }
         ids.reset()
         assertEquals(1L, ids.nextOrNull())
+    }
+
+    @Test
+    fun signedLongBitPatternsRoundTripThroughProtobufUint64() {
+        for (requestId in listOf(Long.MAX_VALUE, Long.MIN_VALUE, -1L)) {
+            val encoded = Request.newBuilder()
+                .setRequestId(requestId)
+                .build()
+                .toByteArray()
+
+            assertEquals(requestId, Request.parseFrom(encoded).requestId)
+        }
     }
 }

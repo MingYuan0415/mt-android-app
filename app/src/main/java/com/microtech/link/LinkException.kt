@@ -14,6 +14,7 @@ sealed class LinkException(message: String, cause: Throwable? = null) : Exceptio
         cause: Throwable? = null,
     ) : LinkException(message, cause)
     class Authentication(message: String, cause: Throwable? = null) : LinkException(message, cause)
+    class SessionExhausted(message: String, cause: Throwable? = null) : LinkException(message, cause)
     class NoRecoveryCandidate(message: String, cause: Throwable? = null) :
         LinkException(message, cause)
     class Internal(message: String, cause: Throwable? = null) : LinkException(message, cause)

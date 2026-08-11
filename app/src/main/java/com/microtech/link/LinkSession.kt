@@ -20,7 +20,11 @@ class LinkSession(
     suspend fun bootstrap(password: ByteArray) = mutex.withLock {
         require(password.isNotEmpty()) { "SRP password must not be empty" }
         val bootstrapGeneration = replaceSession(resetRequestIds = true)
-        val candidate = Security2(LinkConstants.SECURITY_USERNAME.toByteArray(Charsets.US_ASCII), password, SECURITY_PATCH_VERSION)
+        val candidate = Security2(
+            LinkConstants.SECURITY_USERNAME.toByteArray(Charsets.US_ASCII),
+            password,
+            LinkConstants.PROTOCOMM_SECURITY_PATCH_VERSION,
+        )
         var previous: ByteArray? = null
         try {
             while (true) {
@@ -67,13 +71,13 @@ class LinkSession(
     }
 
     suspend fun request(channel: LinkChannel, plaintext: ByteArray): ByteArray = mutex.withLock {
-        val active = synchronized(stateLock) { security }
-            ?: throw LinkException.InvalidWire("Security 2 session is not established")
+        val active = captureActiveSession()
         try {
-            val ciphertext = active.encrypt(plaintext)
+            val ciphertext = active.security.encrypt(plaintext)
                 ?: throw LinkException.InvalidWire("Security 2 encryption failed")
             val wireRequest = framed(ciphertext)
             val response = try {
+                ensureSessionActive(active)
                 transport.exchange(channel, wireRequest)
             } finally {
                 ciphertext.fill(0)
@@ -88,8 +92,16 @@ class LinkSession(
                 if (responseBody.type != LinkConstants.SESSION_TRANSPORT_ENCRYPTED) {
                     throw LinkException.Protocol("unexpected transport type in response")
                 }
-                active.decrypt(responseBody.payload)
+                ensureSessionActive(active)
+                val plaintextResponse = active.security.decrypt(responseBody.payload)
                     ?: throw LinkException.InvalidWire("Security 2 decryption failed")
+                try {
+                    ensureSessionActive(active)
+                    plaintextResponse
+                } catch (error: Throwable) {
+                    plaintextResponse.fill(0)
+                    throw error
+                }
             } finally {
                 responseBody.payload.fill(0)
             }
@@ -110,7 +122,9 @@ class LinkSession(
         val requestId = requestIds.nextOrNull()
         if (requestId == null) {
             replaceSession()
-            throw LinkException.Protocol("request id space exhausted; a new session is required")
+            throw LinkException.SessionExhausted(
+                "request id space exhausted; a new session is required",
+            )
         }
         requestId
     }
@@ -134,6 +148,22 @@ class LinkSession(
         }
     }
 
+    private fun captureActiveSession(): ActiveSession = synchronized(stateLock) {
+        ActiveSession(
+            security = security
+                ?: throw LinkException.InvalidWire("Security 2 session is not established"),
+            generation = sessionGeneration,
+        )
+    }
+
+    private fun ensureSessionActive(expected: ActiveSession) {
+        synchronized(stateLock) {
+            if (sessionGeneration != expected.generation || security !== expected.security) {
+                throw LinkException.InvalidWire("Security 2 session was closed")
+            }
+        }
+    }
+
     private fun framed(payload: ByteArray): ByteArray =
         byteArrayOf(LinkConstants.SESSION_TRANSPORT_ENCRYPTED.toByte()) + payload
 
@@ -149,6 +179,8 @@ class LinkSession(
 
     private data class TransportBody(val type: Int, val payload: ByteArray)
 
+    private data class ActiveSession(val security: Security2, val generation: Long)
+
     private fun classifiedSecurityFailure(message: String, error: Throwable): Throwable = when (error) {
         is CancellationException -> error
         is LinkException -> error
@@ -161,7 +193,6 @@ class LinkSession(
     }
 
     private companion object {
-        const val SECURITY_PATCH_VERSION = 1
         val REQUEST_ID_RANDOM = SecureRandom()
     }
 }

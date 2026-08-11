@@ -1,8 +1,15 @@
 package com.microtech.link
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -63,6 +70,88 @@ class LinkSessionDiagnosticTest {
     }
 
     @Test
+    fun closeWhileResponseIsPendingRejectsTheOldResponse() = runTest {
+        val (session, transport) = protectedEchoSession()
+        val responseGate = CompletableDeferred<Unit>()
+        transport.exchangeResponseGate = responseGate
+        try {
+            supervisorScope {
+                val request = async {
+                    session.request(LinkChannel.SESSION, byteArrayOf(1))
+                }
+                runCurrent()
+                assertNull(transport.exchangeResponseGate)
+
+                session.close()
+                responseGate.complete(Unit)
+
+                assertTrue(request.awaitFailure() is LinkException.InvalidWire)
+            }
+        } finally {
+            responseGate.complete(Unit)
+            session.close()
+        }
+    }
+
+    @Test
+    fun queuedRequestDoesNotSendAfterSessionIsClosed() = runTest {
+        val password = (0x20..0x2f).map { it.toByte() }.toByteArray()
+        var protectedExchangeCount = 0
+        val device = FakeDeviceLinkDevice(password) { _, plaintext ->
+            protectedExchangeCount++
+            plaintext
+        }
+        val transport = FakeLinkTransport(device)
+        val session = LinkSession(transport)
+        val responseGate = CompletableDeferred<Unit>()
+        try {
+            session.bootstrap(password)
+            transport.exchangeResponseGate = responseGate
+            supervisorScope {
+                val activeRequest = async {
+                    session.request(LinkChannel.SESSION, byteArrayOf(1))
+                }
+                val queuedRequest = async {
+                    session.request(LinkChannel.SESSION, byteArrayOf(2))
+                }
+                runCurrent()
+                assertNull(transport.exchangeResponseGate)
+                assertEquals(1, protectedExchangeCount)
+
+                session.close()
+                responseGate.complete(Unit)
+
+                assertTrue(activeRequest.awaitFailure() is LinkException.InvalidWire)
+                assertTrue(queuedRequest.awaitFailure() is LinkException.InvalidWire)
+                assertEquals(1, protectedExchangeCount)
+            }
+        } finally {
+            responseGate.complete(Unit)
+            session.close()
+        }
+    }
+
+    @Test
+    fun transportCancellationIsNotReclassified() = runTest {
+        val (session, transport) = protectedEchoSession()
+        val cancellation = CancellationException("transport cancelled")
+        try {
+            transport.failNextExchange = cancellation
+            val failure = runCatching {
+                session.request(LinkChannel.SESSION, byteArrayOf(1))
+            }.exceptionOrNull()
+
+            assertSame(cancellation, failure)
+            assertTrue(
+                runCatching { session.request(LinkChannel.SESSION, byteArrayOf(2)) }
+                    .exceptionOrNull() is LinkException.InvalidWire,
+            )
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
     fun unknownProtectedResponseTypeClosesSession() = runTest {
         val (session, transport) = protectedEchoSession()
         try {
@@ -90,7 +179,10 @@ class LinkSessionDiagnosticTest {
         try {
             session.bootstrap(password)
             assertEquals(ULong.MAX_VALUE.toLong(), session.nextRequestId())
-            assertTrue(runCatching { session.nextRequestId() }.exceptionOrNull() is LinkException.Protocol)
+            assertTrue(
+                runCatching { session.nextRequestId() }
+                    .exceptionOrNull() is LinkException.SessionExhausted,
+            )
             assertTrue(
                 runCatching { session.request(LinkChannel.SESSION, byteArrayOf(1)) }
                     .exceptionOrNull() is LinkException.InvalidWire,
@@ -185,4 +277,8 @@ class LinkSessionDiagnosticTest {
         session.bootstrap(password)
         return session to transport
     }
+
+    private suspend fun <T> kotlinx.coroutines.Deferred<T>.awaitFailure(): Throwable =
+        runCatching { await() }.exceptionOrNull()
+            ?: error("request unexpectedly completed successfully")
 }

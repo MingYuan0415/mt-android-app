@@ -7,6 +7,8 @@ an immutable Android commit and firmware commit complete this checklist.
 
 - Confirm Flags `0x06`, Device Link service data, and short name `MT` are all
   present in the primary legacy advertisement rather than the scan response.
+  Android may merge primary and scan-response data in `ScanRecord`; use the
+  HCI trace, not the merged byte array, as evidence for placement and AD order.
 - Confirm `link_state` and `control_tx` notification properties and the static
   Transfer service with all three contract characteristics. These are
   diagnostic-only for the current Android binding flow, but remain mandatory

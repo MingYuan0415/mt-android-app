@@ -33,7 +33,6 @@ import com.microtech.link.LinkTransport
 import com.microtech.link.LinkTransportEvent
 import com.microtech.link.LinkTransportInfo
 import com.microtech.link.contract.v1.PublicLinkState
-import com.microtech.link.discovery.LinkAdParser
 import com.microtech.link.discovery.LinkServiceDataParser
 import com.microtech.link.framing.LinkFragmenter
 import com.microtech.link.framing.LinkReassembler
@@ -769,21 +768,10 @@ class BleLinkTransport(
     }
 
     private fun logAdvertisementConformance(record: android.bluetooth.le.ScanRecord) {
-        if (runCatching { LinkAdParser.parse(record.bytes) }.isFailure) {
-            logConformanceAdvisory("advertisement_structure")
-        }
-        if (record.advertiseFlags != EXPECTED_ADVERTISE_FLAGS) {
-            logConformanceAdvisory(
-                code = "advertisement_flags",
-                detail = "expected=$EXPECTED_ADVERTISE_FLAGS actual=${record.advertiseFlags}",
-            )
-        }
-        if (record.deviceName != LinkConstants.SHORT_NAME) {
-            logConformanceAdvisory(
-                code = "advertisement_short_name",
-                detail = "expected=${LinkConstants.SHORT_NAME} present=${record.deviceName != null}",
-            )
-        }
+        assessAdvertisementMetadata(record.advertiseFlags, record.deviceName)
+            .forEach { advisory ->
+                logConformanceAdvisory(advisory.code, advisory.detail)
+            }
     }
 
     private fun logConformanceAdvisory(code: String, detail: String = "") {
@@ -1175,7 +1163,6 @@ class BleLinkTransport(
         const val COMMAND_TIMEOUT_MS = 10_000L
         const val BOND_TIMEOUT_MS = 15_000L
         const val RESPONSE_START_TIMEOUT_MS = 15_000L
-        const val EXPECTED_ADVERTISE_FLAGS = 0x06
         val SERVICE_PARCEL_UUID = ParcelUuid(LinkConstants.SERVICE_UUID)
         val NEXT_ATTEMPT_ID = AtomicLong(0)
         val NEXT_CONNECTION_GENERATION = AtomicLong(0)
@@ -1201,6 +1188,36 @@ internal fun requiresBondResetBeforeBootstrap(
 ): Boolean = hasQrDiscriminator && hadExistingBond &&
     publicStateFlags and LinkConstants.PUBLIC_LINK_FLAG_BOUND != 0 &&
     publicStateFlags and LinkConstants.PUBLIC_LINK_FLAG_BINDABLE != 0
+
+internal data class AdvertisementMetadataAdvisory(
+    val code: String,
+    val detail: String,
+)
+
+private const val EXPECTED_ADVERTISE_FLAGS = 0x06
+
+/** Android exposes a merged ScanRecord and does not preserve AD packet origin. */
+internal fun assessAdvertisementMetadata(
+    advertiseFlags: Int,
+    deviceName: String?,
+): List<AdvertisementMetadataAdvisory> = buildList {
+    if (advertiseFlags != EXPECTED_ADVERTISE_FLAGS) {
+        add(
+            AdvertisementMetadataAdvisory(
+                code = "advertisement_flags",
+                detail = "expected=$EXPECTED_ADVERTISE_FLAGS actual=$advertiseFlags",
+            ),
+        )
+    }
+    if (deviceName != LinkConstants.SHORT_NAME) {
+        add(
+            AdvertisementMetadataAdvisory(
+                code = "advertisement_short_name",
+                detail = "expected=${LinkConstants.SHORT_NAME} present=${deviceName != null}",
+            ),
+        )
+    }
+}
 
 internal data class GattProfileAssessment(
     val requiredViolation: String?,

@@ -124,20 +124,19 @@ class BleLinkTransport(
             Log.i(LOG_TAG, "attempt=$attemptId gatt_binding_profile=compatible")
             emitPhase(LinkConnectionPhase.PAIRING)
             val hadExistingBond = device.bondState == BluetoothDevice.BOND_BONDED
+            if (requiresBondResetBeforeBootstrap(
+                    hasQrDiscriminator = discriminator != null,
+                    hadExistingBond = hadExistingBond,
+                )
+            ) {
+                throw LinkException.BondReplacementRequired(
+                    "existing Android bond must be removed before QR bootstrap",
+                )
+            }
             ensureBonded(connection, device)
             ensureIndicationCccd(connection, sessionTx ?: error("session TX is unavailable"))
             val publicState = readPublicState()
             LinkWire.validatePublicLinkState(publicState)
-            if (requiresBondResetBeforeBootstrap(
-                    hasQrDiscriminator = discriminator != null,
-                    hadExistingBond = hadExistingBond,
-                    publicStateFlags = publicState.stateFlags,
-                )
-            ) {
-                throw LinkException.BondReplacementRequired(
-                    "existing Android bond must be removed before replacement bootstrap",
-                )
-            }
             mutableEvents.tryEmit(LinkTransportEvent.Connected)
             LinkTransportInfo(publicState.bootId, negotiatedMtu).also { info ->
                 Log.i(LOG_TAG, "attempt=$attemptId connect_complete mtu=${info.negotiatedMtu}")
@@ -1184,10 +1183,7 @@ internal fun hasGattProperties(actual: Int?, required: Int): Boolean =
 internal fun requiresBondResetBeforeBootstrap(
     hasQrDiscriminator: Boolean,
     hadExistingBond: Boolean,
-    publicStateFlags: Int,
-): Boolean = hasQrDiscriminator && hadExistingBond &&
-    publicStateFlags and LinkConstants.PUBLIC_LINK_FLAG_BOUND != 0 &&
-    publicStateFlags and LinkConstants.PUBLIC_LINK_FLAG_BINDABLE != 0
+): Boolean = hasQrDiscriminator && hadExistingBond
 
 internal data class AdvertisementMetadataAdvisory(
     val code: String,

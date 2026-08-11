@@ -87,6 +87,7 @@ class BleLinkTransport(
     private var sessionTx: BluetoothGattCharacteristic? = null
     private var controlRx: BluetoothGattCharacteristic? = null
     private var controlTx: BluetoothGattCharacteristic? = null
+    private var controlIndicationsEnabled = false
 
     private var connectOp: PendingConnect? = null
     private var bondOp: PendingBond? = null
@@ -121,11 +122,10 @@ class BleLinkTransport(
             negotiatedMtu = negotiateMtu(connection)
             discoverService(connection)
             bindCharacteristics(connection.gatt)
-            Log.i(LOG_TAG, "attempt=$attemptId gatt_profile=match")
+            Log.i(LOG_TAG, "attempt=$attemptId gatt_binding_profile=compatible")
             emitPhase(LinkConnectionPhase.PAIRING)
             ensureBonded(connection, device)
             ensureIndicationCccd(connection, sessionTx ?: error("session TX is unavailable"))
-            ensureIndicationCccd(connection, controlTx ?: error("control TX is unavailable"))
             val publicState = readPublicState()
             LinkWire.validatePublicLinkState(publicState)
             mutableEvents.tryEmit(LinkTransportEvent.Connected)
@@ -160,21 +160,45 @@ class BleLinkTransport(
 
     override suspend fun exchange(channel: LinkChannel, wire: ByteArray): ByteArray = try {
         operationMutex.withLock {
-            val rxCharacteristic = when (channel) {
-                LinkChannel.SESSION -> sessionRx
-                LinkChannel.CONTROL -> controlRx
-            } ?: throw LinkException.InvalidWire("RX endpoint is unavailable")
-            val txCharacteristic = when (channel) {
-                LinkChannel.SESSION -> sessionTx
-                LinkChannel.CONTROL -> controlTx
-            } ?: throw LinkException.InvalidWire("TX endpoint is unavailable")
+            val connection = activeConnection()
+            val (rxCharacteristic, txCharacteristic) = when (channel) {
+                LinkChannel.SESSION -> {
+                    val rx = sessionRx
+                        ?: throw LinkException.InvalidWire("session RX endpoint is unavailable")
+                    val tx = sessionTx
+                        ?: throw LinkException.InvalidWire("session TX endpoint is unavailable")
+                    rx to tx
+                }
+                LinkChannel.CONTROL -> try {
+                    val endpoints = synchronized(exchangeStateLock) {
+                        if (activeConnectionGeneration != connection.generation ||
+                            activeGatt !== connection.gatt
+                        ) {
+                            throw LinkException.InvalidWire("BLE connection is unavailable")
+                        }
+                        controlRx to controlTx
+                    }
+                    val rx = endpoints.first
+                        ?: throw LinkException.GattProfile("control RX endpoint is unavailable")
+                    val tx = endpoints.second
+                        ?: throw LinkException.GattProfile("control TX endpoint is unavailable")
+                    ensureControlChannelReady(connection, rx, tx)
+                    rx to tx
+                } catch (error: Throwable) {
+                    disconnectInternal(
+                        emitEvent = false,
+                        expectedGeneration = connection.generation,
+                        expectedGatt = connection.gatt,
+                    )
+                    throw error
+                }
+            }
             val reassembler = when (channel) {
                 LinkChannel.SESSION -> sessionReassembler
                 LinkChannel.CONTROL -> controlReassembler
             }
             val deferred = CompletableDeferred<ByteArray>()
             val token = NEXT_EXCHANGE_TOKEN.incrementAndGet()
-            val connection = activeConnection()
             while (deadlineUpdates.tryReceive().isSuccess) Unit
             val exchangeGatt = synchronized(exchangeStateLock) {
                 exchangeToken = token
@@ -415,6 +439,47 @@ class BleLinkTransport(
         }
     }
 
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private suspend fun ensureControlChannelReady(
+        connection: BleConnection,
+        rxCharacteristic: BluetoothGattCharacteristic,
+        txCharacteristic: BluetoothGattCharacteristic,
+    ) {
+        if (!hasGattProperties(
+                rxCharacteristic.properties,
+                BluetoothGattCharacteristic.PROPERTY_WRITE,
+            )
+        ) {
+            throw LinkException.GattProfile("control RX must be writable")
+        }
+        if (!hasGattProperties(
+                txCharacteristic.properties,
+                BluetoothGattCharacteristic.PROPERTY_INDICATE,
+            )
+        ) {
+            throw LinkException.GattProfile("control TX must support indications")
+        }
+        val alreadyEnabled = synchronized(exchangeStateLock) {
+            if (activeConnectionGeneration != connection.generation ||
+                activeGatt !== connection.gatt
+            ) {
+                throw LinkException.InvalidWire("BLE connection is unavailable")
+            }
+            controlIndicationsEnabled
+        }
+        if (alreadyEnabled) return
+
+        ensureIndicationCccd(connection, txCharacteristic)
+        synchronized(exchangeStateLock) {
+            if (activeConnectionGeneration != connection.generation ||
+                activeGatt !== connection.gatt
+            ) {
+                throw LinkException.InvalidWire("BLE connection is unavailable")
+            }
+            controlIndicationsEnabled = true
+        }
+    }
+
     @SuppressLint("MissingPermission")
     @RequiresPermission(
         allOf = [Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT],
@@ -503,7 +568,7 @@ class BleLinkTransport(
                 val filterData = discriminator?.let {
                     byteArrayOf(
                         LinkConstants.ADVERTISING_VERSION.toByte(),
-                        BINDABLE_FLAG.toByte(),
+                        LinkConstants.PUBLIC_LINK_FLAG_BINDABLE.toByte(),
                         it.toByte(),
                         (it shr 8).toByte(),
                         (it shr 16).toByte(),
@@ -560,11 +625,29 @@ class BleLinkTransport(
             false,
             createGattCallback(generation),
             BluetoothDevice.TRANSPORT_LE,
-        )
-        synchronized(exchangeStateLock) {
-            if (activeConnectionGeneration == generation && activeGatt == null) {
+        ) ?: run {
+            disconnectInternal(emitEvent = false, expectedGeneration = generation)
+            throw LinkException.InvalidWire("unable to create GATT connection")
+        }
+        val published = synchronized(exchangeStateLock) {
+            if (canPublishGattHandle(
+                    expectedGeneration = generation,
+                    activeGeneration = activeConnectionGeneration,
+                    activeGatt = activeGatt,
+                    returnedGatt = gatt,
+                )
+            ) {
                 activeGatt = gatt
+                true
+            } else {
+                false
             }
+        }
+        if (!published) {
+            runCatching { gatt.disconnect() }
+            runCatching { gatt.close() }
+            disconnectInternal(emitEvent = false, expectedGeneration = generation)
+            throw LinkException.InvalidWire("connection closed before GATT became active")
         }
         return try {
             val connected = withTimeoutOrNull(CONNECT_TIMEOUT_MS) { deferred.await() }
@@ -572,6 +655,9 @@ class BleLinkTransport(
                     disconnectInternal(false, generation, gatt)
                     throw LinkException.InvalidWire("connection timed out; connection closed")
                 }
+            if (!isActiveConnection(generation, connected)) {
+                throw LinkException.InvalidWire("connection closed before setup completed")
+            }
             BleConnection(generation, connected)
         } finally {
             synchronized(exchangeStateLock) {
@@ -634,35 +720,41 @@ class BleLinkTransport(
 
     private fun bindCharacteristics(gatt: BluetoothGatt) {
         val service = gatt.getService(LinkConstants.SERVICE_UUID)
-            ?: throw LinkException.GattProfile("Device Link service is unavailable")
-        linkStateCharacteristic = service.getCharacteristic(LinkConstants.LINK_STATE_UUID)
-            ?: throw LinkException.GattProfile("link state endpoint is unavailable")
-        if (linkStateCharacteristic!!.properties and
-            BluetoothGattCharacteristic.PROPERTY_READ == 0
-        ) {
-            throw LinkException.GattProfile("link state must be readable")
+        val boundLinkState = service?.getCharacteristic(LinkConstants.LINK_STATE_UUID)
+        val boundSessionRx = service?.getCharacteristic(LinkConstants.SESSION_RX_UUID)
+        val boundSessionTx = service?.getCharacteristic(LinkConstants.SESSION_TX_UUID)
+        val boundControlRx = service?.getCharacteristic(LinkConstants.CONTROL_RX_UUID)
+        val boundControlTx = service?.getCharacteristic(LinkConstants.CONTROL_TX_UUID)
+        val transfer = gatt.getService(LinkConstants.TRANSFER_SERVICE_UUID)
+        val assessment = assessGattProfile(
+            hasDeviceLinkService = service != null,
+            linkStateProperties = boundLinkState?.properties,
+            sessionRxProperties = boundSessionRx?.properties,
+            sessionTxProperties = boundSessionTx?.properties,
+            controlRxProperties = boundControlRx?.properties,
+            controlTxProperties = boundControlTx?.properties,
+            hasTransferService = transfer != null,
+            transferRxProperties = transfer
+                ?.getCharacteristic(LinkConstants.TRANSFER_RX_UUID)
+                ?.properties,
+            transferTxProperties = transfer
+                ?.getCharacteristic(LinkConstants.TRANSFER_TX_UUID)
+                ?.properties,
+            transferStateProperties = transfer
+                ?.getCharacteristic(LinkConstants.TRANSFER_STATE_UUID)
+                ?.properties,
+        )
+        assessment.requiredViolation?.let { message ->
+            throw LinkException.GattProfile(message)
         }
-        sessionRx = service.getCharacteristic(LinkConstants.SESSION_RX_UUID)
-            ?: throw LinkException.GattProfile("session RX endpoint is unavailable")
-        sessionTx = service.getCharacteristic(LinkConstants.SESSION_TX_UUID)
-            ?: throw LinkException.GattProfile("session TX endpoint is unavailable")
-        controlRx = service.getCharacteristic(LinkConstants.CONTROL_RX_UUID)
-            ?: throw LinkException.GattProfile("control RX endpoint is unavailable")
-        controlTx = service.getCharacteristic(LinkConstants.CONTROL_TX_UUID)
-            ?: throw LinkException.GattProfile("control TX endpoint is unavailable")
-        if (sessionRx!!.properties and BluetoothGattCharacteristic.PROPERTY_WRITE == 0) {
-            throw LinkException.GattProfile("session RX must be writable")
-        }
-        if (sessionTx!!.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE == 0) {
-            throw LinkException.GattProfile("session TX must support indications")
-        }
-        if (controlRx!!.properties and BluetoothGattCharacteristic.PROPERTY_WRITE == 0) {
-            throw LinkException.GattProfile("control RX must be writable")
-        }
-        if (controlTx!!.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE == 0) {
-            throw LinkException.GattProfile("control TX must support indications")
-        }
-        logGattConformanceAdvisories(gatt)
+
+        linkStateCharacteristic = boundLinkState
+        sessionRx = boundSessionRx
+        sessionTx = boundSessionTx
+        controlRx = boundControlRx
+        controlTx = boundControlTx
+        controlIndicationsEnabled = false
+        assessment.advisoryCodes.forEach(::logConformanceAdvisory)
     }
 
     private fun logAdvertisementConformance(record: android.bluetooth.le.ScanRecord) {
@@ -683,51 +775,6 @@ class BleLinkTransport(
         }
     }
 
-    private fun logGattConformanceAdvisories(gatt: BluetoothGatt) {
-        if (!hasGattProperties(
-                linkStateCharacteristic?.properties,
-                BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-            )
-        ) {
-            logConformanceAdvisory("gatt_link_state_notify_missing")
-        }
-        if (!hasGattProperties(
-                controlTx?.properties,
-                BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-            )
-        ) {
-            logConformanceAdvisory("gatt_control_tx_notify_missing")
-        }
-        val transfer = gatt.getService(LinkConstants.TRANSFER_SERVICE_UUID)
-        if (transfer == null) {
-            logConformanceAdvisory("gatt_transfer_service_missing")
-            return
-        }
-        val expected = listOf(
-            Triple(
-                "transfer_rx_write_without_response",
-                LinkConstants.TRANSFER_RX_UUID,
-                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
-            ),
-            Triple(
-                "transfer_tx_notify",
-                LinkConstants.TRANSFER_TX_UUID,
-                BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-            ),
-            Triple(
-                "transfer_state_read_notify",
-                LinkConstants.TRANSFER_STATE_UUID,
-                BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-            ),
-        )
-        for ((label, uuid, properties) in expected) {
-            val characteristic = transfer.getCharacteristic(uuid)
-            if (!hasGattProperties(characteristic?.properties, properties)) {
-                logConformanceAdvisory("gatt_${label}_missing")
-            }
-        }
-    }
-
     private fun logConformanceAdvisory(code: String, detail: String = "") {
         if (!reportedConformanceAdvisories.add(code)) return
         Log.w(
@@ -738,23 +785,12 @@ class BleLinkTransport(
 
     private fun logGattProfile(gatt: BluetoothGatt) {
         val services = gatt.services.orEmpty()
-        Log.i(LOG_TAG, "attempt=$attemptId gatt_services=${services.size}")
-        services.forEach { service ->
-            Log.i(
-                LOG_TAG,
-                "attempt=$attemptId gatt_service uuid=${service.uuid} " +
-                    "characteristics=${service.characteristics.size}",
-            )
-            service.characteristics.forEach { characteristic ->
-                Log.i(
-                    LOG_TAG,
-                    "attempt=$attemptId gatt_characteristic service=${service.uuid} " +
-                        "uuid=${characteristic.uuid} " +
-                        "properties=0x${characteristic.properties.toString(16)} " +
-                        "descriptors=${characteristic.descriptors.size}",
-                )
-            }
-        }
+        val characteristicCount = services.sumOf { it.characteristics.size }
+        Log.i(
+            LOG_TAG,
+            "attempt=$attemptId gatt_profile_discovered services=${services.size} " +
+                "characteristics=$characteristicCount",
+        )
     }
 
     @SuppressLint("MissingPermission")
@@ -851,6 +887,7 @@ class BleLinkTransport(
             sessionTx = null
             controlRx = null
             controlTx = null
+            controlIndicationsEnabled = false
             negotiatedMtu = LinkConstants.DEFAULT_ATT_MTU
             DisconnectedGeneration(
                 generation,
@@ -1122,7 +1159,6 @@ class BleLinkTransport(
 
     private companion object {
         const val LOG_TAG = "DeviceLink.Ble"
-        const val BINDABLE_FLAG = 0x01
         const val SCAN_TIMEOUT_MS = 15_000L
         const val CONNECT_TIMEOUT_MS = 15_000L
         const val COMMAND_TIMEOUT_MS = 10_000L
@@ -1146,6 +1182,120 @@ internal fun normalizeNegotiatedMtu(value: Int): Int {
 
 internal fun hasGattProperties(actual: Int?, required: Int): Boolean =
     actual != null && actual and required == required
+
+internal data class GattProfileAssessment(
+    val requiredViolation: String?,
+    val advisoryCodes: List<String>,
+)
+
+/**
+ * Separates the characteristics required by the binding flow from the rest of
+ * the frozen v1 profile. Optional-for-binding deviations remain observable,
+ * but cannot prevent a client that only uses the session channel from linking.
+ */
+internal fun assessGattProfile(
+    hasDeviceLinkService: Boolean,
+    linkStateProperties: Int?,
+    sessionRxProperties: Int?,
+    sessionTxProperties: Int?,
+    controlRxProperties: Int?,
+    controlTxProperties: Int?,
+    hasTransferService: Boolean,
+    transferRxProperties: Int?,
+    transferTxProperties: Int?,
+    transferStateProperties: Int?,
+): GattProfileAssessment {
+    val requiredViolation = when {
+        !hasDeviceLinkService -> "Device Link service is unavailable"
+        linkStateProperties == null -> "link state endpoint is unavailable"
+        !hasGattProperties(
+            linkStateProperties,
+            BluetoothGattCharacteristic.PROPERTY_READ,
+        ) -> "link state must be readable"
+        sessionRxProperties == null -> "session RX endpoint is unavailable"
+        !hasGattProperties(
+            sessionRxProperties,
+            BluetoothGattCharacteristic.PROPERTY_WRITE,
+        ) -> "session RX must be writable"
+        sessionTxProperties == null -> "session TX endpoint is unavailable"
+        !hasGattProperties(
+            sessionTxProperties,
+            BluetoothGattCharacteristic.PROPERTY_INDICATE,
+        ) -> "session TX must support indications"
+        else -> null
+    }
+    val advisories = buildList {
+        if (linkStateProperties != null && !hasGattProperties(
+                linkStateProperties,
+                BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            )
+        ) {
+            add("gatt_link_state_notify_missing")
+        }
+        if (controlRxProperties == null) {
+            add("gatt_control_rx_missing")
+        } else if (!hasGattProperties(
+                controlRxProperties,
+                BluetoothGattCharacteristic.PROPERTY_WRITE,
+            )
+        ) {
+            add("gatt_control_rx_write_missing")
+        }
+        if (controlTxProperties == null) {
+            add("gatt_control_tx_missing")
+        } else {
+            if (!hasGattProperties(
+                    controlTxProperties,
+                    BluetoothGattCharacteristic.PROPERTY_INDICATE,
+                )
+            ) {
+                add("gatt_control_tx_indicate_missing")
+            }
+            if (!hasGattProperties(
+                    controlTxProperties,
+                    BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                )
+            ) {
+                add("gatt_control_tx_notify_missing")
+            }
+        }
+        if (!hasTransferService) {
+            add("gatt_transfer_service_missing")
+        } else {
+            if (!hasGattProperties(
+                    transferRxProperties,
+                    BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+                )
+            ) {
+                add("gatt_transfer_rx_write_without_response_missing")
+            }
+            if (!hasGattProperties(
+                    transferTxProperties,
+                    BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                )
+            ) {
+                add("gatt_transfer_tx_notify_missing")
+            }
+            if (!hasGattProperties(
+                    transferStateProperties,
+                    BluetoothGattCharacteristic.PROPERTY_READ or
+                        BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                )
+            ) {
+                add("gatt_transfer_state_read_notify_missing")
+            }
+        }
+    }
+    return GattProfileAssessment(requiredViolation, advisories)
+}
+
+internal fun <T : Any> canPublishGattHandle(
+    expectedGeneration: Long,
+    activeGeneration: Long,
+    activeGatt: T?,
+    returnedGatt: T,
+): Boolean = activeGeneration == expectedGeneration &&
+    (activeGatt == null || activeGatt === returnedGatt)
 
 internal enum class ExchangeTimeout {
     RESPONSE_START,

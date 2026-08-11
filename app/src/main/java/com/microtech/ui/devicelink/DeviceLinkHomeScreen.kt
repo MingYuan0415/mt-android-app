@@ -804,6 +804,10 @@ private fun errorCopy(domain: LinkErrorDomain): ErrorCopy = when (domain) {
         R.string.device_link_error_confirmation_title,
         R.string.device_link_error_confirmation_body,
     )
+    LinkErrorDomain.RECOVERY_PENDING -> ErrorCopy(
+        R.string.device_link_error_recovery_pending_title,
+        R.string.device_link_error_recovery_pending_body,
+    )
     LinkErrorDomain.STORAGE -> ErrorCopy(
         R.string.device_link_error_storage_title,
         R.string.device_link_error_storage_body,

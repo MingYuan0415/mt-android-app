@@ -13,3 +13,8 @@ interface BindingJournalStore {
 
     suspend fun clear()
 }
+
+class BindingJournalCorruptedException(
+    message: String,
+    cause: Throwable? = null,
+) : Exception(message, cause)

@@ -5,18 +5,21 @@ import com.microtech.link.security.Security2Exception
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.security.SecureRandom
 
 class LinkSession(
     private val transport: LinkTransport,
+    private val requestIdSeed: () -> Long = { REQUEST_ID_RANDOM.nextLong() },
 ) : AutoCloseable {
     private val mutex = Mutex()
     private val stateLock = Any()
     private var security: Security2? = null
     private var sessionGeneration = 0L
+    private val requestIds = SessionRequestIds(requestIdSeed)
 
     suspend fun bootstrap(password: ByteArray) = mutex.withLock {
         require(password.isNotEmpty()) { "SRP password must not be empty" }
-        val bootstrapGeneration = replaceSession()
+        val bootstrapGeneration = replaceSession(resetRequestIds = true)
         val candidate = Security2(LinkConstants.SECURITY_USERNAME.toByteArray(Charsets.US_ASCII), password, SECURITY_PATCH_VERSION)
         var previous: ByteArray? = null
         try {
@@ -100,11 +103,26 @@ class LinkSession(
         replaceSession()
     }
 
-    private fun replaceSession(): Long = synchronized(stateLock) {
+    fun nextRequestId(): Long = synchronized(stateLock) {
+        if (security == null) {
+            throw LinkException.InvalidWire("Security 2 session is not established")
+        }
+        val requestId = requestIds.nextOrNull()
+        if (requestId == null) {
+            replaceSession()
+            throw LinkException.Protocol("request id space exhausted; a new session is required")
+        }
+        requestId
+    }
+
+    private fun replaceSession(resetRequestIds: Boolean = false): Long = synchronized(stateLock) {
         sessionGeneration++
         val active = security
         security = null
         active?.close()
+        if (resetRequestIds) {
+            requestIds.reset()
+        }
         sessionGeneration
     }
 
@@ -144,5 +162,27 @@ class LinkSession(
 
     private companion object {
         const val SECURITY_PATCH_VERSION = 1
+        val REQUEST_ID_RANDOM = SecureRandom()
+    }
+}
+
+internal class SessionRequestIds(private val seed: () -> Long) {
+    private var next = 1L
+    private var exhausted = true
+
+    fun reset() {
+        next = seed().takeUnless { it == 0L } ?: 1L
+        exhausted = false
+    }
+
+    fun nextOrNull(): Long? {
+        if (exhausted) return null
+        val value = next
+        if (value == ULong.MAX_VALUE.toLong()) {
+            exhausted = true
+        } else {
+            next = value + 1L
+        }
+        return value
     }
 }

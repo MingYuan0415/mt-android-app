@@ -47,6 +47,10 @@ object LinkConstants {
     val SESSION_TX_UUID: UUID = UUID.fromString("2be85710-beac-402c-83a1-ec5fd2af052a")
     val CONTROL_RX_UUID: UUID = UUID.fromString("81a14662-669d-4772-8e0c-fb3d403d13c8")
     val CONTROL_TX_UUID: UUID = UUID.fromString("11735ac7-1e40-4a9c-b562-b8f64c03883a")
+    val TRANSFER_SERVICE_UUID: UUID = UUID.fromString("2b837278-c4ef-426e-9fa0-4e32880ac31c")
+    val TRANSFER_RX_UUID: UUID = UUID.fromString("f3598d4d-e9ff-471e-97ac-76728628f0a1")
+    val TRANSFER_TX_UUID: UUID = UUID.fromString("a99aa0f1-7dd0-46de-a17d-a619efb2c595")
+    val TRANSFER_STATE_UUID: UUID = UUID.fromString("ec4125f1-16d5-4a02-96ba-b7efb894d49b")
     val CLIENT_CONFIGURATION_UUID: UUID =
         UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 

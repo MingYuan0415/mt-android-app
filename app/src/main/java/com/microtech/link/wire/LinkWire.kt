@@ -9,6 +9,17 @@ import com.microtech.link.contract.v1.PublicLinkState
 import com.microtech.link.contract.v1.Request
 
 object LinkWire {
+    fun parsePublicLinkState(value: ByteArray): PublicLinkState {
+        if (value.size > PUBLIC_LINK_STATE_MAX_BYTES) {
+            throw LinkException.InvalidWire("public link state exceeds 20 bytes")
+        }
+        val state = runCatching { PublicLinkState.parseFrom(value) }.getOrElse {
+            throw LinkException.InvalidWire("malformed public link state", it)
+        }
+        validatePublicLinkState(state)
+        return state
+    }
+
     fun validateEnvelope(envelope: Envelope) {
         if (envelope.protocolMajor != LinkConstants.PROTOCOL_MAJOR) {
             throw LinkException.InvalidWire("unsupported protocol major")
@@ -78,4 +89,5 @@ object LinkWire {
     }
 
     private const val PUBLIC_LINK_STATE_FLAG_MASK = 0x03
+    private const val PUBLIC_LINK_STATE_MAX_BYTES = 20
 }

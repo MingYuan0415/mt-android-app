@@ -74,6 +74,8 @@
     <string name="device_link_error_auth_body">绑定码可能已过期，或设备身份与凭据不匹配。请在设备上生成新的绑定码。</string>
     <string name="device_link_error_confirmation_title">设备确认已超时</string>
     <string name="device_link_error_confirmation_body">设备没有在授权窗口内确认绑定。请重新开启绑定窗口并扫码。</string>
+    <string name="device_link_error_recovery_pending_title">授权结果尚未确认</string>
+    <string name="device_link_error_recovery_pending_body">本地恢复记录已安全保留。请稍后恢复当前记录，不要重新提交上次授权。</string>
     <string name="device_link_error_storage_title">无法保存本地凭据</string>
     <string name="device_link_error_storage_body">设备授权状态无法安全持久化。本地流程已停止。</string>
     <string name="device_link_error_cancelled_title">绑定已取消</string>

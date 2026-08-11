@@ -1,3 +1,80 @@
+import java.io.ByteArrayOutputStream
+import javax.inject.Inject
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.TaskAction
+import org.gradle.process.ExecOperations
+
+abstract class VerifyContractPin @Inject constructor(
+    private val execOperations: ExecOperations,
+) : DefaultTask() {
+    @get:Input
+    abstract val expectedCommit: Property<String>
+
+    @get:Internal
+    abstract val repositoryDirectory: DirectoryProperty
+
+    @get:Internal
+    abstract val contractDirectory: DirectoryProperty
+
+    @get:InputFile
+    abstract val readmeFile: RegularFileProperty
+
+    @TaskAction
+    fun verify() {
+        fun gitOutput(workingDirectory: File, vararg arguments: String): String {
+            val output = ByteArrayOutputStream()
+            execOperations.exec {
+                workingDir(workingDirectory)
+                commandLine("git", *arguments)
+                standardOutput = output
+            }.assertNormalExitValue()
+            return output.toString(Charsets.UTF_8).trim()
+        }
+
+        val expected = expectedCommit.get()
+        val repository = repositoryDirectory.get().asFile
+        val contract = contractDirectory.get().asFile
+        val gitlink = gitOutput(repository, "rev-parse", "HEAD:contracts/provisioning")
+        val checkout = gitOutput(contract, "rev-parse", "HEAD")
+        val contractStatus = gitOutput(
+            contract,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+        )
+        check(gitlink == expected) {
+            "contract gitlink $gitlink does not match expected $expected"
+        }
+        check(checkout == gitlink) {
+            "contract checkout $checkout does not match gitlink $gitlink"
+        }
+        check(contractStatus.isBlank()) {
+            "contract checkout contains unpinned changes:\n$contractStatus"
+        }
+
+        val documentedPins = README_PIN_PATTERN.findAll(readmeFile.get().asFile.readText())
+            .map { it.groupValues[1] }
+            .toList()
+        check(documentedPins == listOf(gitlink)) {
+            "README current contract pin $documentedPins does not exactly match $gitlink"
+        }
+    }
+
+    private companion object {
+        val README_PIN_PATTERN = Regex(
+            """The canonical wire contract is pinned as the `contracts/provisioning` Git\s+""" +
+                """submodule\. The gitlink is authoritative; this revision pins\s+""" +
+                """`([0-9a-f]{40})`\.""",
+        )
+    }
+}
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -16,6 +93,16 @@ val contractProtoDir = rootProject.layout.projectDirectory.dir("contracts/provis
 val generatedContractProtoDir = layout.buildDirectory.dir("generated/source/contractProto/main/java")
 val contractProtoFiles = fileTree(contractProtoDir) { include("microtech/link/v1/*.proto") }
 val generatedContractProto = generatedContractProtoDir.get().asFile.apply { mkdirs() }
+val expectedContractCommit = "2467db1051748d0828f7b3c0763b8ae058d59ef3"
+
+val verifyContractPin = tasks.register<VerifyContractPin>("verifyContractPin") {
+    group = "verification"
+    description = "Verifies the provisioning gitlink, checkout, and documented commit agree."
+    expectedCommit.set(expectedContractCommit)
+    repositoryDirectory.set(rootProject.layout.projectDirectory)
+    contractDirectory.set(rootProject.layout.projectDirectory.dir("contracts/provisioning"))
+    readmeFile.set(rootProject.layout.projectDirectory.file("README.md"))
+}
 
 val generateContractProto = tasks.register<Exec>("generateContractProto") {
     inputs.files(contractProtoFiles)
@@ -93,6 +180,7 @@ android {
 }
 
 tasks.named("preBuild").configure { dependsOn(generateContractProto, generateSecurityProto) }
+tasks.named("check").configure { dependsOn(verifyContractPin) }
 
 dependencies {
     protocCompiler("com.google.protobuf:protoc:${libs.versions.protobuf.get()}:$protocClassifier@exe")

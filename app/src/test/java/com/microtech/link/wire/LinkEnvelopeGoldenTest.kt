@@ -73,9 +73,18 @@ class LinkEnvelopeGoldenTest {
     }
 
     @Test
-    fun decodesTransferControlGoldenWithoutValidatingTransferSemantics() {
-        val envelope = Envelope.parseFrom(fixture("transfer-start-control").hexBytes())
+    fun decodesAndValidatesTransferControlGolden() {
+        val bytes = fixture("transfer-start-control").hexBytes()
+        val envelope = Envelope.parseFrom(bytes)
+        assertEquals(1, envelope.protocolMajor)
+        assertEquals(72623859790382856L, envelope.bootId)
         assertEquals(Envelope.BodyCase.TRANSFER_CONTROL, envelope.bodyCase)
+        assertEquals(1234605616436508552L, envelope.transferControl.transferId)
+        assertTrue(envelope.transferControl.hasStart())
+        assertEquals("TRANSFER_TYPE_TEST_FILE", envelope.transferControl.start.type.name)
+        assertEquals(65_536L, envelope.transferControl.start.totalLength)
+        assertArrayEquals(ByteArray(32) { 0xab.toByte() }, envelope.transferControl.start.sha256.toByteArray())
+        assertArrayEquals(bytes, envelope.toByteArray())
     }
 
     @Test
@@ -93,13 +102,27 @@ class LinkEnvelopeGoldenTest {
 
     @Test
     fun decodesAndValidatesPublicLinkStateGolden() {
-        val state = PublicLinkState.parseFrom(fixture("public-link-state").hexBytes())
+        val bytes = fixture("public-link-state").hexBytes()
+        val state = LinkWire.parsePublicLinkState(bytes)
         assertEquals(1, state.protocolMajor)
         assertEquals(1, state.profileMajor)
         assertEquals(72623859790382856L, state.bootId)
         assertEquals(1, state.stateFlags)
         assertTrue(state.serializedSize <= 20)
         LinkWire.validatePublicLinkState(state)
+    }
+
+    @Test
+    fun validatesPublicLinkStateRawLengthBeforeCanonicalization() {
+        val canonical = fixture("public-link-state").hexBytes()
+        val exactlyTwenty = canonical + byteArrayOf(0x08, 0x01, 0x08, 0x81.toByte(), 0x00)
+        assertEquals(20, exactlyTwenty.size)
+        assertEquals(1, LinkWire.parsePublicLinkState(exactlyTwenty).protocolMajor)
+
+        val oversizedRepeatedField = exactlyTwenty + byteArrayOf(0x08, 0x01)
+        assertThrows(LinkException.InvalidWire::class.java) {
+            LinkWire.parsePublicLinkState(oversizedRepeatedField)
+        }
     }
 
     @Test

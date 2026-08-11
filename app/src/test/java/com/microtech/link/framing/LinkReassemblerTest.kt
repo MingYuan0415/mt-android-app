@@ -91,6 +91,17 @@ class LinkReassemblerTest {
     }
 
     @Test
+    fun fragmentBeforeOldDeadlineRefreshesAtomicIdleCheck() {
+        val reassembler = LinkReassembler(CAPACITY, idleTimeoutMs = 5_000)
+        reassembler.accept(TWO_FRAGMENT_FIRST.hexBytes(), 0)
+        reassembler.accept(TWO_FRAGMENT_FIRST.hexBytes(), 4_999)
+
+        assertFalse(reassembler.checkIdle(5_000))
+        assertTrue(reassembler.isStarted)
+        assertTrue(reassembler.checkIdle(9_999))
+    }
+
+    @Test
     fun lateFragmentCannotSilentlyStartANewMessage() {
         val reassembler = LinkReassembler(CAPACITY, idleTimeoutMs = 5_000)
         reassembler.accept(TWO_FRAGMENT_FIRST.hexBytes(), 0)

@@ -3,6 +3,7 @@ package com.microtech.link
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -25,7 +26,9 @@ class LinkSessionDiagnosticTest {
     @Test
     fun protectedRequestRoundTripsAgainstFakeDevice() = runTest {
         val password = (0x20..0x2f).map { it.toByte() }.toByteArray()
-        val device = FakeDeviceLinkDevice(password) { _, plaintext ->
+        var observedChannel: LinkChannel? = null
+        val device = FakeDeviceLinkDevice(password) { channel, plaintext ->
+            observedChannel = channel
             plaintext
         }
         val transport = FakeLinkTransport(device)
@@ -35,6 +38,80 @@ class LinkSessionDiagnosticTest {
             val payload = "hello".toByteArray()
             val response = session.request(LinkChannel.SESSION, payload)
             check(response.contentEquals(payload)) { "echo mismatch" }
+            assertEquals(LinkChannel.SESSION, observedChannel)
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun indicationFailureClosesProtectedSession() = runTest {
+        val (session, transport) = protectedEchoSession()
+        try {
+            transport.failNextExchange = LinkException.InvalidWire("indication timeout")
+            assertTrue(
+                runCatching { session.request(LinkChannel.SESSION, byteArrayOf(1)) }
+                    .exceptionOrNull() is LinkException.InvalidWire,
+            )
+            assertTrue(
+                runCatching { session.request(LinkChannel.SESSION, byteArrayOf(2)) }
+                    .exceptionOrNull() is LinkException.InvalidWire,
+            )
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun unknownProtectedResponseTypeClosesSession() = runTest {
+        val (session, transport) = protectedEchoSession()
+        try {
+            transport.mutateNextResponse = { response ->
+                response.copyOf().also { it[0] = 0x7f }
+            }
+            assertTrue(
+                runCatching { session.request(LinkChannel.SESSION, byteArrayOf(1)) }
+                    .exceptionOrNull() is LinkException.Protocol,
+            )
+            assertTrue(
+                runCatching { session.request(LinkChannel.SESSION, byteArrayOf(2)) }
+                    .exceptionOrNull() is LinkException.InvalidWire,
+            )
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun requestIdExhaustionClosesSessionBeforeReuse() = runTest {
+        val password = (0x20..0x2f).map { it.toByte() }.toByteArray()
+        val device = FakeDeviceLinkDevice(password) { _, plaintext -> plaintext }
+        val session = LinkSession(FakeLinkTransport(device)) { ULong.MAX_VALUE.toLong() }
+        try {
+            session.bootstrap(password)
+            assertEquals(ULong.MAX_VALUE.toLong(), session.nextRequestId())
+            assertTrue(runCatching { session.nextRequestId() }.exceptionOrNull() is LinkException.Protocol)
+            assertTrue(
+                runCatching { session.request(LinkChannel.SESSION, byteArrayOf(1)) }
+                    .exceptionOrNull() is LinkException.InvalidWire,
+            )
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun eachBootstrapResetsTheRequestIdSeed() = runTest {
+        val password = (0x20..0x2f).map { it.toByte() }.toByteArray()
+        val device = FakeDeviceLinkDevice(password) { _, plaintext -> plaintext }
+        val seeds = mutableListOf(7L, 11L)
+        val session = LinkSession(FakeLinkTransport(device)) { seeds.removeAt(0) }
+        try {
+            session.bootstrap(password)
+            assertEquals(7L, session.nextRequestId())
+
+            session.bootstrap(password)
+            assertEquals(11L, session.nextRequestId())
         } finally {
             session.close()
         }
@@ -98,5 +175,14 @@ class LinkSessionDiagnosticTest {
         } finally {
             client.close()
         }
+    }
+
+    private suspend fun protectedEchoSession(): Pair<LinkSession, FakeLinkTransport> {
+        val password = (0x20..0x2f).map { it.toByte() }.toByteArray()
+        val device = FakeDeviceLinkDevice(password) { _, plaintext -> plaintext }
+        val transport = FakeLinkTransport(device)
+        val session = LinkSession(transport)
+        session.bootstrap(password)
+        return session to transport
     }
 }

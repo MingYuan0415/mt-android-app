@@ -36,7 +36,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 enum class LinkErrorDomain {
@@ -46,9 +46,16 @@ enum class LinkErrorDomain {
     PROTOCOL,
     AUTHENTICATION,
     CONFIRMATION_TIMEOUT,
+    RECOVERY_PENDING,
     STORAGE,
     CANCELLED,
     UNKNOWN,
+}
+
+sealed interface RepositoryInitializationState {
+    data object Loading : RepositoryInitializationState
+    data object Ready : RepositoryInitializationState
+    data object Failed : RepositoryInitializationState
 }
 
 class LinkRepositoryException(
@@ -84,13 +91,14 @@ class DeviceLinkRepository(
     private val mutableState = MutableStateFlow<RepositoryState>(RepositoryState.Idle)
     private val mutableJournal = MutableStateFlow<BindingJournal?>(null)
     private val mutableOperationBusy = MutableStateFlow(false)
-    private val requestIds = AtomicLong(
-        SecureRandom().nextLong().and(Long.MAX_VALUE).coerceAtLeast(1),
-    )
-
+    private val mutableInitialization =
+        MutableStateFlow<RepositoryInitializationState>(RepositoryInitializationState.Loading)
+    private val initializationStarted = AtomicBoolean(false)
     val state: StateFlow<RepositoryState> = mutableState.asStateFlow()
     val journal: StateFlow<BindingJournal?> = mutableJournal.asStateFlow()
     val operationBusy: StateFlow<Boolean> = mutableOperationBusy.asStateFlow()
+    val initialization: StateFlow<RepositoryInitializationState> =
+        mutableInitialization.asStateFlow()
 
     @Volatile
     private var transport: LinkTransport? = null
@@ -108,6 +116,21 @@ class DeviceLinkRepository(
     private val commandLock = Any()
     private var lastSnapshotEventSequence = 0L
     private var lastSnapshotEventSequenceBootId = 0L
+
+    fun initialize() {
+        if (!initializationStarted.compareAndSet(false, true)) return
+        val started = launchOperation(replaceActive = false, nonCancellable = true) {
+            try {
+                mutableJournal.value = loadJournal()
+                mutableInitialization.value = RepositoryInitializationState.Ready
+                mutableState.value = RepositoryState.Idle
+            } catch (error: Throwable) {
+                mutableInitialization.value = RepositoryInitializationState.Failed
+                mutableState.value = RepositoryState.Failed(LinkErrorDomain.STORAGE)
+            }
+        }
+        if (!started) initializationStarted.set(false)
+    }
 
     fun startBinding(qr: LinkQr) {
         val discriminator = qr.discriminatorValue
@@ -128,6 +151,7 @@ class DeviceLinkRepository(
             try {
                 teardownSession()
                 val current = loadJournal()
+                mutableJournal.value = current
                 when (current?.state) {
                     BindingJournalState.PREPARED -> {
                         val cleared = current.clear(clock())
@@ -162,6 +186,7 @@ class DeviceLinkRepository(
             try {
                 teardownSession()
                 val current = loadJournal()
+                mutableJournal.value = current
                 val reconciled = if (current?.state == BindingJournalState.PREPARED) {
                     current.clear(clock()).also { saveJournal(it) }
                 } else {
@@ -169,9 +194,10 @@ class DeviceLinkRepository(
                 }
                 mutableJournal.value = reconciled
                 mutableState.value = when (reconciled?.state) {
-                    BindingJournalState.COMMIT_UNKNOWN,
-                    BindingJournalState.COMMITTED,
-                    -> RepositoryState.Failed(LinkErrorDomain.TRANSPORT)
+                    BindingJournalState.COMMIT_UNKNOWN ->
+                        RepositoryState.Failed(LinkErrorDomain.RECOVERY_PENDING)
+                    BindingJournalState.COMMITTED ->
+                        RepositoryState.Failed(LinkErrorDomain.TRANSPORT)
                     BindingJournalState.RECOVERY_BLOCKED -> RepositoryState.RecoveryBlocked
                     BindingJournalState.PREPARED,
                     BindingJournalState.NONE,
@@ -200,6 +226,7 @@ class DeviceLinkRepository(
         ) {
             try {
                 val current = if (expectedUpdatedAtMillis == null) null else loadJournal()
+                if (expectedUpdatedAtMillis != null) mutableJournal.value = current
                 if (expectedUpdatedAtMillis != null &&
                     current?.updatedAtMillis != expectedUpdatedAtMillis
                 ) {
@@ -208,6 +235,7 @@ class DeviceLinkRepository(
                     teardownSession()
                     clearJournal()
                     mutableJournal.value = null
+                    mutableInitialization.value = RepositoryInitializationState.Ready
                     mutableState.value = RepositoryState.Idle
                 }
             } catch (error: Throwable) {
@@ -248,6 +276,8 @@ class DeviceLinkRepository(
             if (error is kotlinx.coroutines.CancellationException) {
                 if (cleanupError != null) {
                     mutableState.value = RepositoryState.Failed(errorDomain(cleanupError))
+                } else if (mutableJournal.value?.state == BindingJournalState.COMMIT_UNKNOWN) {
+                    mutableState.value = RepositoryState.Failed(LinkErrorDomain.RECOVERY_PENDING)
                 }
                 return
             }
@@ -565,14 +595,14 @@ class DeviceLinkRepository(
                 LinkError.LINK_ERROR_OK -> {
                     if (response.bodyCase != Response.BodyCase.AUTHORIZATION_RESULT) {
                         throw LinkRepositoryException(
-                            LinkErrorDomain.PROTOCOL,
+                            LinkErrorDomain.RECOVERY_PENDING,
                             "commit returned a malformed success",
                         )
                     }
                     val result = response.authorizationResult
                     if (result.state != AuthorizationState.AUTHORIZATION_STATE_AUTHORIZED) {
                         throw LinkRepositoryException(
-                            LinkErrorDomain.PROTOCOL,
+                            LinkErrorDomain.RECOVERY_PENDING,
                             "commit returned an invalid authorization state",
                         )
                     }
@@ -581,19 +611,19 @@ class DeviceLinkRepository(
                         resultCredentialId.none { it != 0.toByte() }
                     ) {
                         throw LinkRepositoryException(
-                            LinkErrorDomain.PROTOCOL,
+                            LinkErrorDomain.RECOVERY_PENDING,
                             "commit returned an invalid credential id",
                         )
                     }
                     if (!resultCredentialId.contentEquals(inFlight.credentialId)) {
                         throw LinkRepositoryException(
-                            LinkErrorDomain.PROTOCOL,
+                            LinkErrorDomain.RECOVERY_PENDING,
                             "commit returned an ambiguous credential id",
                         )
                     }
                     if (result.deviceAuthorizationId.size() <= 0) {
                         throw LinkRepositoryException(
-                            LinkErrorDomain.PROTOCOL,
+                            LinkErrorDomain.RECOVERY_PENDING,
                             "commit returned an invalid authorization id",
                         )
                     }
@@ -622,7 +652,7 @@ class DeviceLinkRepository(
                     )
                 }
                 else -> throw LinkRepositoryException(
-                    LinkErrorDomain.PROTOCOL,
+                    LinkErrorDomain.RECOVERY_PENDING,
                     "commit result is uncertain after ${response.error}",
                 )
             }
@@ -633,16 +663,27 @@ class DeviceLinkRepository(
         activeTransport: LinkTransport,
         inFlight: BindingJournal,
         bootId: Long,
-    ): Response = request(
-        requireNotNull(session),
-        LinkChannel.SESSION,
-        bootId,
-    ) {
-        setAuthorizeCommit(
-            AuthorizeCommitRequest.newBuilder()
-                .setAuthorizationTxnId(inFlight.authorizationTxnId)
-                .setCredentialId(com.google.protobuf.ByteString.copyFrom(inFlight.credentialId)),
-        )
+    ): Response = try {
+        request(
+            requireNotNull(session),
+            LinkChannel.SESSION,
+            bootId,
+        ) {
+            setAuthorizeCommit(
+                AuthorizeCommitRequest.newBuilder()
+                    .setAuthorizationTxnId(inFlight.authorizationTxnId)
+                    .setCredentialId(com.google.protobuf.ByteString.copyFrom(inFlight.credentialId)),
+            )
+        }
+    } catch (error: LinkRepositoryException) {
+        if (error.domain == LinkErrorDomain.PROTOCOL) {
+            throw LinkRepositoryException(
+                LinkErrorDomain.RECOVERY_PENDING,
+                "commit response was malformed; recover before retrying",
+                error,
+            )
+        }
+        throw error
     }
 
     private suspend fun restoreLongTerm() {
@@ -680,27 +721,39 @@ class DeviceLinkRepository(
 
     private suspend fun queryAuthorization(current: BindingJournal): BindingJournal {
         val bootId = current.bootId
-        val response = requestRaw(
-            requireNotNull(session),
-            LinkChannel.SESSION,
-            LinkWire.buildGetAuthorizationRequest(
-                credentialId = current.credentialId,
-                requestId = nextRequestId(),
-                bootId = bootId,
-            ),
-        )
+        val activeSession = requireNotNull(session)
+        val response = try {
+            requestRaw(
+                activeSession,
+                LinkChannel.SESSION,
+                LinkWire.buildGetAuthorizationRequest(
+                    credentialId = current.credentialId,
+                    requestId = activeSession.nextRequestId(),
+                    bootId = bootId,
+                ),
+            )
+        } catch (error: LinkRepositoryException) {
+            if (error.domain == LinkErrorDomain.PROTOCOL) {
+                throw LinkRepositoryException(
+                    LinkErrorDomain.RECOVERY_PENDING,
+                    "authorization recovery response was malformed; retry later",
+                    error,
+                )
+            }
+            throw error
+        }
         return when (response.error) {
             LinkError.LINK_ERROR_OK -> {
                 if (response.bodyCase != Response.BodyCase.AUTHORIZATION_RESULT) {
                     throw LinkRepositoryException(
-                        LinkErrorDomain.PROTOCOL,
+                        LinkErrorDomain.RECOVERY_PENDING,
                         "authorization recovery returned a malformed success",
                     )
                 }
                 val result = response.authorizationResult
                 if (result.state != AuthorizationState.AUTHORIZATION_STATE_AUTHORIZED) {
                     throw LinkRepositoryException(
-                        LinkErrorDomain.PROTOCOL,
+                        LinkErrorDomain.RECOVERY_PENDING,
                         "authorization recovery returned an invalid state",
                     )
                 }
@@ -709,7 +762,7 @@ class DeviceLinkRepository(
                     resultCredentialId.none { it != 0.toByte() }
                 ) {
                     throw LinkRepositoryException(
-                        LinkErrorDomain.PROTOCOL,
+                        LinkErrorDomain.RECOVERY_PENDING,
                         "authorization recovery returned an invalid credential id",
                     )
                 }
@@ -718,7 +771,7 @@ class DeviceLinkRepository(
                 } else {
                     if (result.deviceAuthorizationId.size() == 0) {
                         throw LinkRepositoryException(
-                            LinkErrorDomain.PROTOCOL,
+                            LinkErrorDomain.RECOVERY_PENDING,
                             "authorization recovery returned an invalid authorization id",
                         )
                     }
@@ -727,11 +780,11 @@ class DeviceLinkRepository(
             }
             LinkError.LINK_ERROR_NOT_FOUND -> current.markAborted(clock())
             LinkError.LINK_ERROR_UNAVAILABLE -> throw LinkRepositoryException(
-                LinkErrorDomain.PROTOCOL,
+                LinkErrorDomain.RECOVERY_PENDING,
                 "authorization recovery is temporarily unavailable; retry later",
             )
             else -> throw LinkRepositoryException(
-                LinkErrorDomain.PROTOCOL,
+                LinkErrorDomain.RECOVERY_PENDING,
                 "authorization recovery failed with ${response.error}",
             )
         }
@@ -821,7 +874,10 @@ class DeviceLinkRepository(
         bootId: Long,
         configure: Request.Builder.() -> Unit,
     ): Response {
-        val request = Request.newBuilder().setRequestId(nextRequestId()).apply(configure).build()
+        val request = Request.newBuilder()
+            .setRequestId(activeSession.nextRequestId())
+            .apply(configure)
+            .build()
         return requestRaw(activeSession, channel, LinkWire.buildEnvelope(request, bootId))
     }
 
@@ -876,12 +932,23 @@ class DeviceLinkRepository(
     private suspend fun handleFailure(error: Throwable) {
         teardownSession()
         val journal = runCatching { loadJournal() }.getOrElse {
-            mutableJournal.value = null
             mutableState.value = RepositoryState.Failed(LinkErrorDomain.STORAGE)
             return
         }
         mutableJournal.value = journal
-        mutableState.value = RepositoryState.Failed(errorDomain(error))
+        val domain = errorDomain(error)
+        val recoveryDomain = if (journal?.state == BindingJournalState.COMMIT_UNKNOWN &&
+            domain in setOf(
+                LinkErrorDomain.TRANSPORT,
+                LinkErrorDomain.UNKNOWN,
+                LinkErrorDomain.RECOVERY_PENDING,
+            )
+        ) {
+            LinkErrorDomain.RECOVERY_PENDING
+        } else {
+            domain
+        }
+        mutableState.value = RepositoryState.Failed(recoveryDomain)
     }
 
     private suspend fun clearPreparedJournal() {
@@ -963,7 +1030,12 @@ class DeviceLinkRepository(
             connectionOwnerJob = null
             val shouldFail = mutableState.value !is RepositoryState.Idle
             if (shouldFail) {
-                mutableState.value = RepositoryState.Failed(LinkErrorDomain.TRANSPORT)
+                val domain = if (mutableJournal.value?.state == BindingJournalState.COMMIT_UNKNOWN) {
+                    LinkErrorDomain.RECOVERY_PENDING
+                } else {
+                    LinkErrorDomain.TRANSPORT
+                }
+                mutableState.value = RepositoryState.Failed(domain)
             }
             RemoteDisconnectCleanup(
                 oldJob,
@@ -1050,10 +1122,4 @@ class DeviceLinkRepository(
         const val RECOVERY_RETRY_DELAY_MS = 500L
     }
 
-    private fun nextRequestId(): Long {
-        val value = requestIds.getAndUpdate { current ->
-            if (current == Long.MAX_VALUE) 1 else current + 1
-        }
-        return if (value == 0L) 1 else value
-    }
 }

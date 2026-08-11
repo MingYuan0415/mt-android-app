@@ -7,7 +7,8 @@ raw byte credentials, local confirmation, durable binding journal, and
 recovery through `GetAuthorization`.
 
 The canonical wire contract is pinned as the `contracts/provisioning` Git
-submodule (commit `4da86fd`). Generated Java lite protobuf classes are build
+submodule. The gitlink is authoritative; this revision pins
+`2467db1051748d0828f7b3c0763b8ae058d59ef3`. Generated Java lite protobuf classes are build
 output and are never committed. The Security 2 client is a minimal Apache-2.0
 fork of Espressif `esp-idf-provisioning-android` (`Security2`, `srp6a`) with
 `byte[]` credentials and best-effort zeroization of retained mutable buffers;
@@ -21,7 +22,7 @@ shared contract keeps provisioning v1 schemas as historical artifacts.
 Use Android Studio's bundled JDK and an installed Android SDK, then run:
 
 ```powershell
-.\gradlew.bat testDebugUnitTest lintDebug assembleDebug
+.\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest verifyContractPin
 ```
 
 Initialize the contract after cloning with:
@@ -31,3 +32,5 @@ git submodule update --init --recursive
 ```
 
 No firmware source is owned or modified by this repository.
+Real-device interoperability remains pending; see
+[`DEVICE_LINK_HARDWARE_VALIDATION.md`](DEVICE_LINK_HARDWARE_VALIDATION.md).

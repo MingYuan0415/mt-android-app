@@ -33,6 +33,7 @@ import com.microtech.link.LinkTransport
 import com.microtech.link.LinkTransportEvent
 import com.microtech.link.LinkTransportInfo
 import com.microtech.link.contract.v1.PublicLinkState
+import com.microtech.link.discovery.LinkAdParser
 import com.microtech.link.discovery.LinkServiceDataParser
 import com.microtech.link.framing.LinkFragmenter
 import com.microtech.link.framing.LinkReassembler
@@ -43,6 +44,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -77,6 +79,7 @@ class BleLinkTransport(
     private var activeConnectionGeneration = 0L
     private var attemptId = 0L
     private val rejectedCandidates = ConcurrentHashMap.newKeySet<String>()
+    private val reportedConformanceAdvisories = ConcurrentHashMap.newKeySet<String>()
     private var negotiatedMtu = LinkConstants.DEFAULT_ATT_MTU
 
     private var linkStateCharacteristic: BluetoothGattCharacteristic? = null
@@ -99,12 +102,14 @@ class BleLinkTransport(
     private var exchangeToken = 0L
     private var responseStartDeadlineMillis = 0L
     private var idleJob: Job? = null
+    private val deadlineUpdates = Channel<Unit>(Channel.CONFLATED)
 
     override suspend fun connect(): LinkTransportInfo = lifecycleMutex.withLock {
         runCatching {
             requireBluetoothPermissions()
             disconnectInternal(emitEvent = false)
             attemptId = NEXT_ATTEMPT_ID.incrementAndGet()
+            reportedConformanceAdvisories.clear()
             val adapter = bluetoothManager.adapter
                 ?: throw LinkException.InvalidWire("Bluetooth is not supported")
             if (!adapter.isEnabled) throw LinkException.InvalidWire("Bluetooth is disabled")
@@ -144,13 +149,7 @@ class BleLinkTransport(
                 ?: throw LinkException.InvalidWire("link state endpoint is unavailable")
             val value = read(connection, characteristic)
             try {
-                val state = runCatching {
-                    PublicLinkState.parseFrom(value)
-                }.getOrElse {
-                    throw LinkException.InvalidWire("malformed public link state", it)
-                }
-                LinkWire.validatePublicLinkState(state)
-                state
+                LinkWire.parsePublicLinkState(value)
             } finally {
                 value.fill(0)
             }
@@ -176,6 +175,7 @@ class BleLinkTransport(
             val deferred = CompletableDeferred<ByteArray>()
             val token = NEXT_EXCHANGE_TOKEN.incrementAndGet()
             val connection = activeConnection()
+            while (deadlineUpdates.tryReceive().isSuccess) Unit
             val exchangeGatt = synchronized(exchangeStateLock) {
                 exchangeToken = token
                 exchangeDeferred = deferred
@@ -251,22 +251,31 @@ class BleLinkTransport(
                 ?: return
             val remaining = deadline - SystemClock.elapsedRealtime()
             if (remaining <= 0L) {
-                synchronized(exchangeStateLock) {
-                    if (exchangeToken == token && exchangeDeferred === active.deferred) {
-                        active.deferred.completeExceptionally(
-                            LinkException.InvalidWire(
-                                if (reassembler.isStarted) {
-                                    "reassembly idle timeout"
-                                } else {
-                                    "response start timed out"
-                                },
-                            ),
-                        )
+                val timedOut = synchronized(exchangeStateLock) {
+                    if (exchangeToken != token || exchangeDeferred !== active.deferred ||
+                        active.deferred.isCompleted
+                    ) {
+                        return
                     }
+                    val now = SystemClock.elapsedRealtime()
+                    val timeout = when (currentExchangeTimeout(
+                        reassembler = reassembler,
+                        responseStartDeadlineMillis = responseStartDeadlineMillis,
+                        nowMillis = now,
+                    )) {
+                        ExchangeTimeout.REASSEMBLY_IDLE -> "reassembly idle timeout"
+                        ExchangeTimeout.RESPONSE_START -> "response start timed out"
+                        null -> null
+                    }
+                    if (timeout != null) {
+                        active.deferred.completeExceptionally(LinkException.InvalidWire(timeout))
+                    }
+                    timeout != null
                 }
-                return
+                if (timedOut) return
+                continue
             }
-            delay(remaining)
+            withTimeoutOrNull(remaining) { deadlineUpdates.receive() }
         }
     }
 
@@ -435,6 +444,7 @@ class BleLinkTransport(
                             Log.d(LOG_TAG, "attempt=$attemptId callback=$callbackCount reject=no_record")
                             return
                         }
+                        logAdvertisementConformance(record)
                         val serviceData = record.getServiceData(SERVICE_PARCEL_UUID)
                         Log.d(
                             LOG_TAG,
@@ -587,7 +597,7 @@ class BleLinkTransport(
             },
         )) {
             is GattOperationResult.Mtu -> if (result.successful) {
-                result.value
+                normalizeNegotiatedMtu(result.value)
             } else {
                 LinkConstants.DEFAULT_ATT_MTU
             }
@@ -652,6 +662,78 @@ class BleLinkTransport(
         if (controlTx!!.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE == 0) {
             throw LinkException.GattProfile("control TX must support indications")
         }
+        logGattConformanceAdvisories(gatt)
+    }
+
+    private fun logAdvertisementConformance(record: android.bluetooth.le.ScanRecord) {
+        if (runCatching { LinkAdParser.parse(record.bytes) }.isFailure) {
+            logConformanceAdvisory("advertisement_structure")
+        }
+        if (record.advertiseFlags != EXPECTED_ADVERTISE_FLAGS) {
+            logConformanceAdvisory(
+                code = "advertisement_flags",
+                detail = "expected=$EXPECTED_ADVERTISE_FLAGS actual=${record.advertiseFlags}",
+            )
+        }
+        if (record.deviceName != LinkConstants.SHORT_NAME) {
+            logConformanceAdvisory(
+                code = "advertisement_short_name",
+                detail = "expected=${LinkConstants.SHORT_NAME} present=${record.deviceName != null}",
+            )
+        }
+    }
+
+    private fun logGattConformanceAdvisories(gatt: BluetoothGatt) {
+        if (!hasGattProperties(
+                linkStateCharacteristic?.properties,
+                BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            )
+        ) {
+            logConformanceAdvisory("gatt_link_state_notify_missing")
+        }
+        if (!hasGattProperties(
+                controlTx?.properties,
+                BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            )
+        ) {
+            logConformanceAdvisory("gatt_control_tx_notify_missing")
+        }
+        val transfer = gatt.getService(LinkConstants.TRANSFER_SERVICE_UUID)
+        if (transfer == null) {
+            logConformanceAdvisory("gatt_transfer_service_missing")
+            return
+        }
+        val expected = listOf(
+            Triple(
+                "transfer_rx_write_without_response",
+                LinkConstants.TRANSFER_RX_UUID,
+                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+            ),
+            Triple(
+                "transfer_tx_notify",
+                LinkConstants.TRANSFER_TX_UUID,
+                BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            ),
+            Triple(
+                "transfer_state_read_notify",
+                LinkConstants.TRANSFER_STATE_UUID,
+                BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+            ),
+        )
+        for ((label, uuid, properties) in expected) {
+            val characteristic = transfer.getCharacteristic(uuid)
+            if (!hasGattProperties(characteristic?.properties, properties)) {
+                logConformanceAdvisory("gatt_${label}_missing")
+            }
+        }
+    }
+
+    private fun logConformanceAdvisory(code: String, detail: String = "") {
+        if (!reportedConformanceAdvisories.add(code)) return
+        Log.w(
+            LOG_TAG,
+            "attempt=$attemptId conformance_advisory=$code${detail.takeIf(String::isNotEmpty)?.let { " $it" } ?: ""}",
+        )
     }
 
     private fun logGattProfile(gatt: BluetoothGatt) {
@@ -960,6 +1042,7 @@ class BleLinkTransport(
                 val channel = responseChannelFor(characteristic, sessionTx, controlTx) ?: return
                 val activeChannel = exchangeChannel
                 val deferred = exchangeDeferred ?: return
+                if (deferred.isCompleted) return
                 if (activeChannel != channel) {
                     /* Wrong-channel indication with a live exchange is a
                      * protocol violation: fail the exchange so the caller
@@ -988,8 +1071,7 @@ class BleLinkTransport(
                 if (result is LinkReassembly.Complete) {
                     deferred.complete(result.message)
                 } else {
-                    idleJob?.cancel()
-                    idleJob = transportScope.launch { monitorReassemblyIdle(token) }
+                    deadlineUpdates.trySend(Unit)
                 }
             }
         }
@@ -1046,12 +1128,39 @@ class BleLinkTransport(
         const val COMMAND_TIMEOUT_MS = 10_000L
         const val BOND_TIMEOUT_MS = 15_000L
         const val RESPONSE_START_TIMEOUT_MS = 15_000L
+        const val EXPECTED_ADVERTISE_FLAGS = 0x06
         val SERVICE_PARCEL_UUID = ParcelUuid(LinkConstants.SERVICE_UUID)
         val NEXT_ATTEMPT_ID = AtomicLong(0)
         val NEXT_CONNECTION_GENERATION = AtomicLong(0)
         val NEXT_EXCHANGE_TOKEN = AtomicLong(0)
         val NEXT_FRAME_ID = AtomicLong(1)
     }
+}
+
+internal fun normalizeNegotiatedMtu(value: Int): Int {
+    if (value < LinkConstants.DEFAULT_ATT_MTU) {
+        throw LinkException.GattProfile("negotiated ATT MTU is below 23")
+    }
+    return value.coerceAtMost(LinkConstants.PREFERRED_ATT_MTU)
+}
+
+internal fun hasGattProperties(actual: Int?, required: Int): Boolean =
+    actual != null && actual and required == required
+
+internal enum class ExchangeTimeout {
+    RESPONSE_START,
+    REASSEMBLY_IDLE,
+}
+
+internal fun currentExchangeTimeout(
+    reassembler: LinkReassembler,
+    responseStartDeadlineMillis: Long,
+    nowMillis: Long,
+): ExchangeTimeout? = when {
+    reassembler.checkIdle(nowMillis) -> ExchangeTimeout.REASSEMBLY_IDLE
+    !reassembler.isStarted && responseStartDeadlineMillis > 0L &&
+        nowMillis >= responseStartDeadlineMillis -> ExchangeTimeout.RESPONSE_START
+    else -> null
 }
 
 internal fun <T : Any> responseChannelFor(

@@ -5,15 +5,16 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.microtech.DeviceLinkApplication
 import com.microtech.link.DeviceLinkRepository
+import com.microtech.link.LinkErrorDomain
+import com.microtech.link.RepositoryInitializationState
 import com.microtech.link.RepositoryState
 import com.microtech.link.qr.LinkQr
 import com.microtech.link.storage.BindingJournal
 import com.microtech.link.storage.BindingJournalState
-import com.microtech.link.storage.BindingJournalStore
-import com.microtech.link.storage.DataStoreBindingJournalStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 enum class DeviceLinkRoute {
@@ -30,34 +31,30 @@ data class DeviceLinkUiState(
     val operationBusy: Boolean = false,
 )
 
-private data class InitializationState(
-    val complete: Boolean = false,
-    val journal: BindingJournal? = null,
-    val failed: Boolean = false,
-)
+private data class HostAvailability(val ready: Boolean = false, val generation: Long = 0L)
+
+private data class AutomaticRecoveryKey(val journalUpdatedAtMillis: Long, val hostGeneration: Long)
 
 class DeviceLinkViewModel(
     private val repository: DeviceLinkRepository,
-    private val journalStore: BindingJournalStore,
 ) : ViewModel() {
     private val mutableRoute = MutableStateFlow(DeviceLinkRoute.HOME)
-    private val initialization = MutableStateFlow(InitializationState())
-    private var hostReady = false
-    private var automaticRecoveryJournalVersion: Long? = null
+    private val hostAvailability = MutableStateFlow(HostAvailability())
+    private var lastAutomaticRecovery: AutomaticRecoveryKey? = null
 
     val state: Flow<DeviceLinkUiState> = combine(
         mutableRoute,
         repository.state,
         repository.journal,
-        initialization,
+        repository.initialization,
         repository.operationBusy,
-    ) { route, repositoryState, repositoryJournal, initial, operationBusy ->
+    ) { route, repositoryState, repositoryJournal, initialization, operationBusy ->
         DeviceLinkUiState(
             route = route,
-            journal = repositoryJournal ?: initial.journal,
+            journal = repositoryJournal,
             repositoryState = repositoryState,
-            initializing = !initial.complete,
-            initializationFailed = initial.failed,
+            initializing = initialization == RepositoryInitializationState.Loading,
+            initializationFailed = initialization == RepositoryInitializationState.Failed,
             operationBusy = operationBusy,
         )
     }
@@ -70,34 +67,42 @@ class DeviceLinkViewModel(
 
     init {
         viewModelScope.launch {
-            val journal = runCatching { journalStore.load() }
-                .onFailure {
-                    initialization.value = InitializationState(complete = true, failed = true)
+            combine(
+                hostAvailability,
+                repository.initialization,
+                repository.journal,
+                repository.state,
+                repository.operationBusy,
+                ::automaticRecoveryKey,
+            ).distinctUntilChanged().collect { key ->
+                if (key != null && key != lastAutomaticRecovery) {
+                    lastAutomaticRecovery = key
+                    repository.recover()
                 }
-                .getOrNull()
-            if (initialization.value.failed) return@launch
-            initialization.value = InitializationState(complete = true, journal = journal)
-            maybeStartAutomaticRecovery()
+            }
         }
     }
 
     fun onHostStateChanged(state: DeviceLinkHostState) {
         val ready = state.bluetoothPermissionGranted && state.bluetoothEnabled
-        val wasReady = hostReady
-        hostReady = ready
+        val previous = hostAvailability.value
+        hostAvailability.value = HostAvailability(
+            ready = ready,
+            generation = if (ready && !previous.ready) previous.generation + 1L else previous.generation,
+        )
+        val wasReady = previous.ready
         if (!ready && (wasReady || repository.operationBusy.value ||
                 repository.state.value is RepositoryState.Ready)
         ) {
             repository.disconnectForHostLoss()
-        } else if (ready) {
-            maybeStartAutomaticRecovery()
         }
     }
 
     fun showScanner() {
-        val initial = initialization.value
-        val journal = repository.journal.value ?: initial.journal
-        if (!hostReady || !initial.complete || initial.failed || repository.operationBusy.value ||
+        val initialization = repository.initialization.value
+        val journal = repository.journal.value
+        if (!hostAvailability.value.ready || initialization != RepositoryInitializationState.Ready ||
+            repository.operationBusy.value ||
             (journal != null && journal.state != BindingJournalState.NONE) ||
             repository.state.value !is RepositoryState.Idle &&
             repository.state.value !is RepositoryState.Failed ||
@@ -115,7 +120,9 @@ class DeviceLinkViewModel(
     }
 
     fun onQrDetected(qr: LinkQr) {
-        if (hostReady && mutableRoute.compareAndSet(DeviceLinkRoute.SCANNER, DeviceLinkRoute.HOME)) {
+        if (hostAvailability.value.ready &&
+            mutableRoute.compareAndSet(DeviceLinkRoute.SCANNER, DeviceLinkRoute.HOME)
+        ) {
             repository.startBinding(qr)
         } else {
             qr.close()
@@ -123,39 +130,50 @@ class DeviceLinkViewModel(
     }
 
     fun recover() {
-        val journal = repository.journal.value ?: initialization.value.journal
-        if (hostReady || journal?.state == BindingJournalState.PREPARED) repository.recover()
+        val journal = repository.journal.value
+        if (hostAvailability.value.ready || journal?.state == BindingJournalState.PREPARED) {
+            lastAutomaticRecovery = journal?.let {
+                AutomaticRecoveryKey(it.updatedAtMillis, hostAvailability.value.generation)
+            }
+            repository.recover()
+        }
     }
 
     fun refresh() {
-        if (hostReady) repository.refreshSnapshot()
+        if (hostAvailability.value.ready) repository.refreshSnapshot()
     }
 
     fun cancelBinding() {
-        if (initialization.value.journal?.state == BindingJournalState.PREPARED) {
-            initialization.value = initialization.value.copy(journal = null)
-        }
         repository.cancelBinding()
     }
 
     fun clearBinding(expectedUpdatedAtMillis: Long?) {
-        initialization.value = InitializationState(complete = true)
-        automaticRecoveryJournalVersion = null
+        lastAutomaticRecovery = null
         repository.clearLocalBinding(expectedUpdatedAtMillis)
     }
 
-    private fun maybeStartAutomaticRecovery() {
-        val initial = initialization.value
-        val journal = repository.journal.value ?: initial.journal
-        if (!hostReady || !initial.complete || initial.failed ||
-            repository.operationBusy.value || repository.state.value != RepositoryState.Idle ||
-            journal == null || journal.state == BindingJournalState.NONE ||
-            automaticRecoveryJournalVersion == journal.updatedAtMillis
+    private fun automaticRecoveryKey(
+        host: HostAvailability,
+        initialization: RepositoryInitializationState,
+        journal: BindingJournal?,
+        state: RepositoryState,
+        operationBusy: Boolean,
+    ): AutomaticRecoveryKey? {
+        val recoverableState = state == RepositoryState.Idle ||
+            state is RepositoryState.Failed && state.domain in setOf(
+                LinkErrorDomain.TRANSPORT,
+                LinkErrorDomain.RECOVERY_PENDING,
+            )
+        if (!host.ready || initialization != RepositoryInitializationState.Ready || operationBusy ||
+            !recoverableState || journal == null || journal.state !in setOf(
+                BindingJournalState.PREPARED,
+                BindingJournalState.COMMIT_UNKNOWN,
+                BindingJournalState.COMMITTED,
+            )
         ) {
-            return
+            return null
         }
-        automaticRecoveryJournalVersion = journal.updatedAtMillis
-        repository.recover()
+        return AutomaticRecoveryKey(journal.updatedAtMillis, host.generation)
     }
 
     class Factory(
@@ -166,7 +184,6 @@ class DeviceLinkViewModel(
             require(modelClass.isAssignableFrom(DeviceLinkViewModel::class.java))
             return DeviceLinkViewModel(
                 repository = application.deviceLinkRepository,
-                journalStore = DataStoreBindingJournalStore(application),
             ) as T
         }
     }

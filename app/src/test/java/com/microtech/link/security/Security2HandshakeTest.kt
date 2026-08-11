@@ -84,6 +84,56 @@ class Security2HandshakeTest {
     }
 
     @Test
+    fun shortCiphertextClosesAuthenticatedSession() {
+        val salt = ByteArray(16) { (0x10 + it).toByte() }
+        val password = ByteArray(16) { (0x20 + it).toByte() }
+        val device = FakeDevice(config, salt, username, password)
+        val client = Security2(username, password, 1)
+        try {
+            runHandshake(client, device, salt)
+
+            val error = assertThrows(Security2Exception::class.java) {
+                client.decrypt(ByteArray(8))
+            }
+
+            assertEquals(Security2Exception.Kind.PROTOCOL, error.kind)
+            assertEquals(true, secretField(client, "closed"))
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun failedAuthenticationTagClosesAuthenticatedSession() {
+        val salt = ByteArray(16) { (0x10 + it).toByte() }
+        val password = ByteArray(16) { (0x20 + it).toByte() }
+        val device = FakeDevice(config, salt, username, password)
+        val client = Security2(username, password, 1)
+        try {
+            runHandshake(client, device, salt)
+            val sessionKey = secretField(client, "key") as ByteArray
+            val sessionNonce = secretField(client, "deviceNonce") as ByteArray
+            val counter = be32(sessionNonce, 8).toLong() and 0xffff_ffffL
+            val ciphertext = deviceResponse(
+                sessionKey,
+                sessionNonce,
+                counter,
+                "response".toByteArray(),
+            )
+            ciphertext[ciphertext.lastIndex] = (ciphertext.last().toInt() xor 1).toByte()
+
+            val error = assertThrows(Security2Exception::class.java) {
+                client.decrypt(ciphertext)
+            }
+
+            assertEquals(Security2Exception.Kind.PROTOCOL, error.kind)
+            assertEquals(true, secretField(client, "closed"))
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
     fun closeZeroizesEveryRetainedSecret() {
         val salt = ByteArray(16) { (0x10 + it).toByte() }
         val device = FakeDevice(config, salt, username, ByteArray(16) { (0x20 + it).toByte() })

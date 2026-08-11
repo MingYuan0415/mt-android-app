@@ -74,6 +74,19 @@ class DeviceLinkHomeScreenTest {
     }
 
     @Test
+    fun ambiguousResultUsesRecoveryPendingCopy() {
+        show(
+            DeviceLinkUiState(
+                journal = commitUnknownJournal(),
+                repositoryState = RepositoryState.Failed(LinkErrorDomain.RECOVERY_PENDING),
+            ),
+        )
+
+        composeRule.onNodeWithText("授权结果尚未确认").assertIsDisplayed()
+        composeRule.onNodeWithText("恢复并确认").assertIsDisplayed()
+    }
+
+    @Test
     fun pendingUnknownCommitOffersConfirmedLocalClear() {
         show(DeviceLinkUiState(journal = commitUnknownJournal()))
 

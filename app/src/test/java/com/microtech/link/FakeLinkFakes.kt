@@ -23,6 +23,13 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
+data class ObservedLinkRequest(
+    val channel: LinkChannel,
+    val requestId: Long,
+    val bodyCase: Request.BodyCase,
+    val flagsValues: List<Int>,
+)
+
 class FakeLinkDeviceProtocol(
     var confirmationsRequired: Int = 0,
     var failCommitOnce: Throwable? = null,
@@ -45,10 +52,17 @@ class FakeLinkDeviceProtocol(
     var committed = false
     var commitRequestCount = 0
     var onCommitSuccess: (() -> Unit)? = null
+    val observedRequests = mutableListOf<ObservedLinkRequest>()
 
     fun handle(channel: LinkChannel, plaintext: ByteArray): ByteArray {
         val envelope = Envelope.parseFrom(plaintext)
         LinkWire.validateEnvelope(envelope)
+        observedRequests += ObservedLinkRequest(
+            channel = channel,
+            requestId = envelope.request.requestId,
+            bodyCase = envelope.request.bodyCase,
+            flagsValues = envelope.flagsValueList.toList(),
+        )
         if (malformedEnvelopeResponseOnce) {
             malformedEnvelopeResponseOnce = false
             return byteArrayOf(0x80.toByte())
@@ -235,11 +249,15 @@ class FakeLinkTransport(
         kotlinx.coroutines.flow.MutableSharedFlow<LinkTransportEvent>(extraBufferCapacity = 8)
     override val events = mutableEvents
     var failNextExchange: Throwable? = null
+    var mutateNextResponse: ((ByteArray) -> ByteArray)? = null
     var connectCount = 0
     var disconnectCount = 0
     var connectFailure: Throwable? = null
     var connectAfterRejectFailure: Throwable? = null
     var connectGate: CompletableDeferred<Unit>? = null
+    var exchangeResponseGate: CompletableDeferred<Unit>? = null
+    var publicProtocolMajor = 1
+    var publicProfileMajor = 1
     var ignoreConnectCancellation = false
     private var candidateRejected = false
 
@@ -262,8 +280,8 @@ class FakeLinkTransport(
 
     override suspend fun readPublicState(): com.microtech.link.contract.v1.PublicLinkState =
         com.microtech.link.contract.v1.PublicLinkState.newBuilder()
-            .setProtocolMajor(1)
-            .setProfileMajor(1)
+            .setProtocolMajor(publicProtocolMajor)
+            .setProfileMajor(publicProfileMajor)
             .setBootId(bootId)
             .setStateFlags(if (bindable) 1 else 0)
             .build()
@@ -273,7 +291,13 @@ class FakeLinkTransport(
             failNextExchange = null
             throw it
         }
-        return device.exchange(channel, wire)
+        val response = device.exchange(channel, wire)
+        val responseGate = exchangeResponseGate
+        exchangeResponseGate = null
+        responseGate?.await()
+        val mutation = mutateNextResponse
+        mutateNextResponse = null
+        return mutation?.invoke(response) ?: response
     }
 
     override fun disconnect() {
@@ -311,8 +335,10 @@ class FakeJournalStore : BindingJournalStore {
     var loadFailure: Throwable? = null
     var saveFailure: Throwable? = null
     var clearFailure: Throwable? = null
+    var loadGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
 
     override suspend fun load(): com.microtech.link.storage.BindingJournal? {
+        loadGate?.await()
         loadFailure?.let { throw it }
         return journal?.copyOf()
     }

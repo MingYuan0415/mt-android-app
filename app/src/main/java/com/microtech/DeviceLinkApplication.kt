@@ -12,10 +12,12 @@ class DeviceLinkApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        val journalStore = DataStoreBindingJournalStore(this)
         deviceLinkRepository = DeviceLinkRepository(
             transportFactory = { discriminator -> BleLinkTransport(this, discriminator) },
             vault = KeystoreCredentialVault(),
-            journalStore = DataStoreBindingJournalStore(this),
+            journalStore = journalStore,
         )
+        deviceLinkRepository.initialize()
     }
 }

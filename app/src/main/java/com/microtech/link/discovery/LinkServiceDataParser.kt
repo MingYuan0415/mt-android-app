@@ -14,31 +14,29 @@ object LinkServiceDataParser {
     }
 
     internal fun parseValidated(data: ByteArray, shortName: String? = null): LinkAdvertisement {
-        require(data.size == LinkConstants.SERVICE_DATA_PAYLOAD_BYTES) {
-            "service data payload must carry five bytes"
+        require(data.size == LinkConstants.SERVICE_DATA_BYTES) {
+            "service data must carry five bytes"
         }
         val advertisingVersion = data[0].toInt() and 0xff
         require(advertisingVersion == LinkConstants.ADVERTISING_VERSION) {
             "unsupported advertising version"
         }
-        val flags = data[1].toInt() and 0xff
-        require(flags and LinkConstants.PUBLIC_LINK_FLAG_BINDABLE.inv() == 0) {
-            "unknown advertising flag bits"
+        val mode = data[1].toInt() and 0xff
+        require(
+            mode == LinkConstants.SERVICE_DATA_FLAG_PUBLIC_DISCOVERY ||
+                mode == LinkConstants.SERVICE_DATA_FLAG_BINDABLE,
+        ) {
+            "unknown service data mode"
         }
-        val bindable = flags and LinkConstants.PUBLIC_LINK_FLAG_BINDABLE != 0
-        val discriminator = (data[2].toInt() and 0xff) or
+        val identifier = (data[2].toInt() and 0xff) or
             ((data[3].toInt() and 0xff) shl 8) or
             ((data[4].toInt() and 0xff) shl 16)
-        if (bindable) {
-            require(discriminator != 0) { "bindable advertisement needs a nonzero discriminator" }
-        } else {
-            require(discriminator == 0) { "non-bindable advertisement must carry no discriminator" }
-        }
+        require(identifier != 0) { "advertisement identifier must be nonzero" }
         return LinkAdvertisement(
             serviceUuid = LinkConstants.SERVICE_UUID,
             advertisingVersion = advertisingVersion,
-            bindable = bindable,
-            discriminator = discriminator,
+            mode = mode,
+            identifier = identifier,
             shortName = shortName,
         )
     }

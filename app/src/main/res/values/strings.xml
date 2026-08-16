@@ -19,6 +19,7 @@
     <string name="device_link_unbound_title">尚未绑定设备</string>
     <string name="device_link_unbound_body">当前 App 没有可用于访问设备的长期授权凭据。</string>
     <string name="device_link_scan_action">扫描绑定码</string>
+    <string name="device_link_public_discovery_action">绑定附近设备</string>
     <string name="device_link_local_security">本地凭据保护</string>
     <string name="device_link_local_security_body">长期凭据由 Android Keystore 封装，不写入日志或备份。</string>
 
@@ -79,7 +80,7 @@
     <string name="device_link_error_confirmation_title">设备确认已超时</string>
     <string name="device_link_error_confirmation_body">设备没有在授权窗口内确认绑定。请重新开启绑定窗口并扫码。</string>
     <string name="device_link_error_recovery_pending_title">授权结果尚未确认</string>
-    <string name="device_link_error_recovery_pending_body">本地恢复记录已安全保留。请稍后恢复当前记录，不要重新提交上次授权。</string>
+    <string name="device_link_error_recovery_pending_body">本地恢复记录已安全保留。应用会在设备授权事务过期后自动重试并清理，请稍后恢复当前记录，不要重新提交上次授权。</string>
     <string name="device_link_error_storage_title">无法保存本地凭据</string>
     <string name="device_link_error_storage_body">设备授权状态无法安全持久化。本地流程已停止。</string>
     <string name="device_link_error_cancelled_title">绑定已取消</string>
@@ -89,7 +90,7 @@
 
     <string name="device_link_back">返回</string>
     <string name="device_link_scanner_title">扫描设备绑定码</string>
-    <string name="device_link_scanner_mode">LINK-V1 / LOCAL PROCESSING</string>
+    <string name="device_link_scanner_mode">LINK-V2 / LOCAL PROCESSING</string>
     <string name="device_link_scanner_ready">正在识别绑定码</string>
     <string name="device_link_invalid_qr">未识别为有效绑定码</string>
     <string name="device_link_camera_failed">相机初始化失败</string>

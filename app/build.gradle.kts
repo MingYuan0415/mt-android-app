@@ -16,6 +16,9 @@ abstract class VerifyContractPin @Inject constructor(
     @get:Input
     abstract val expectedCommit: Property<String>
 
+    @get:Input
+    abstract val expectedDigest: Property<String>
+
     @get:Internal
     abstract val repositoryDirectory: DirectoryProperty
 
@@ -24,6 +27,9 @@ abstract class VerifyContractPin @Inject constructor(
 
     @get:InputFile
     abstract val readmeFile: RegularFileProperty
+
+    @get:InputFile
+    abstract val lockFile: RegularFileProperty
 
     @TaskAction
     fun verify() {
@@ -38,6 +44,7 @@ abstract class VerifyContractPin @Inject constructor(
         }
 
         val expected = expectedCommit.get()
+        val expectedDigest = expectedDigest.get()
         val repository = repositoryDirectory.get().asFile
         val contract = contractDirectory.get().asFile
         val gitlinkEntry = gitOutput(
@@ -78,11 +85,29 @@ abstract class VerifyContractPin @Inject constructor(
             "contract checkout contains unpinned changes:\n$contractStatus"
         }
 
-        val documentedPins = README_PIN_PATTERN.findAll(readmeFile.get().asFile.readText())
-            .map { it.groupValues[1] }
-            .toList()
-        check(documentedPins == listOf(gitlink)) {
-            "README current contract pin $documentedPins does not exactly match $gitlink"
+        val lockLines = lockFile.get().asFile.readLines()
+        val lockValues = lockLines.mapNotNull { line ->
+            val equalsIndex = line.indexOf('=')
+            if (equalsIndex < 1 || line.count { it == '=' } != 1) {
+                error("malformed contract lock line: $line")
+            }
+            line.substring(0, equalsIndex) to line.substring(equalsIndex + 1)
+        }.toMap()
+        val expectedLock = linkedMapOf(
+            "lock_format" to "1",
+            "contract_commit" to gitlink,
+            "profile" to "device-link/v2",
+            "schema_format" to "typed-tlv/1",
+            "schema_digest" to expectedDigest,
+        )
+        check(lockValues == expectedLock) {
+            "device-link-contract.lock does not match the pinned contract: $lockValues"
+        }
+
+        val readmeText = readmeFile.get().asFile.readText()
+        val readmeMarker = "expectedContractCommit=$gitlink"
+        check(readmeText.split("\r\n", "\n").any { it.trim() == readmeMarker }) {
+            "README missing exact marker line: $readmeMarker"
         }
     }
 
@@ -92,11 +117,6 @@ abstract class VerifyContractPin @Inject constructor(
         )
         val HEAD_GITLINK_PATTERN = Regex(
             """160000 commit ([0-9a-f]{40})\tcontracts/provisioning""",
-        )
-        val README_PIN_PATTERN = Regex(
-            """The canonical wire contract is pinned as the `contracts/provisioning` Git\s+""" +
-                """submodule\. The gitlink is authoritative; this revision pins\s+""" +
-                """`([0-9a-f]{40})`\.""",
         )
     }
 }
@@ -114,37 +134,6 @@ val protocClassifier = when {
     else -> "linux-x86_64"
 }
 val protocCompiler = configurations.create("protocCompiler")
-
-val contractProtoDir = rootProject.layout.projectDirectory.dir("contracts/provisioning/proto")
-val generatedContractProtoDir = layout.buildDirectory.dir("generated/source/contractProto/main/java")
-val contractProtoFiles = fileTree(contractProtoDir) { include("microtech/link/v1/*.proto") }
-val generatedContractProto = generatedContractProtoDir.get().asFile.apply { mkdirs() }
-val expectedContractCommit = "02827e7db8ff1ba77a5157badca9b312972bf6af"
-
-val verifyContractPin = tasks.register<VerifyContractPin>("verifyContractPin") {
-    group = "verification"
-    description = "Verifies the provisioning gitlink, checkout, and documented commit agree."
-    expectedCommit.set(expectedContractCommit)
-    repositoryDirectory.set(rootProject.layout.projectDirectory)
-    contractDirectory.set(rootProject.layout.projectDirectory.dir("contracts/provisioning"))
-    readmeFile.set(rootProject.layout.projectDirectory.file("README.md"))
-}
-
-val generateContractProto = tasks.register<Exec>("generateContractProto") {
-    inputs.files(contractProtoFiles)
-    outputs.dir(generatedContractProto)
-    doFirst {
-        val outputDir = outputs.files.singleFile
-        outputDir.deleteRecursively()
-        outputDir.mkdirs()
-    }
-    executable(protocCompiler.singleFile.absolutePath)
-    args(
-        "--proto_path=${contractProtoDir.asFile.absolutePath}",
-        "--java_out=lite:${generatedContractProto.absolutePath}",
-        *contractProtoFiles.files.sortedBy { it.absolutePath }.map { it.absolutePath }.toTypedArray(),
-    )
-}
 
 val securityProtoDir = project.layout.projectDirectory.dir("src/main/proto")
 val generatedSecurityProtoDir = layout.buildDirectory.dir("generated/source/securityProto/main/java")
@@ -167,6 +156,20 @@ val generateSecurityProto = tasks.register<Exec>("generateSecurityProto") {
     )
 }
 
+val expectedContractCommit = "b82612f9c7c1e87c2aa2580302318db59207a855"
+val expectedContractDigest = "d568b6415979c6a29815841b53adca0e89e613ccdfbaea2096773c1c06798398"
+
+val verifyContractPin = tasks.register<VerifyContractPin>("verifyContractPin") {
+    group = "verification"
+    description = "Verifies the provisioning gitlink, checkout, lock, and documented commit agree."
+    expectedCommit.set(expectedContractCommit)
+    expectedDigest.set(expectedContractDigest)
+    repositoryDirectory.set(rootProject.layout.projectDirectory)
+    contractDirectory.set(rootProject.layout.projectDirectory.dir("contracts/provisioning"))
+    readmeFile.set(rootProject.layout.projectDirectory.file("README.md"))
+    lockFile.set(rootProject.layout.projectDirectory.file("device-link-contract.lock"))
+}
+
 android {
     namespace = "com.microtech"
     compileSdk {
@@ -178,7 +181,7 @@ android {
         minSdk = 34
         targetSdk = 37
         versionCode = 1
-        versionName = "0.1.0"
+        versionName = "0.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -199,13 +202,12 @@ android {
         compose = true
     }
     sourceSets {
-        getByName("main").java.srcDir(generatedContractProto.absolutePath)
         getByName("main").java.srcDir(generatedSecurityProto.absolutePath)
         getByName("test").resources.srcDir("${rootDir}/contracts/provisioning/fixtures")
     }
 }
 
-tasks.named("preBuild").configure { dependsOn(generateContractProto, generateSecurityProto) }
+tasks.named("preBuild").configure { dependsOn(generateSecurityProto) }
 tasks.named("check").configure { dependsOn(verifyContractPin) }
 
 dependencies {

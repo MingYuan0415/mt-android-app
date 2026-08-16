@@ -5,17 +5,15 @@ import com.microtech.link.security.Security2Exception
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.security.SecureRandom
 
 class LinkSession(
     private val transport: LinkTransport,
-    private val requestIdSeed: () -> Long = { REQUEST_ID_RANDOM.nextLong() },
 ) : AutoCloseable {
     private val mutex = Mutex()
     private val stateLock = Any()
     private var security: Security2? = null
     private var sessionGeneration = 0L
-    private val requestIds = SessionRequestIds(requestIdSeed)
+    private val requestIds = SessionRequestIds()
 
     suspend fun bootstrap(password: ByteArray) = mutex.withLock {
         require(password.isNotEmpty()) { "SRP password must not be empty" }
@@ -47,7 +45,7 @@ class LinkSession(
                     response.fill(0)
                 }
                 try {
-                    if (responseBody.type != LinkConstants.SESSION_TRANSPORT_HANDSHAKE) {
+                    if (responseBody.type != LinkConstants.TRANSPORT_HANDSHAKE) {
                         throw LinkException.Protocol("unexpected transport type in handshake response")
                     }
                     previous = responseBody.payload.copyOf()
@@ -89,7 +87,7 @@ class LinkSession(
                 response.fill(0)
             }
             try {
-                if (responseBody.type != LinkConstants.SESSION_TRANSPORT_ENCRYPTED) {
+                if (responseBody.type != LinkConstants.TRANSPORT_ENCRYPTED) {
                     throw LinkException.Protocol("unexpected transport type in response")
                 }
                 ensureSessionActive(active)
@@ -165,10 +163,10 @@ class LinkSession(
     }
 
     private fun framed(payload: ByteArray): ByteArray =
-        byteArrayOf(LinkConstants.SESSION_TRANSPORT_ENCRYPTED.toByte()) + payload
+        byteArrayOf(LinkConstants.TRANSPORT_ENCRYPTED.toByte()) + payload
 
     private fun handshakeFramed(payload: ByteArray): ByteArray =
-        byteArrayOf(LinkConstants.SESSION_TRANSPORT_HANDSHAKE.toByte()) + payload
+        byteArrayOf(LinkConstants.TRANSPORT_HANDSHAKE.toByte()) + payload
 
     private fun unframed(wire: ByteArray): TransportBody {
         if (wire.isEmpty()) {
@@ -191,29 +189,30 @@ class LinkSession(
         }
         else -> LinkException.Internal(message, error)
     }
-
-    private companion object {
-        val REQUEST_ID_RANDOM = SecureRandom()
-    }
 }
 
-internal class SessionRequestIds(private val seed: () -> Long) {
+/**
+ * Call ids are contiguous within one connection generation and Security 2
+ * epoch, beginning at 1. A new epoch (new Cmd0) restarts at 1. The id space
+ * is uint32; exhaustion forces a new session.
+ */
+internal class SessionRequestIds(private val maxId: Long = 0xffffffffL) {
     private var next = 1L
     private var exhausted = true
 
     fun reset() {
-        next = seed().takeUnless { it == 0L } ?: 1L
+        next = 1L
         exhausted = false
     }
 
     fun nextOrNull(): Long? {
         if (exhausted) return null
         val value = next
-        if (value == ULong.MAX_VALUE.toLong()) {
+        if (value > maxId) {
             exhausted = true
-        } else {
-            next = value + 1L
+            return null
         }
+        next = value + 1L
         return value
     }
 }

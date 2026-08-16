@@ -1,45 +1,40 @@
 package com.microtech.link
 
-import com.microtech.link.contract.v1.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 class SessionRequestIdsTest {
     @Test
-    fun crossesSignedBoundaryWithoutWrappingWireUint64() {
-        val ids = SessionRequestIds { Long.MAX_VALUE }
+    fun startsContiguousAtOneWithinAnEpoch() {
+        val ids = SessionRequestIds()
         ids.reset()
 
-        assertEquals(Long.MAX_VALUE, ids.nextOrNull())
-        assertEquals(Long.MIN_VALUE, ids.nextOrNull())
+        assertEquals(1L, ids.nextOrNull())
+        assertEquals(2L, ids.nextOrNull())
+        assertEquals(3L, ids.nextOrNull())
     }
 
     @Test
-    fun closesAllocationBeforeZeroWouldBeReused() {
-        val ids = SessionRequestIds { ULong.MAX_VALUE.toLong() }
+    fun restartResetsToTheStartOfTheEpoch() {
+        val ids = SessionRequestIds()
         ids.reset()
+        assertEquals(1L, ids.nextOrNull())
+        assertEquals(2L, ids.nextOrNull())
 
-        assertEquals(ULong.MAX_VALUE.toLong(), ids.nextOrNull())
-        assertNull(ids.nextOrNull())
-    }
-
-    @Test
-    fun replacesZeroSeedWithNonzeroId() {
-        val ids = SessionRequestIds { 0L }
         ids.reset()
         assertEquals(1L, ids.nextOrNull())
     }
 
     @Test
-    fun signedLongBitPatternsRoundTripThroughProtobufUint64() {
-        for (requestId in listOf(Long.MAX_VALUE, Long.MIN_VALUE, -1L)) {
-            val encoded = Request.newBuilder()
-                .setRequestId(requestId)
-                .build()
-                .toByteArray()
-
-            assertEquals(requestId, Request.parseFrom(encoded).requestId)
-        }
+    fun closesAllocationAtTheUint32Boundary() {
+        val ids = SessionRequestIds(maxId = 5)
+        ids.reset()
+        assertEquals(1L, ids.nextOrNull())
+        assertEquals(2L, ids.nextOrNull())
+        assertEquals(3L, ids.nextOrNull())
+        assertEquals(4L, ids.nextOrNull())
+        assertEquals(5L, ids.nextOrNull())
+        assertNull(ids.nextOrNull())
     }
 }

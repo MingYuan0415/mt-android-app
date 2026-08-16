@@ -125,18 +125,24 @@ class BindingJournalTest {
     }
 
     @Test
-    fun commitSuccessAcceptsOpaqueAuthorizationIds() {
+    fun commitSuccessRequiresA16ByteNonzeroAuthorizationId() {
         val inFlight = prepare().markCommitInFlight(2_000)
-        /* The device authorization id is opaque: only non-empty is required. */
+        /* The contract fixes device_authorization_id as required, nonzero,
+         * exactly 16 bytes; anything else would poison recovery queries. */
         assertThrows(IllegalArgumentException::class.java) {
             inFlight.markCommitted(ByteArray(0), 3_000)
         }
-        val oneByte = inFlight.markCommitted(byteArrayOf(0x01), 3_000)
-        assertEquals(1, oneByte.deviceAuthorizationId!!.size)
-        val allZero = inFlight.markCommitted(ByteArray(16), 3_000)
-        assertEquals(16, allZero.deviceAuthorizationId!!.size)
-        val longOpaque = inFlight.markCommitted(ByteArray(128) { 1 }, 3_000)
-        assertEquals(128, longOpaque.deviceAuthorizationId!!.size)
+        assertThrows(IllegalArgumentException::class.java) {
+            inFlight.markCommitted(byteArrayOf(0x01), 3_000)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            inFlight.markCommitted(ByteArray(16), 3_000)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            inFlight.markCommitted(ByteArray(128) { 1 }, 3_000)
+        }
+        val valid = inFlight.markCommitted(deviceAuthorizationId(0x40), 3_000)
+        assertEquals(16, valid.deviceAuthorizationId!!.size)
     }
 
     @Test

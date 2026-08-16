@@ -123,9 +123,10 @@ object JournalCodec {
             BindingJournalState.COMMITTED -> {
                 requireUsableCredential(journal)
                 val deviceAuthorizationId = journal.deviceAuthorizationId
-                require(deviceAuthorizationId != null && deviceAuthorizationId.isNotEmpty()) {
-                    "committed journal has no authorization id"
-                }
+                require(deviceAuthorizationId != null &&
+                    deviceAuthorizationId.size == 16 &&
+                    deviceAuthorizationId.any { it != 0.toByte() }
+                ) { "committed journal has an invalid authorization id" }
                 require(journal.expiresAtMillis == null) {
                     "committed journal must not expire"
                 }

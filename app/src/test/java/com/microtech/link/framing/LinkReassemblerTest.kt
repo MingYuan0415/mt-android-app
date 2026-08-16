@@ -3,10 +3,7 @@ package com.microtech.link.framing
 import com.microtech.link.LinkConstants
 import com.microtech.link.LinkException
 import com.microtech.link.LinkTransportTimeoutKind
-import com.microtech.link.LinkFixtures.jsonObject
 import com.microtech.link.hexBytes
-import org.json.JSONArray
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -15,102 +12,55 @@ import org.junit.Test
 
 class LinkReassemblerTest {
     @Test
-    fun mtuBoundariesMatchContractTable() {
-        val fixtures = framingFixtures()
-        assertJsonKeys(
-            fixtures,
-            setOf(
-                "schema",
-                "framing_version",
-                "header_bytes",
-                "byte_order",
-                "flags",
-                "mtu_boundaries",
-                "valid_frames",
-                "invalid_fragments",
-            ),
+    fun reassemblesEveryDocumentedSequence() {
+        val cases = listOf(
+            listOf("0103010003000000616263") to "abc",
+            listOf("010102000300000061", "010002000300010062", "010202000300020063") to "abc",
+            listOf("01010200050000006162", "0102020005000200636465") to "abcde",
         )
-        assertEquals(1, fixtures.getInt("schema"))
-        assertEquals(LinkConstants.FRAMING_VERSION, fixtures.getInt("framing_version"))
-        assertEquals(LinkConstants.FRAMING_HEADER_BYTES, fixtures.getInt("header_bytes"))
-        assertEquals("little", fixtures.getString("byte_order"))
-        fixtures.getJSONObject("flags").also { flags ->
-            assertJsonKeys(flags, setOf("start", "end"))
-            assertEquals(LinkConstants.FLAG_START, flags.getInt("start"))
-            assertEquals(LinkConstants.FLAG_END, flags.getInt("end"))
-        }
-        val boundaries = fixtures.getJSONArray("mtu_boundaries")
-        assertEquals(EXPECTED_MTU_BOUNDARIES, boundaries.intValues("att_mtu"))
-        for (index in 0 until boundaries.length()) {
-            val boundary = boundaries.getJSONObject(index)
-            assertJsonKeys(
-                boundary,
-                setOf("att_mtu", "write_value_bytes", "framing_payload_bytes"),
-            )
-            val mtu = boundary.getInt("att_mtu")
-            assertEquals(boundary.getInt("write_value_bytes"), LinkConstants.writeValueBytes(mtu))
-            assertEquals(
-                boundary.getInt("framing_payload_bytes"),
-                LinkConstants.framingPayloadBytes(mtu),
-            )
-        }
-    }
-
-    @Test
-    fun reassemblesEveryValidFrameFixture() {
-        val fixtures = framingFixtures()
-        val cases = fixtures.getJSONArray("valid_frames")
-        assertEquals(EXPECTED_VALID_FRAME_IDS, cases.ids())
-        for (index in 0 until cases.length()) {
-            val fixture = cases.getJSONObject(index)
-            assertJsonKeys(
-                fixture,
-                setOf("id", "frame_id", "total_length", "max_att_mtu", "values"),
-            )
+        for ((fragments, expected) in cases) {
             val reassembler = LinkReassembler(CAPACITY)
-            var now = 0L
-            val values = fixture.getJSONArray("values")
             var result: LinkReassembly = LinkReassembly.InProgress
-            for (valueIndex in 0 until values.length()) {
-                val value = values.getString(valueIndex).hexBytes()
-                assertTrue(value.size <= LinkConstants.writeValueBytes(fixture.getInt("max_att_mtu")))
-                val frame = LinkFrameCodec.parse(value)
-                assertEquals(fixture.getInt("frame_id"), frame.frameId)
-                assertEquals(fixture.getInt("total_length"), frame.totalLength)
-                assertEquals(fixtures.getInt("framing_version"), frame.version)
-                result = reassembler.accept(value, now)
-                now += 1
+            fragments.forEachIndexed { index, fragment ->
+                result = reassembler.accept(fragment.hexBytes(), index.toLong())
             }
-            val message = (result as LinkReassembly.Complete).message
-            val id = fixture.getString("id")
-            assertEquals(id, fixture.getInt("total_length"), message.size)
-            assertTrue(id, message.contentEquals(expectedContent(id)))
+            assertEquals(expected, String((result as LinkReassembly.Complete).message))
         }
     }
 
     @Test
-    fun rejectsEveryInvalidFragmentFixture() {
-        val fixtures = framingFixtures()
-        val cases = fixtures.getJSONArray("invalid_fragments")
-        assertEquals(EXPECTED_INVALID_FRAGMENT_IDS, cases.ids())
-        for (index in 0 until cases.length()) {
-            val fixture = cases.getJSONObject(index)
-            assertJsonKeys(fixture, setOf("id", "max_att_mtu", "values"))
+    fun rejectsEveryDocumentedInvalidSequence() {
+        val cases = listOf(
+            "single-flags-zero" to listOf("010001000100000061"),
+            "missing-start" to listOf("010002000300010062"),
+            "gap" to listOf("010102000300000061", "010002000300020063"),
+            "overlap" to listOf("01010200050000006162", "01000200050001006263"),
+            "changed-total" to listOf("01010200050000006162", "010002000600020063"),
+            "unexpected-start" to listOf("01010200050000006162", "010102000500020063"),
+            "duplicate-nonlatest" to listOf(
+                "01010200050000006162",
+                "01000200050002006364",
+                "01010200050000006162",
+            ),
+            "reached-total-without-end" to listOf("01010200050000006162", "0100020005000200636465"),
+            "wrong-version" to listOf("0203010003000000616263"),
+            "reserved-flag" to listOf("0107010003000000616263"),
+            "zero-frame-id" to listOf("0103000003000000616263"),
+            "zero-total-length" to listOf("010301000000000061"),
+            "start-with-nonzero-offset" to listOf("01010100050001006162"),
+            "end-before-total" to listOf("01020200050002006162"),
+            "zero-length-value" to listOf("0103010000000000"),
+            "truncated-header" to listOf("01030100030000"),
+        )
+        for ((id, fragments) in cases) {
             val reassembler = LinkReassembler(CAPACITY)
-            val values = fixture.getJSONArray("values")
             val failure = runCatching {
-                var now = 0L
-                for (valueIndex in 0 until values.length()) {
-                    val value = values.getString(valueIndex).hexBytes()
-                    assertTrue(
-                        value.size <= LinkConstants.writeValueBytes(fixture.getInt("max_att_mtu")),
-                    )
-                    reassembler.accept(value, now)
-                    now += 1
+                fragments.forEachIndexed { index, fragment ->
+                    reassembler.accept(fragment.hexBytes(), index.toLong())
                 }
             }.exceptionOrNull()
             assertTrue(
-                "fixture ${fixture.getString("id")} was not rejected",
+                "$id was not rejected",
                 failure is LinkException.InvalidFrame,
             )
         }
@@ -141,14 +91,13 @@ class LinkReassemblerTest {
     }
 
     @Test
-    fun fragmentBeforeOldDeadlineRefreshesAtomicIdleCheck() {
+    fun duplicateDoesNotRefreshTheIdleDeadline() {
         val reassembler = LinkReassembler(CAPACITY, idleTimeoutMs = 5_000)
         reassembler.accept(TWO_FRAGMENT_FIRST.hexBytes(), 0)
-        reassembler.accept(TWO_FRAGMENT_FIRST.hexBytes(), 4_999)
+        assertEquals(LinkReassembly.Duplicate, reassembler.accept(TWO_FRAGMENT_FIRST.hexBytes(), 4_999))
 
-        assertFalse(reassembler.checkIdle(5_000))
-        assertTrue(reassembler.isStarted)
-        assertTrue(reassembler.checkIdle(9_999))
+        assertTrue(reassembler.checkIdle(5_000))
+        assertFalse(reassembler.isStarted)
     }
 
     @Test
@@ -188,8 +137,47 @@ class LinkReassemblerTest {
         val reassembler = LinkReassembler(CAPACITY)
         val first = reassembler.accept("010301000800000048656c6c6f216d65".hexBytes(), 0)
         assertTrue((first as LinkReassembly.Complete).message.contentEquals("Hello!me".toByteArray()))
-        val second = reassembler.accept("010301000800000048656c6c6f216d65".hexBytes(), 1)
+
+        /* The identical frame is the tombstone duplicate: answered, never
+         * delivered twice. */
+        assertEquals(
+            LinkReassembly.Duplicate,
+            reassembler.accept("010301000800000048656c6c6f216d65".hexBytes(), 1),
+        )
+
+        /* A different valid START clears the tombstone and may reuse any
+         * nonzero frame id. */
+        val second = reassembler.accept("010302000800000048656c6c6f216d65".hexBytes(), 2)
         assertTrue((second as LinkReassembly.Complete).message.contentEquals("Hello!me".toByteArray()))
+    }
+
+    @Test
+    fun completedFrameTombstoneAnswersOnlyTheExactFinalFragment() {
+        val reassembler = LinkReassembler(CAPACITY)
+        val start = "01010200050000006162".hexBytes()
+        val end = "0102020005000200636465".hexBytes()
+        reassembler.accept(start, 0)
+        val complete = reassembler.accept(end, 1)
+        assertEquals("abcde", String((complete as LinkReassembly.Complete).message))
+
+        assertEquals(LinkReassembly.Duplicate, reassembler.accept(end, 2))
+
+        val differentEnd = "010202000500020078797a".hexBytes()
+        assertThrows(LinkException.InvalidFrame::class.java) {
+            reassembler.accept(differentEnd, 3)
+        }
+    }
+
+    @Test
+    fun completedFrameTombstoneRejectsAChangedTotalLength() {
+        val reassembler = LinkReassembler(CAPACITY)
+        reassembler.accept("0103010003000000616263".hexBytes(), 0)
+
+        /* Identical frame id, flags, offset, and payload but a different
+         * total length is not an exact duplicate. */
+        assertThrows(LinkException.InvalidFrame::class.java) {
+            reassembler.accept("0103010004000000616263".hexBytes(), 1)
+        }
     }
 
     @Test
@@ -221,56 +209,9 @@ class LinkReassemblerTest {
         assertEquals(5, frame.totalLength)
     }
 
-    private fun expectedContent(id: String): ByteArray = when (id) {
-        "single-fragment" -> "Hello!me".toByteArray()
-        "two-fragment" -> ("A".repeat(12) + "B").toByteArray()
-        "three-fragment" -> ("A".repeat(18) + "B".repeat(10) + "CC").toByteArray()
-        "max-payload-487" -> ByteArray(487) { 'D'.code.toByte() }
-        "exact-duplicate-accepted" -> "Hello!world".toByteArray()
-        else -> error("Unexpected fixture $id")
-    }
-
-    private fun framingFixtures(): JSONObject = jsonObject("/framing/framing-v1.json")
-
-    private fun assertJsonKeys(json: JSONObject, expected: Set<String>) {
-        assertEquals(expected, json.keysSet())
-    }
-
-    private fun JSONObject.keysSet(): Set<String> = buildSet {
-        val names = keys()
-        while (names.hasNext()) add(names.next())
-    }
-
-    private fun JSONArray.ids(): Set<String> =
-        (0 until length()).mapTo(linkedSetOf()) { getJSONObject(it).getString("id") }
-
-    private fun JSONArray.intValues(field: String): Set<Int> =
-        (0 until length()).mapTo(linkedSetOf()) { getJSONObject(it).getInt(field) }
-
     private companion object {
         const val CAPACITY = 4_096
         const val TWO_FRAGMENT_FIRST = "010101000d000000414141414141414141414141"
         const val TWO_FRAGMENT_SECOND = "010201000d000c0042"
-        val EXPECTED_MTU_BOUNDARIES = setOf(23, 185, 498)
-        val EXPECTED_VALID_FRAME_IDS = setOf(
-            "single-fragment",
-            "two-fragment",
-            "three-fragment",
-            "max-payload-487",
-            "exact-duplicate-accepted",
-        )
-        val EXPECTED_INVALID_FRAGMENT_IDS = setOf(
-            "zero-frame-id",
-            "unknown-flag-bit",
-            "gap-between-fragments",
-            "overlap-conflicting",
-            "exceeds-total-length",
-            "unexpected-start",
-            "changed-total-length",
-            "unsupported-framing-version",
-            "truncated-header",
-            "zero-length-value",
-            "zero-total-length",
-        )
     }
 }

@@ -1,6 +1,6 @@
 package com.microtech.link
 
-import com.microtech.link.contract.v1.PublicLinkState
+import com.microtech.link.wire.LinkState
 import kotlinx.coroutines.flow.Flow
 
 enum class LinkChannel {
@@ -11,6 +11,9 @@ enum class LinkChannel {
 data class LinkTransportInfo(
     val bootId: Long,
     val negotiatedMtu: Int,
+    /** The matched public-discovery instance id, when the connection was
+     * established through an any-public scan. */
+    val publicInstanceId: Int? = null,
 )
 
 enum class LinkConnectionPhase {
@@ -22,7 +25,7 @@ enum class LinkConnectionPhase {
 
 sealed interface LinkTransportEvent {
     data class ConnectionPhaseChanged(val phase: LinkConnectionPhase) : LinkTransportEvent
-    data class PublicStateChanged(val state: PublicLinkState) : LinkTransportEvent
+    data class PublicStateChanged(val state: LinkState) : LinkTransportEvent
     data object Connected : LinkTransportEvent
     /** Emitted only when the active peer disconnects the current generation. */
     data object Disconnected : LinkTransportEvent
@@ -33,7 +36,7 @@ interface LinkTransport {
 
     suspend fun connect(): LinkTransportInfo
 
-    suspend fun readPublicState(): PublicLinkState
+    suspend fun readPublicState(): LinkState
 
     suspend fun exchange(channel: LinkChannel, wire: ByteArray): ByteArray
 

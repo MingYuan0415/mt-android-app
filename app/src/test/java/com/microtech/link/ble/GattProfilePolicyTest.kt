@@ -13,18 +13,14 @@ class GattProfilePolicyTest {
     }
 
     @Test
-    fun completeV1ProfileHasNoBindingViolationOrAdvisory() {
+    fun completeV2ProfileHasNoBindingViolationOrAdvisory() {
         val assessment = assessGattProfile(
             hasDeviceLinkService = true,
             linkStateProperties = PROPERTY_READ or PROPERTY_NOTIFY,
             sessionRxProperties = PROPERTY_WRITE,
             sessionTxProperties = PROPERTY_INDICATE,
             controlRxProperties = PROPERTY_WRITE,
-            controlTxProperties = PROPERTY_INDICATE or PROPERTY_NOTIFY,
-            hasTransferService = true,
-            transferRxProperties = PROPERTY_WRITE_NO_RESPONSE,
-            transferTxProperties = PROPERTY_NOTIFY,
-            transferStateProperties = PROPERTY_READ or PROPERTY_NOTIFY,
+            controlTxProperties = PROPERTY_INDICATE,
         )
 
         assertNull(assessment.requiredViolation)
@@ -32,7 +28,7 @@ class GattProfilePolicyTest {
     }
 
     @Test
-    fun bindingMinimumAcceptsMissingControlAndTransferWithAdvisories() {
+    fun missingControlEndpointsBlockBinding() {
         val assessment = assessGattProfile(
             hasDeviceLinkService = true,
             linkStateProperties = PROPERTY_READ,
@@ -40,26 +36,13 @@ class GattProfilePolicyTest {
             sessionTxProperties = PROPERTY_INDICATE,
             controlRxProperties = null,
             controlTxProperties = null,
-            hasTransferService = false,
-            transferRxProperties = null,
-            transferTxProperties = null,
-            transferStateProperties = null,
         )
 
-        assertNull(assessment.requiredViolation)
-        assertEquals(
-            listOf(
-                "gatt_link_state_notify_missing",
-                "gatt_control_rx_missing",
-                "gatt_control_tx_missing",
-                "gatt_transfer_service_missing",
-            ),
-            assessment.advisoryCodes,
-        )
+        assertEquals("control RX endpoint is unavailable", assessment.requiredViolation)
     }
 
     @Test
-    fun malformedOptionalProfileDoesNotBlockBinding() {
+    fun malformedControlProfileBlocksBinding() {
         val assessment = assessGattProfile(
             hasDeviceLinkService = true,
             linkStateProperties = PROPERTY_READ or PROPERTY_NOTIFY,
@@ -67,24 +50,9 @@ class GattProfilePolicyTest {
             sessionTxProperties = PROPERTY_INDICATE,
             controlRxProperties = PROPERTY_READ,
             controlTxProperties = PROPERTY_READ,
-            hasTransferService = true,
-            transferRxProperties = PROPERTY_WRITE,
-            transferTxProperties = PROPERTY_INDICATE,
-            transferStateProperties = PROPERTY_READ,
         )
 
-        assertNull(assessment.requiredViolation)
-        assertEquals(
-            listOf(
-                "gatt_control_rx_write_missing",
-                "gatt_control_tx_indicate_missing",
-                "gatt_control_tx_notify_missing",
-                "gatt_transfer_rx_write_without_response_missing",
-                "gatt_transfer_tx_notify_missing",
-                "gatt_transfer_state_read_notify_missing",
-            ),
-            assessment.advisoryCodes,
-        )
+        assertEquals("control RX must be writable", assessment.requiredViolation)
     }
 
     @Test
@@ -99,6 +67,11 @@ class GattProfilePolicyTest {
             valid.copy(sessionTxProperties = null) to "session TX endpoint is unavailable",
             valid.copy(sessionTxProperties = PROPERTY_NOTIFY) to
                 "session TX must support indications",
+            valid.copy(controlRxProperties = null) to "control RX endpoint is unavailable",
+            valid.copy(controlRxProperties = PROPERTY_READ) to "control RX must be writable",
+            valid.copy(controlTxProperties = null) to "control TX endpoint is unavailable",
+            valid.copy(controlTxProperties = PROPERTY_READ) to
+                "control TX must support indications",
         )
 
         cases.forEach { (shape, expected) ->
@@ -111,18 +84,16 @@ class GattProfilePolicyTest {
         val linkStateProperties: Int? = PROPERTY_READ or PROPERTY_NOTIFY,
         val sessionRxProperties: Int? = PROPERTY_WRITE,
         val sessionTxProperties: Int? = PROPERTY_INDICATE,
+        val controlRxProperties: Int? = PROPERTY_WRITE,
+        val controlTxProperties: Int? = PROPERTY_INDICATE,
     ) {
         fun assess(): GattProfileAssessment = assessGattProfile(
             hasDeviceLinkService = hasDeviceLinkService,
             linkStateProperties = linkStateProperties,
             sessionRxProperties = sessionRxProperties,
             sessionTxProperties = sessionTxProperties,
-            controlRxProperties = null,
-            controlTxProperties = null,
-            hasTransferService = false,
-            transferRxProperties = null,
-            transferTxProperties = null,
-            transferStateProperties = null,
+            controlRxProperties = controlRxProperties,
+            controlTxProperties = controlTxProperties,
         )
     }
 

@@ -4,6 +4,7 @@ import com.microtech.link.qr.LinkQrParser
 import com.microtech.link.storage.BindingJournal
 import com.microtech.link.storage.BindingJournalCorruptedException
 import com.microtech.link.storage.BindingJournalState
+import com.microtech.link.tlv.LinkError
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.TestScope
@@ -525,7 +526,7 @@ class DeviceLinkRepositoryTest {
 
     @Test
     fun malformedEncryptedEnvelopeIsReportedAsProtocol() = runTest {
-        val protocol = FakeLinkDeviceProtocol(malformedEnvelopeResponseOnce = true)
+        val protocol = FakeLinkDeviceProtocol(malformedResponseOnce = true)
         val fixture = harness(protocol, this)
 
         fixture.repository.startBinding(validQr())
@@ -602,11 +603,153 @@ class DeviceLinkRepositoryTest {
         assertEquals(BindingJournalState.COMMITTED, journal?.state)
         assertEquals(protocol.credentialId.toList(), journal!!.credentialId.toList())
         assertEquals(protocol.deviceAuthId.toList(), journal.deviceAuthorizationId!!.toList())
-        val capabilities = protocol.observedRequests.single {
-            it.bodyCase == com.microtech.link.contract.v1.Request.BodyCase.GET_CAPABILITIES
+        val capabilities = protocol.observedRequests.first {
+            it.methodId == LinkConstants.METHOD_GET_MANIFEST
         }
         assertEquals(LinkChannel.SESSION, capabilities.channel)
         repository.shutdown()
+    }
+
+    @Test
+    fun wifiCapabilityTracksTheManifestAndClearsWithTheJournal() = runTest {
+        val protocol = FakeLinkDeviceProtocol(
+            manifest = FakeLinkDeviceProtocol.defaultManifest().copy(
+                domains = FakeLinkDeviceProtocol.defaultManifest().domains + wifiDomain(),
+            ),
+        )
+        val fixture = harness(protocol, this)
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+        assertTrue(fixture.repository.wifiEnabled)
+        assertEquals((1..8).toSet(), fixture.repository.wifiMethods)
+
+        fixture.repository.clearLocalBinding()
+        advanceUntilIdle()
+        assertEquals(RepositoryState.Idle, fixture.repository.state.value)
+        assertEquals(false, fixture.repository.wifiEnabled)
+        assertTrue(fixture.repository.wifiMethods.isEmpty())
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun recoveryLoadingNullJournalInvalidatesWifiCapability() = runTest {
+        val protocol = FakeLinkDeviceProtocol(
+            manifest = FakeLinkDeviceProtocol.defaultManifest().copy(
+                domains = FakeLinkDeviceProtocol.defaultManifest().domains + wifiDomain(),
+            ),
+        )
+        val fixture = harness(protocol, this)
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+        assertTrue(fixture.repository.wifiEnabled)
+
+        /* Simulate a durable store rollback so recovery loads null. */
+        fixture.store.clear()
+        fixture.repository.recover()
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Idle, fixture.repository.state.value)
+        assertEquals(false, fixture.repository.wifiEnabled)
+        assertTrue(fixture.repository.wifiMethods.isEmpty())
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun bindFirstPublicDeviceDerivesThePasswordAndBecomesReady() = runTest {
+        val protocol = FakeLinkDeviceProtocol()
+        val instanceId = 0x123456
+        val publicPassword = com.microtech.link.security.PublicSrp.derive(instanceId)
+        val factoryCalls = mutableListOf<Triple<Int?, Boolean, Int?>>()
+        val device = FakeDeviceLinkDevice(publicPassword) { channel, plaintext ->
+            protocol.handle(channel, plaintext)
+        }
+        protocol.onCommitSuccess = {
+            device.switchToLongTerm(protocol.applicationPassword)
+        }
+        val transport = FakeLinkTransport(device).also {
+            it.publicInstanceId = instanceId
+            it.bindable = false
+            it.publicDiscovery = true
+        }
+        val store = FakeJournalStore()
+        val repository = DeviceLinkRepository(
+            transportFactory = { discriminator, publicDiscovery, publicInstanceId ->
+                factoryCalls += Triple(discriminator, publicDiscovery, publicInstanceId)
+                transport
+            },
+            vault = FakeCredentialVault(),
+            journalStore = store,
+            clock = { testScheduler.currentTime },
+            monotonicClock = { testScheduler.currentTime },
+            commitPollIntervalMillis = 1_000,
+            scope = this,
+        )
+        try {
+            repository.bindFirstPublicDevice()
+            advanceUntilIdle()
+
+            assertTrue(repository.state.value is RepositoryState.Ready)
+            assertEquals(BindingJournalState.COMMITTED, store.load()?.state)
+            /* Discovery scan (any public) then binding scan (exact id). */
+            assertEquals(Triple(null, true, null), factoryCalls[0])
+            assertEquals(Triple(null, true, instanceId), factoryCalls[1])
+        } finally {
+            publicPassword.fill(0)
+            repository.shutdown()
+        }
+    }
+
+    @Test
+    fun bindFirstPublicDeviceDiscoveryFailureIsReported() = runTest {
+        val protocol = FakeLinkDeviceProtocol()
+        val device = FakeDeviceLinkDevice(validQr().popCopy()) { channel, plaintext ->
+            protocol.handle(channel, plaintext)
+        }
+        val transport = FakeLinkTransport(device).also {
+            it.connectFailure = LinkException.InvalidWire("no public devices found")
+        }
+        val store = FakeJournalStore()
+        val repository = DeviceLinkRepository(
+            transportFactory = { _, _, _ -> transport },
+            vault = FakeCredentialVault(),
+            journalStore = store,
+            clock = { testScheduler.currentTime },
+            monotonicClock = { testScheduler.currentTime },
+            commitPollIntervalMillis = 1_000,
+            scope = this,
+        )
+        repository.bindFirstPublicDevice()
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.TRANSPORT),
+            repository.state.value,
+        )
+        assertEquals(null, store.load())
+        repository.shutdown()
+    }
+
+    private fun wifiDomain(): com.microtech.link.tlv.DomainDescriptor {
+        fun descriptor(methodId: Int, permissionId: Int, async: Boolean, req: Int, resp: Int) =
+            com.microtech.link.tlv.MethodDescriptor(methodId, permissionId, async, req, resp)
+        return com.microtech.link.tlv.DomainDescriptor(
+            domainId = LinkConstants.WIFI_DOMAIN_ID,
+            major = LinkConstants.WIFI_DOMAIN_MAJOR,
+            minor = 0,
+            methods = listOf(
+                descriptor(1, LinkConstants.PERMISSION_WIFI_READ, false, 0, 256),
+                descriptor(2, LinkConstants.PERMISSION_WIFI_SCAN, true, 8, 16),
+                descriptor(3, LinkConstants.PERMISSION_WIFI_READ, false, 32, 768),
+                descriptor(4, LinkConstants.PERMISSION_WIFI_WRITE, true, 160, 16),
+                descriptor(5, LinkConstants.PERMISSION_WIFI_WRITE, true, 0, 16),
+                descriptor(6, LinkConstants.PERMISSION_WIFI_WRITE, true, 0, 16),
+                descriptor(7, LinkConstants.PERMISSION_WIFI_WRITE, true, 0, 16),
+                descriptor(8, LinkConstants.PERMISSION_WIFI_WRITE, true, 8, 16),
+            ),
+        )
     }
 
     @Test
@@ -663,7 +806,7 @@ class DeviceLinkRepositoryTest {
     @Test
     fun commitInvalidArgumentIsADefinitiveNegativeResult() = runTest {
         val protocol = FakeLinkDeviceProtocol(
-            commitError = com.microtech.link.contract.v1.LinkError.LINK_ERROR_INVALID_ARGUMENT,
+            commitError = LinkError.INVALID_ARGUMENT,
         )
         val fixture = harness(protocol, this)
 
@@ -678,9 +821,9 @@ class DeviceLinkRepositoryTest {
     @Test
     fun ambiguousCommitErrorsPreserveCommitUnknown() = runTest {
         val errors = listOf(
-            com.microtech.link.contract.v1.LinkError.LINK_ERROR_UNAVAILABLE,
-            com.microtech.link.contract.v1.LinkError.LINK_ERROR_STORAGE,
-            com.microtech.link.contract.v1.LinkError.LINK_ERROR_INTERNAL,
+            LinkError.UNAVAILABLE,
+            LinkError.STORAGE,
+            LinkError.INTERNAL,
         )
         for (error in errors) {
             val fixture = harness(FakeLinkDeviceProtocol(commitError = error), this)
@@ -724,13 +867,10 @@ class DeviceLinkRepositoryTest {
         assertEquals(BindingJournalState.COMMITTED, fixture.store.load()?.state)
         assertEquals(1, protocol.commitRequestCount)
         val recovery = protocol.observedRequests.single {
-            it.bodyCase == com.microtech.link.contract.v1.Request.BodyCase.GET_AUTHORIZATION
+            it.methodId == LinkConstants.METHOD_GET_AUTHORIZATION
         }
         assertEquals(LinkChannel.SESSION, recovery.channel)
-        assertEquals(
-            listOf(com.microtech.link.contract.v1.EnvelopeFlag.ENVELOPE_FLAG_RECOVERY_QUERY_VALUE),
-            recovery.flagsValues,
-        )
+        assertTrue(recovery.recovery)
         repository.shutdown()
     }
 
@@ -904,13 +1044,134 @@ class DeviceLinkRepositoryTest {
     }
 
     @Test
-    fun ambiguousRecoveryErrorsKeepCommitUnknownForRetry() = runTest {
-        val errors = listOf(
-            com.microtech.link.contract.v1.LinkError.LINK_ERROR_UNAVAILABLE,
-            com.microtech.link.contract.v1.LinkError.LINK_ERROR_STORAGE,
-            com.microtech.link.contract.v1.LinkError.LINK_ERROR_INTERNAL,
+    fun recoveryPollsPendingStateUntilAuthorized() = runTest {
+        /* The owner accepts the binding on the device while the App polls:
+         * CONFIRMATION_PENDING twice, then AUTHORIZED. */
+        val protocol = FakeLinkDeviceProtocol(recoveryPendingResponses = 2)
+        protocol.committed = true
+        val fixture = harness(protocol, this, protocol.applicationPassword)
+        val repository = fixture.repository
+        fixture.store.save(commitUnknown(protocol))
+
+        repository.recover()
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Ready, repository.state.value)
+        assertEquals(BindingJournalState.COMMITTED, fixture.store.load()?.state)
+        /* One manifest probe plus three GetAuthorization probes (pending,
+         * pending, authorized). */
+        assertEquals(3, protocol.observedRequests.count { it.methodId == 5 })
+        repository.shutdown()
+    }
+
+    @Test
+    fun recoveryClearsWhenPendingTransactionIsRetired() = runTest {
+        /* The transaction is still pending on the device, then it is retired:
+         * the App must keep polling instead of giving up, and clear the
+         * journal on the definitive NOT_FOUND. */
+        val protocol = FakeLinkDeviceProtocol(recoveryPendingResponses = 2)
+        protocol.committed = false
+        val fixture = harness(protocol, this, protocol.applicationPassword)
+        val repository = fixture.repository
+        fixture.store.save(commitUnknown(protocol))
+
+        repository.recover()
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Idle, repository.state.value)
+        assertEquals(BindingJournalState.NONE, fixture.store.load()?.state)
+        repository.shutdown()
+    }
+
+    @Test
+    fun recoveryPendingPastTheTransactionWindowKeepsRecordWithoutRescheduling() = runTest {
+        /* A short-lived transaction: the poll window ends while the device
+         * still reports CONFIRMATION_PENDING. The journal survives as
+         * COMMIT_UNKNOWN and no retry is scheduled because the transaction
+         * is already expired (a later manual recover clears it). */
+        val protocol = FakeLinkDeviceProtocol(recoveryPendingResponses = 100)
+        protocol.committed = true
+        val fixture = harness(protocol, this, protocol.applicationPassword)
+        val repository = fixture.repository
+        fixture.store.save(commitUnknown(protocol, expiresAtMillis = 4_000))
+
+        repository.recover()
+        advanceUntilIdle()
+
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.RECOVERY_PENDING),
+            repository.state.value,
         )
-        for (error in errors) {
+        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+        repository.shutdown()
+    }
+
+    @Test
+    fun expiryRetryClearsTheJournalOnceTheDeviceRetiresTheTransaction() = runTest {
+        /* The App cannot re-authenticate while the transaction is pending
+         * (the device verifier still belongs to the bootstrap credential):
+         * recovery fails and schedules the bounded expiry retry. After the
+         * transaction expires the device answers NOT_FOUND and the journal
+         * clears itself. */
+        val protocol = FakeLinkDeviceProtocol()
+        protocol.committed = true
+        val fixture = harness(protocol, this, protocol.applicationPassword)
+        val repository = fixture.repository
+        fixture.store.save(commitUnknown(protocol, expiresAtMillis = 60_000))
+        fixture.vault.unwrapPassword = ByteArray(16) { 0x55 }
+
+        repository.recover()
+        /* Advance past the candidate-loop retry delay (500 ms) but stay far
+         * inside the expiry-retry delay (~65 s), so the retry job has not
+         * fired yet. */
+        advanceTimeBy(600)
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.AUTHENTICATION),
+            repository.state.value,
+        )
+        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+
+        /* The transaction expired: a fresh recovery attempt can now reach
+         * GetAuthorization, which answers NOT_FOUND for the retired record. */
+        protocol.committed = false
+        fixture.vault.unwrapPassword = protocol.applicationPassword
+        fixture.transport.candidateRejected = false
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Idle, repository.state.value)
+        assertEquals(BindingJournalState.NONE, fixture.store.load()?.state)
+        repository.shutdown()
+    }
+
+    @Test
+    fun clearingTheBindingCancelsTheScheduledExpiryRetry() = runTest {
+        val protocol = FakeLinkDeviceProtocol()
+        protocol.committed = true
+        val fixture = harness(protocol, this, protocol.applicationPassword)
+        val repository = fixture.repository
+        fixture.store.save(commitUnknown(protocol))
+        fixture.vault.unwrapPassword = ByteArray(16) { 0x55 }
+
+        repository.recover()
+        advanceUntilIdle()
+        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
+        val connectCountAfterFailure = fixture.transport.connectCount
+
+        repository.clearLocalBinding()
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Idle, repository.state.value)
+        assertEquals(BindingJournalState.NONE, fixture.store.load()?.state)
+        /* The cancelled retry job must not reconnect after the clear. */
+        assertEquals(connectCountAfterFailure, fixture.transport.connectCount)
+        repository.shutdown()
+    }
+
+    @Test
+    fun recoveryRemoteFailuresClassifyByPersistence() = runTest {
+        /* UNAVAILABLE is transient: the journal stays COMMIT_UNKNOWN and the
+         * state stays RECOVERY_PENDING after the poll window. */
+        for (error in listOf(LinkError.UNAVAILABLE)) {
             val protocol = FakeLinkDeviceProtocol(recoveryError = error).also {
                 it.committed = true
             }
@@ -928,6 +1189,31 @@ class DeviceLinkRepositoryTest {
             assertEquals(
                 "error=$error",
                 BindingJournalState.COMMIT_UNKNOWN,
+                fixture.store.load()?.state,
+            )
+            fixture.repository.shutdown()
+            advanceUntilIdle()
+        }
+        /* STORAGE/INTERNAL are persistent: recovery becomes blocked and the
+         * journal is durably marked RECOVERY_BLOCKED (never NOT_FOUND). */
+        for (error in listOf(LinkError.STORAGE, LinkError.INTERNAL)) {
+            val protocol = FakeLinkDeviceProtocol(recoveryError = error).also {
+                it.committed = true
+            }
+            val fixture = harness(protocol, this, protocol.applicationPassword)
+            fixture.store.save(commitUnknown(protocol))
+
+            fixture.repository.recover()
+            advanceUntilIdle()
+
+            assertEquals(
+                "error=$error",
+                RepositoryState.RecoveryBlocked,
+                fixture.repository.state.value,
+            )
+            assertEquals(
+                "error=$error",
+                BindingJournalState.RECOVERY_BLOCKED,
                 fixture.store.load()?.state,
             )
             fixture.repository.shutdown()
@@ -956,19 +1242,17 @@ class DeviceLinkRepositoryTest {
             fixture.repository.state.value,
         )
         assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
-        assertEquals(
-            listOf(
-                LinkDiagnosticEvent(
-                    operation = LinkDiagnosticOperation.RECOVER,
-                    stage = LinkDiagnosticStage.CONNECT,
-                    domain = LinkErrorDomain.PROTOCOL,
-                    reason = LinkDiagnosticReason.CONTRACT_MISMATCH,
-                    check = LinkDiagnosticCheck.PUBLIC_STATE_PROTOCOL_VERSION,
-                    journalState = LinkDiagnosticJournalState.COMMIT_UNKNOWN,
-                ),
-            ),
-            diagnostics,
+        /* The failure schedules the bounded expiry retry: three more
+         * attempts run inside the test scheduler with the same outcome. */
+        val expectedEvent = LinkDiagnosticEvent(
+            operation = LinkDiagnosticOperation.RECOVER,
+            stage = LinkDiagnosticStage.CONNECT,
+            domain = LinkErrorDomain.PROTOCOL,
+            reason = LinkDiagnosticReason.MALFORMED_WIRE,
+            check = LinkDiagnosticCheck.PUBLIC_STATE_WIRE,
+            journalState = LinkDiagnosticJournalState.COMMIT_UNKNOWN,
         )
+        assertEquals(List(4) { expectedEvent }, diagnostics)
         fixture.repository.shutdown()
     }
 
@@ -1010,7 +1294,7 @@ class DeviceLinkRepositoryTest {
     }
 
     @Test
-    fun recoveryWithReplacedCredentialClearsJournal() = runTest {
+    fun recoveryWithMismatchedCredentialKeepsCommitUnknownForRetry() = runTest {
         val protocol = FakeLinkDeviceProtocol(recoveryCredentialMatches = false)
         protocol.committed = true
         val fixture = harness(protocol, this, protocol.applicationPassword)
@@ -1020,8 +1304,11 @@ class DeviceLinkRepositoryTest {
         repository.recover()
         advanceUntilIdle()
 
-        assertEquals(RepositoryState.Idle, repository.state.value)
-        assertEquals(BindingJournalState.NONE, fixture.store.load()?.state)
+        assertEquals(
+            RepositoryState.Failed(LinkErrorDomain.RECOVERY_PENDING),
+            repository.state.value,
+        )
+        assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
         repository.shutdown()
     }
 
@@ -1045,19 +1332,26 @@ class DeviceLinkRepositoryTest {
 
         assertEquals(RepositoryState.Failed(LinkErrorDomain.AUTHENTICATION), repository.state.value)
         assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
-        assertEquals(
-            listOf(
-                LinkDiagnosticEvent(
-                    operation = LinkDiagnosticOperation.RECOVER,
-                    stage = LinkDiagnosticStage.SECURITY_BOOTSTRAP,
-                    domain = LinkErrorDomain.AUTHENTICATION,
-                    reason = LinkDiagnosticReason.AUTHENTICATION,
-                    check = LinkDiagnosticCheck.RECOVERY_CANDIDATES,
-                    journalState = LinkDiagnosticJournalState.COMMIT_UNKNOWN,
-                ),
-            ),
-            diagnostics,
+        /* The failure schedules the bounded expiry retry: three more
+         * attempts run inside the test scheduler, each failing immediately
+         * with NoRecoveryCandidate because the candidate was rejected. */
+        val initialEvent = LinkDiagnosticEvent(
+            operation = LinkDiagnosticOperation.RECOVER,
+            stage = LinkDiagnosticStage.SECURITY_BOOTSTRAP,
+            domain = LinkErrorDomain.AUTHENTICATION,
+            reason = LinkDiagnosticReason.AUTHENTICATION,
+            check = LinkDiagnosticCheck.RECOVERY_CANDIDATES,
+            journalState = LinkDiagnosticJournalState.COMMIT_UNKNOWN,
         )
+        val retryEvent = LinkDiagnosticEvent(
+            operation = LinkDiagnosticOperation.RECOVER,
+            stage = LinkDiagnosticStage.CONNECT,
+            domain = LinkErrorDomain.TRANSPORT,
+            reason = LinkDiagnosticReason.TRANSPORT,
+            check = null,
+            journalState = LinkDiagnosticJournalState.COMMIT_UNKNOWN,
+        )
+        assertEquals(listOf(initialEvent) + List(3) { retryEvent }, diagnostics)
         repository.shutdown()
     }
 
@@ -1265,8 +1559,8 @@ class DeviceLinkRepositoryTest {
                     operation = LinkDiagnosticOperation.BIND,
                     stage = LinkDiagnosticStage.SNAPSHOT,
                     domain = LinkErrorDomain.PROTOCOL,
-                    reason = LinkDiagnosticReason.CONTRACT_MISMATCH,
-                    check = LinkDiagnosticCheck.SNAPSHOT_EVENT_SEQUENCE_ZERO,
+                    reason = LinkDiagnosticReason.MALFORMED_WIRE,
+                    check = null,
                     journalState = LinkDiagnosticJournalState.COMMITTED,
                 ),
             ),
@@ -1300,8 +1594,8 @@ class DeviceLinkRepositoryTest {
                     operation = LinkDiagnosticOperation.REFRESH,
                     stage = LinkDiagnosticStage.SNAPSHOT,
                     domain = LinkErrorDomain.PROTOCOL,
-                    reason = LinkDiagnosticReason.CONTRACT_MISMATCH,
-                    check = LinkDiagnosticCheck.SNAPSHOT_EVENT_SEQUENCE_ZERO,
+                    reason = LinkDiagnosticReason.MALFORMED_WIRE,
+                    check = null,
                     journalState = LinkDiagnosticJournalState.UNAVAILABLE,
                 ),
                 LinkDiagnosticEvent(
@@ -1374,18 +1668,24 @@ class DeviceLinkRepositoryTest {
         fixture.repository.shutdown()
     }
 
-    private fun prepared(protocol: FakeLinkDeviceProtocol): BindingJournal =
+    private fun prepared(
+        protocol: FakeLinkDeviceProtocol,
+        expiresAtMillis: Long = 100_000,
+    ): BindingJournal =
         BindingJournal.NONE.prepare(
             bootId = 42,
             authorizationTxnId = protocol.txnId,
             credentialId = protocol.credentialId,
             wrappedCredential = protocol.applicationPassword,
-            expiresAtMillis = 100_000,
+            expiresAtMillis = expiresAtMillis,
             nowMillis = 0,
         )
 
-    private fun commitUnknown(protocol: FakeLinkDeviceProtocol): BindingJournal =
-        prepared(protocol).markCommitInFlight(1)
+    private fun commitUnknown(
+        protocol: FakeLinkDeviceProtocol,
+        expiresAtMillis: Long = 100_000,
+    ): BindingJournal =
+        prepared(protocol, expiresAtMillis).markCommitInFlight(1)
 
     private fun harness(
         protocol: FakeLinkDeviceProtocol,
@@ -1404,7 +1704,7 @@ class DeviceLinkRepositoryTest {
         val store = FakeJournalStore()
         val vault = FakeCredentialVault()
         val repository = DeviceLinkRepository(
-            transportFactory = { _ -> transport },
+            transportFactory = { _, _, _ -> transport },
             vault = vault,
             journalStore = store,
             clock = { scope.testScheduler.currentTime },
@@ -1417,10 +1717,10 @@ class DeviceLinkRepositoryTest {
     }
 
     private fun validQr() = LinkQrParser.parse(
-        "{\"ver\":\"link-v1\",\"name\":\"MT\"," +
-            "\"service\":\"3e203192-b4bb-4e59-a28a-3d1157854ea3\"," +
-            "\"discriminator\":\"782r\",\"pop\":\"AAECAwQFBgcICQoLDA0ODw\"," +
-            "\"expires_in_ms\":600000}",
+        "{\"ver\":\"link-v2\",\"name\":\"MT\"," +
+            "\"service\":\"2c77e48c-c510-4230-8d05-63d036dc038b\"," +
+            "\"discriminator\":\"qrvM\",\"pop\":\"AAECAwQFBgcICQoLDA0ODw\"," +
+            "\"expires_in_ms\":120000}",
     )
 
     private data class Harness(

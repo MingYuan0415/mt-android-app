@@ -11,10 +11,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.microtech.link.LinkErrorDomain
 import com.microtech.link.RepositoryState
-import com.microtech.link.contract.v1.AuthorizationState
-import com.microtech.link.contract.v1.BindingState
-import com.microtech.link.contract.v1.LinkState
 import com.microtech.link.storage.BindingJournal
+import com.microtech.link.wire.LinkState
 import com.microtech.ui.theme.MicroTechTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -247,12 +245,27 @@ class DeviceLinkHomeScreenTest {
         nowMillis = 2,
     )
 
-    private fun readySnapshot(): LinkState = LinkState.newBuilder()
-        .setBootId(42)
-        .setBindingState(BindingState.BINDING_STATE_BOUND)
-        .setAuthorizationState(AuthorizationState.AUTHORIZATION_STATE_AUTHORIZED)
-        .setEncrypted(true)
-        .setSecureConnectionsBondVerified(true)
-        .setIdentityKnown(true)
-        .build()
+    private fun readySnapshot(): LinkState {
+        val flags = LinkState.FLAG_BOUND or
+            LinkState.FLAG_AUTHENTICATED or
+            LinkState.FLAG_AUTHORIZED
+        return LinkState.parse(
+            byteArrayOf(2, 0, 2, 0) +
+                byteArrayOf(
+                    (flags and 0xff).toByte(),
+                    ((flags ushr 8) and 0xff).toByte(),
+                    0,
+                    0,
+                ) +
+                longLe(42),
+        )
+    }
+
+    private fun longLe(value: Long): ByteArray {
+        val bytes = ByteArray(8)
+        for (i in 0 until 8) {
+            bytes[i] = ((value ushr (8 * i)) and 0xff).toByte()
+        }
+        return bytes
+    }
 }

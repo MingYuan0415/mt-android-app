@@ -1,91 +1,91 @@
 package com.microtech.link.wire
 
-import com.microtech.link.LinkConstants
 import com.microtech.link.LinkException
-import com.microtech.link.contract.v1.Envelope
-import com.microtech.link.contract.v1.EnvelopeFlag
-import com.microtech.link.contract.v1.GetAuthorizationRequest
-import com.microtech.link.contract.v1.PublicLinkState
-import com.microtech.link.contract.v1.Request
+import com.microtech.link.tlv.LinkError
 
+/**
+ * Device Link v2 application protocol layer: fixed 16-byte application
+ * header, LE16 response status, and Typed-TLV bodies. The protected payload
+ * is `header[16] || body` for requests and `header[16] || status[2] || body`
+ * for responses; the Security 2 transport byte is handled by `LinkSession`.
+ */
 object LinkWire {
-    fun parsePublicLinkState(value: ByteArray): PublicLinkState {
-        if (value.size > LinkConstants.PUBLIC_LINK_STATE_MAX_BYTES) {
-            throw LinkException.Protocol("public link state exceeds 20 bytes")
-        }
-        val state = runCatching { PublicLinkState.parseFrom(value) }.getOrElse {
-            throw LinkException.Protocol("malformed public link state", it)
-        }
-        validatePublicLinkState(state)
-        return state
-    }
 
-    fun validateEnvelope(envelope: Envelope) {
-        if (envelope.protocolMajor != LinkConstants.PROTOCOL_MAJOR) {
-            throw LinkException.Protocol("unsupported protocol major")
-        }
-        if (envelope.bootId == 0L) {
-            throw LinkException.Protocol("zero boot id")
-        }
-        val flags = envelope.flagsValueList
-        if (flags.size > 1) {
-            throw LinkException.Protocol("envelope flag must appear at most once")
-        }
-        if (flags.any { it != EnvelopeFlag.ENVELOPE_FLAG_RECOVERY_QUERY_VALUE }) {
-            throw LinkException.Protocol("unknown envelope flag")
-        }
-    }
+    data class Response(
+        val header: ApplicationHeader.Header,
+        val status: LinkError,
+        val body: ByteArray,
+    )
 
-    fun validatePublicLinkState(state: PublicLinkState) {
-        if (state.protocolMajor !in 0..127 || state.protocolMinor !in 0..127 ||
-            state.profileMajor !in 0..127 || state.profileMinor !in 0..127
-        ) {
-            throw LinkException.Protocol("version field exceeds single-byte varint")
-        }
-        if (state.bootId == 0L) {
-            throw LinkException.Protocol("zero boot id")
-        }
-        if (state.stateFlags and LinkConstants.PUBLIC_LINK_FLAG_MASK.inv() != 0) {
-            throw LinkException.Protocol("unknown public link state flag")
-        }
-        if (state.serializedSize > LinkConstants.PUBLIC_LINK_STATE_MAX_BYTES) {
-            throw LinkException.Protocol("public link state exceeds 20 bytes")
-        }
-    }
-
-    fun buildEnvelope(request: Request, bootId: Long): Envelope =
-        Envelope.newBuilder()
-            .setProtocolMajor(LinkConstants.PROTOCOL_MAJOR)
-            .setBootId(bootId)
-            .setRequest(request)
-            .build()
-
-    fun buildGetAuthorizationRequest(
-        credentialId: ByteArray,
-        requestId: Long,
+    fun buildRequest(
+        domainId: Int,
+        domainMajor: Int,
+        methodId: Int,
+        callId: Long,
         bootId: Long,
-    ): Envelope {
-        if (credentialId.size != LinkConstants.QR_POP_BYTES ||
-            credentialId.none { it != 0.toByte() }
-        ) {
-            throw LinkException.Protocol("credential id must be 16 nonzero bytes")
-        }
-        if (requestId == 0L) {
-            throw LinkException.Protocol("zero request id")
-        }
-        val request = Request.newBuilder()
-            .setRequestId(requestId)
-            .setGetAuthorization(
-                GetAuthorizationRequest.newBuilder()
-                    .setCredentialId(com.google.protobuf.ByteString.copyFrom(credentialId)),
-            )
-            .build()
-        return Envelope.newBuilder()
-            .setProtocolMajor(LinkConstants.PROTOCOL_MAJOR)
-            .setBootId(bootId)
-            .addFlags(EnvelopeFlag.ENVELOPE_FLAG_RECOVERY_QUERY)
-            .setRequest(request)
-            .build()
+        body: ByteArray,
+        recovery: Boolean = false,
+    ): ByteArray {
+        val header = ApplicationHeader.encodeRequest(
+            domainId = domainId,
+            domainMajor = domainMajor,
+            methodId = methodId,
+            callId = callId,
+            bootId = bootId,
+            recovery = recovery,
+        )
+        return header + body
     }
 
+    /**
+     * Parses a protected response and validates the full echo identity
+     * (domain, major, method, call id, boot id) and the status byte rules.
+     * A body is present only for a status listed in [bodyStatuses]; every
+     * other status must carry an empty body.
+     */
+    fun parseResponse(
+        payload: ByteArray,
+        expectedDomainId: Int,
+        expectedMajor: Int,
+        expectedMethodId: Int,
+        expectedCallId: Long,
+        expectedBootId: Long,
+        bodyStatuses: Set<LinkError>,
+    ): Response {
+        if (payload.size < ApplicationHeader.BYTES + 2) {
+            throw LinkException.Protocol("response is shorter than header plus status")
+        }
+        val header = ApplicationHeader.parse(
+            payload.copyOfRange(0, ApplicationHeader.BYTES),
+            ApplicationHeader.KIND_RESPONSE,
+        )
+        if (header.domainId != expectedDomainId ||
+            header.domainMajor != expectedMajor ||
+            header.methodId != expectedMethodId ||
+            header.callId != expectedCallId ||
+            header.bootId != expectedBootId
+        ) {
+            throw LinkException.Protocol("response header does not echo the request identity")
+        }
+        val statusLow = payload[ApplicationHeader.BYTES].toInt() and 0xff
+        val statusHigh = payload[ApplicationHeader.BYTES + 1].toInt() and 0xff
+        if (statusHigh != 0) {
+            throw LinkException.Protocol("response status high byte must be zero")
+        }
+        val status = LinkError.fromValue(statusLow.toLong())
+        val body = payload.copyOfRange(ApplicationHeader.BYTES + 2, payload.size)
+        try {
+            if (status !in bodyStatuses) {
+                if (body.isNotEmpty()) {
+                    throw LinkException.Protocol(
+                        "status $status must carry an empty body",
+                    )
+                }
+            }
+        } catch (error: LinkException) {
+            body.fill(0)
+            throw error
+        }
+        return Response(header, status, body)
+    }
 }

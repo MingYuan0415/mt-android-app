@@ -10,34 +10,38 @@ import org.junit.Test
 
 class LinkServiceDataParserTest {
     @Test
-    fun parsesFrameworkServiceDataWithoutUuidPrefix() {
+    fun parsesPublicDiscoveryServiceData() {
         val advertisement = LinkServiceDataParser.parse(
-            byteArrayOf(0x01, 0x01, 0xef.toByte(), 0xcd.toByte(), 0xab.toByte()),
+            byteArrayOf(0x02, 0x00, 0x12, 0x34, 0x56),
             shortName = "MT",
         )
 
         assertEquals(LinkConstants.SERVICE_UUID, advertisement.serviceUuid)
-        assertTrue(advertisement.bindable)
-        assertEquals(0xABCDEF, advertisement.discriminator)
+        assertTrue(advertisement.publicDiscovery)
+        assertFalse(advertisement.bindable)
+        assertEquals(0x563412, advertisement.identifier)
         assertEquals("MT", advertisement.shortName)
     }
 
     @Test
-    fun parsesBoundServiceData() {
-        val advertisement = LinkServiceDataParser.parse(byteArrayOf(0x01, 0x00, 0x00, 0x00, 0x00))
+    fun parsesBindableServiceData() {
+        val advertisement = LinkServiceDataParser.parse(
+            byteArrayOf(0x02, 0x01, 0xa1.toByte(), 0xb2.toByte(), 0xc3.toByte()),
+        )
 
-        assertFalse(advertisement.bindable)
-        assertEquals(0, advertisement.discriminator)
+        assertTrue(advertisement.bindable)
+        assertFalse(advertisement.publicDiscovery)
+        assertEquals(0xc3b2a1, advertisement.discriminator)
     }
 
     @Test
-    fun rejectsWrongLengthVersionFlagsAndDiscriminatorSemantics() {
+    fun rejectsWrongLengthVersionFlagsAndIdentifierSemantics() {
         val invalid = listOf(
-            byteArrayOf(0x01, 0x01, 0xef.toByte(), 0xcd.toByte()),
-            byteArrayOf(0x02, 0x01, 0xef.toByte(), 0xcd.toByte(), 0xab.toByte()),
-            byteArrayOf(0x01, 0x02, 0xef.toByte(), 0xcd.toByte(), 0xab.toByte()),
-            byteArrayOf(0x01, 0x01, 0x00, 0x00, 0x00),
-            byteArrayOf(0x01, 0x00, 0xef.toByte(), 0xcd.toByte(), 0xab.toByte()),
+            byteArrayOf(0x02, 0x00, 0x12, 0x34),
+            byteArrayOf(0x01, 0x00, 0x12, 0x34, 0x56),
+            byteArrayOf(0x02, 0x02, 0x12, 0x34, 0x56),
+            byteArrayOf(0x02, 0x00, 0x00, 0x00, 0x00),
+            byteArrayOf(0x02, 0x01, 0x00, 0x00, 0x00),
         )
 
         invalid.forEach { serviceData ->

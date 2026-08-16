@@ -20,21 +20,50 @@ object LinkFrameCodec {
         if (value.size < LinkConstants.FRAMING_HEADER_BYTES) {
             throw LinkException.InvalidFrame("truncated fragment header")
         }
-        return LinkFrame(
-            version = value[0].toInt() and 0xff,
-            flags = value[1].toInt() and 0xff,
-            frameId = u16le(value, 2),
-            totalLength = u16le(value, 4),
-            offset = u16le(value, 6),
-            payload = value.copyOfRange(LinkConstants.FRAMING_HEADER_BYTES, value.size),
-        )
+        val version = value[0].toInt() and 0xff
+        val flags = value[1].toInt() and 0xff
+        val frameId = u16le(value, 2)
+        val totalLength = u16le(value, 4)
+        val offset = u16le(value, 6)
+        val payload = value.copyOfRange(LinkConstants.FRAMING_HEADER_BYTES, value.size)
+        /* Common header invariants are enforced by the codec itself; the
+         * reassembler applies the stateful sequence rules. */
+        if (version != LinkConstants.FRAMING_VERSION) {
+            throw LinkException.InvalidFrame("unsupported framing version")
+        }
+        if (flags and LinkConstants.FLAG_MASK.inv() != 0) {
+            throw LinkException.InvalidFrame("unknown framing flag bits")
+        }
+        if (frameId == 0) {
+            throw LinkException.InvalidFrame("zero frame id")
+        }
+        if (totalLength == 0) {
+            throw LinkException.InvalidFrame("zero total length")
+        }
+        if (offset >= totalLength) {
+            throw LinkException.InvalidFrame("offset must be below total length")
+        }
+        if (payload.isEmpty()) {
+            throw LinkException.InvalidFrame("empty fragment payload")
+        }
+        return LinkFrame(version, flags, frameId, totalLength, offset, payload)
     }
 
     fun encode(frame: LinkFrame): ByteArray {
+        if (frame.version != LinkConstants.FRAMING_VERSION) {
+            throw LinkException.InvalidFrame("unsupported framing version")
+        }
+        if (frame.flags and LinkConstants.FLAG_MASK.inv() != 0) {
+            throw LinkException.InvalidFrame("unknown framing flag bits")
+        }
         require(frame.frameId in 1..0xffff) { "frame id must be a nonzero 16-bit value" }
         require(frame.totalLength in 1..0xffff) { "total length must be a nonzero 16-bit value" }
         require(frame.offset in 0..0xffff) { "offset must be a 16-bit value" }
-        require(frame.offset + frame.payload.size <= 0xffff) { "frame exceeds total length" }
+        require(frame.offset < frame.totalLength) { "offset must be below total length" }
+        require(frame.payload.isNotEmpty()) { "fragment payload must not be empty" }
+        require(frame.offset + frame.payload.size <= frame.totalLength) {
+            "fragment exceeds total length"
+        }
         val value = ByteArray(LinkConstants.FRAMING_HEADER_BYTES + frame.payload.size)
         value[0] = frame.version.toByte()
         value[1] = frame.flags.toByte()

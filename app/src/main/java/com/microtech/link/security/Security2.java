@@ -345,6 +345,22 @@ public final class Security2 implements Security {
         wipeSecrets();
     }
 
+    /**
+     * AES-GCM crypt for one protected application message.
+     *
+     * <p>Counter convention (patch version 1): the session keeps one shared
+     * 32-bit counter that starts at 1 (read from the final four bytes of the
+     * Resp1 device nonce and validated at handshake completion) and is
+     * incremented after BOTH encrypt and decrypt, matching the ESP-IDF
+     * Security 2 adapter where every protected message in either direction
+     * consumes one counter value. The nonce is the first eight bytes of the
+     * device nonce followed by the counter in big-endian order.
+     *
+     * <p>Note: this convention is asserted by the in-repository handshake
+     * tests only; the pinned contract does not freeze the counter rule
+     * (the `security_adapter.json` fixture is descriptive). Real-device
+     * verification is tracked in DEVICE_LINK_HARDWARE_VALIDATION.md.
+     */
     private byte[] crypt(
         final int mode,
         final byte[] data,

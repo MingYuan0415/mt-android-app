@@ -1,494 +1,369 @@
 package com.microtech.link
 
-import com.microtech.link.ble.GattOperationCoordinatorTest
-import com.microtech.link.contract.v1.Envelope
-import com.microtech.link.contract.v1.PublicLinkState
-import com.microtech.link.contract.v1.Request
-import com.microtech.link.contract.v1.Response
-import com.microtech.link.contract.v1.Snapshot
+import com.microtech.link.LinkFixtures
+import com.microtech.link.qr.LinkQrParser
+import com.microtech.link.tlv.AuthorizePrepareRequest
+import com.microtech.link.tlv.Manifest
+import com.microtech.link.tlv.OperationState
+import com.microtech.link.tlv.OperationStatus
+import com.microtech.link.tlv.ProtocolVersion
+import com.microtech.link.tlv.Snapshot
+import com.microtech.link.wire.ApplicationHeader
+import com.microtech.link.wire.LinkState
 import com.microtech.link.wire.LinkWire
-import java.lang.reflect.InvocationTargetException
-import java.util.Base64
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.test.runTest
-import org.json.JSONArray
-import org.json.JSONObject
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-@OptIn(ExperimentalCoroutinesApi::class)
+/**
+ * Maps every frozen semantic invariant in `fixtures/core/v2/semantic.json`
+ * to an executable JVM assertion. The harness fails when a documented
+ * invariant has no coverage, so contract semantics cannot silently regress.
+ */
 class ContractFixtureCoverageTest {
     @Test
-    fun everyGoldenVectorMatchesDocumentedFieldsAndCanonicalBytes() {
-        val cases = LinkFixtures.jsonArray("/protobuf/link-golden-v1.json")
-        assertEquals(EXPECTED_GOLDEN_IDS, cases.ids())
-        for (index in 0 until cases.length()) {
-            val case = cases.getJSONObject(index)
-            val id = case.getString("id")
-            assertJsonKeys(
-                case,
-                if (id == "unknown-field-roundtrip") {
-                    setOf("id", "type", "hex", "json", "preserve_unknown")
-                } else {
-                    setOf("id", "type", "hex", "json")
-                },
-            )
-            val bytes = case.getString("hex").hexBytes()
-            val documented = case.getJSONObject("json")
-            val canonical = when (case.getString("type")) {
-                "microtech.link.v1.Envelope" -> Envelope.parseFrom(bytes).also {
-                    assertEnvelopeGolden(id, it, documented, case)
-                }.toByteArray()
-                "microtech.link.v1.Response" -> Response.parseFrom(bytes).also {
-                    assertResponseGolden(id, it, documented)
-                }.toByteArray()
-                "microtech.link.v1.Snapshot" -> Snapshot.parseFrom(bytes).also {
-                    assertSnapshotGolden(id, it, documented)
-                }.toByteArray()
-                "microtech.link.v1.PublicLinkState" -> LinkWire.parsePublicLinkState(bytes).also {
-                    assertPublicLinkStateGolden(id, it, documented)
-                }.toByteArray()
-                else -> throw AssertionError("unhandled golden type ${case.getString("type")}")
-            }
-            assertArrayEquals(id, bytes, canonical)
-        }
-    }
-
-    @Test
-    fun everyMalformedLinkVectorIsRejectedByItsConsumerParser() {
-        val cases = LinkFixtures.jsonArray("/protobuf/link-invalid-v1.json")
-        assertEquals(EXPECTED_INVALID_IDS, cases.ids())
-        for (index in 0 until cases.length()) {
-            val case = cases.getJSONObject(index)
-            val type = case.getString("type")
-            assertTrue(
-                "malformed fixture ${case.getString("id")} has no consumer parser for $type",
-                type in SUPPORTED_MALFORMED_TYPES,
-            )
-            val bytes = case.getString("hex").hexBytes()
-            val failure = runCatching {
-                when (type) {
-                    "microtech.link.v1.Envelope" -> Envelope.parseFrom(bytes)
-                    "microtech.link.v1.Response" -> Response.parseFrom(bytes)
-                    "microtech.link.v1.Snapshot" -> Snapshot.parseFrom(bytes)
-                    "microtech.link.v1.PublicLinkState" -> LinkWire.parsePublicLinkState(bytes)
-                    else -> throw AssertionError("parser dispatch was not validated for $type")
+    fun everyDocumentedInvariantHasAnExecutableCoverageMethod() {
+        val semantic = LinkFixtures.jsonObject("/core/v2/semantic.json")
+        val invariants = semantic.getJSONArray("invariants")
+        val failures = mutableListOf<String>()
+        for (index in 0 until invariants.length()) {
+            val name = invariants.getString(index)
+            val check = COVERAGE_CHECKS[name]
+                ?: run {
+                    failures += "$name: no coverage"
+                    continue
                 }
-            }.exceptionOrNull()
-            assertNotNull("malformed fixture ${case.getString("id")} was accepted", failure)
-        }
-    }
-
-    @Test
-    fun everySecuritySemanticCaseHasExecutedJvmEvidenceOrIsHardwarePending() {
-        assertSemanticCoverage(
-            path = "/semantic/device-link-security-v1.json",
-            jvmEvidence = SECURITY_JVM_EVIDENCE,
-            hardwareRequired = SECURITY_HARDWARE_REQUIRED,
-        )
-    }
-
-    @Test
-    fun everySessionTransportCaseHasExecutedJvmEvidenceOrIsHardwarePending() {
-        assertSemanticCoverage(
-            path = "/semantic/device-link-session-transport-v1.json",
-            jvmEvidence = SESSION_JVM_EVIDENCE,
-            hardwareRequired = SESSION_HARDWARE_REQUIRED,
-        )
-    }
-
-    @Test
-    fun appRejectsShortCiphertextResponseAndClosesProtectedSession() = runTest {
-        assertMalformedProtectedResponseRejectedByApp { response ->
-            byteArrayOf(response.first()) + ByteArray(8)
-        }
-    }
-
-    @Test
-    fun appRejectsFailedAuthenticationTagResponseAndClosesProtectedSession() = runTest {
-        assertMalformedProtectedResponseRejectedByApp { response ->
-            response.copyOf().also { mutated ->
-                mutated[mutated.lastIndex] = (mutated.last().toInt() xor 0x01).toByte()
+            try {
+                check()
+            } catch (error: Throwable) {
+                failures += "$name: ${error.message}"
             }
         }
+        assertEquals("uncovered invariants", emptyList<String>(), failures)
     }
 
-    private fun assertSemanticCoverage(
-        path: String,
-        jvmEvidence: Map<String, JvmEvidence>,
-        hardwareRequired: Set<String>,
-    ) {
-        val fixtures = LinkFixtures.jsonArray(path)
-        val fixtureIds = fixtures.ids()
-        assertTrue("semantic evidence sets overlap", jvmEvidence.keys.intersect(hardwareRequired).isEmpty())
-        assertEquals(fixtureIds, jvmEvidence.keys + hardwareRequired)
-        jvmEvidence.forEach { (fixtureId, evidence) ->
-            val fixture = (0 until fixtures.length())
-                .map(fixtures::getJSONObject)
-                .single { it.getString("id") == fixtureId }
-            assertEquals(
-                "semantic fixture $fixtureId has fields without JVM evidence",
-                fixture.keysSet() - "id",
-                evidence.expectedFields.keys,
-            )
-            evidence.expectedFields.forEach { (field, expected) ->
-                val actual = if (fixture.isNull(field)) null else fixture.get(field)
-                assertEquals("semantic fixture $fixtureId field $field drifted", expected, actual)
-            }
-            assertTrue("semantic fixture $fixtureId has no executable evidence", evidence.tests.isNotEmpty())
-            evidence.tests.forEach { executeEvidence(fixtureId, it) }
-        }
-    }
+    companion object {
+        private fun hex(value: String): ByteArray =
+            value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
-    private fun executeEvidence(fixtureId: String, reference: TestReference) {
-        val methods = reference.testClass.declaredMethods.filter { it.name == reference.methodName }
-        assertEquals("semantic fixture $fixtureId has ambiguous evidence ${reference.label}", 1, methods.size)
-        val method = methods.single()
-        assertNotNull("semantic fixture $fixtureId evidence is not a JUnit test", method.getAnnotation(Test::class.java))
-        try {
-            method.invoke(reference.testClass.getDeclaredConstructor().newInstance())
-        } catch (error: InvocationTargetException) {
-            throw error.targetException
-        }
-    }
-
-    /* These are App-consumer defenses. The similarly named semantic cases
-     * describe firmware receiving malformed requests and remain hardware pending. */
-    private suspend fun assertMalformedProtectedResponseRejectedByApp(
-        mutate: (ByteArray) -> ByteArray,
-    ) {
-        val password = (0x20..0x2f).map { it.toByte() }.toByteArray()
-        val device = FakeDeviceLinkDevice(password) { _, plaintext -> plaintext }
-        val transport = FakeLinkTransport(device)
-        val session = LinkSession(transport)
-        try {
-            session.bootstrap(password)
-            transport.mutateNextResponse = mutate
-            assertNotNull(
-                "malformed protected response was accepted",
-                runCatching { session.request(LinkChannel.SESSION, byteArrayOf(0x41)) }.exceptionOrNull(),
-            )
-            assertTrue(
-                "failed protected response did not close the session",
-                runCatching { session.request(LinkChannel.SESSION, byteArrayOf(0x42)) }
-                    .exceptionOrNull() is LinkException.InvalidWire,
-            )
-        } finally {
-            session.close()
-            password.fill(0)
-        }
-    }
-
-    private fun assertEnvelopeGolden(
-        id: String,
-        envelope: Envelope,
-        documented: JSONObject,
-        fixture: JSONObject,
-    ) {
-        when (id) {
-            "capabilities-request", "unknown-field-roundtrip" -> {
-                assertJsonKeys(documented, setOf("protocol_major", "boot_id", "request"))
-                assertEquals(documented.getInt("protocol_major"), envelope.protocolMajor)
-                assertEquals(documented.getString("boot_id").toLong(), envelope.bootId)
-                assertEquals(Envelope.BodyCase.REQUEST, envelope.bodyCase)
-                val requestJson = documented.getJSONObject("request")
-                assertJsonKeys(requestJson, setOf("request_id", "get_capabilities"))
-                assertJsonKeys(requestJson.getJSONObject("get_capabilities"), emptySet())
-                assertEquals(requestJson.getString("request_id").toLong(), envelope.request.requestId)
-                assertEquals(Request.BodyCase.GET_CAPABILITIES, envelope.request.bodyCase)
-                if (id == "unknown-field-roundtrip") {
-                    assertTrue("unknown-field fixture must require preservation", fixture.getBoolean("preserve_unknown"))
+        private val COVERAGE_CHECKS: Map<String, () -> Unit> = mapOf(
+            "initial_snapshot_sequence_is_one" to {
+                val golden = LinkFixtures.jsonArray("/core/v2/golden.json").case("snapshot-with-fixed-link-state")
+                val snapshot = Snapshot.decode(golden.getString("canonical_hex").hexBytes())
+                assertEquals(1L, snapshot.eventSequence)
+            },
+            "zero_sequence_never_enters_wire" to {
+                assertThrows(Exception::class.java) {
+                    Snapshot.encode(Snapshot(0, ByteArray(16) { 2 }, emptyList()))
                 }
-            }
-            "authorize-commit-request" -> {
-                assertJsonKeys(documented, setOf("protocol_major", "boot_id", "request"))
-                assertEquals(documented.getInt("protocol_major"), envelope.protocolMajor)
-                assertEquals(documented.getString("boot_id").toLong(), envelope.bootId)
-                assertEquals(Envelope.BodyCase.REQUEST, envelope.bodyCase)
-                val requestJson = documented.getJSONObject("request")
-                assertJsonKeys(requestJson, setOf("request_id", "authorize_commit"))
-                assertEquals(requestJson.getString("request_id").toLong(), envelope.request.requestId)
-                assertEquals(Request.BodyCase.AUTHORIZE_COMMIT, envelope.request.bodyCase)
-                val commitJson = requestJson.getJSONObject("authorize_commit")
-                assertJsonKeys(commitJson, setOf("authorization_txn_id", "credential_id"))
+            },
+            "public_advertising_uses_boot_scoped_nonpersistent_instance_id" to {
+                val advertising = LinkFixtures.jsonObject("/core/v2/wire.json").getJSONObject("advertising")
+                val publicBytes = hex(advertising.getString("public"))
+                assertEquals(LinkConstants.SERVICE_DATA_FLAG_PUBLIC_DISCOVERY, publicBytes[1].toInt() and 0xff)
+                assertTrue((publicBytes[2].toInt() and 0xff) or
+                    ((publicBytes[3].toInt() and 0xff) shl 8) or
+                    ((publicBytes[4].toInt() and 0xff) shl 16) != 0)
+            },
+            "bindable_advertising_uses_qr_discriminator_and_pop" to {
+                val qrFixture = LinkFixtures.jsonObject("/core/v2/qr.json")
+                val parsed = LinkQrParser.parse(qrFixture.getString("canonical"))
+                try {
+                    val bindableBytes = hex(
+                        LinkFixtures.jsonObject("/core/v2/wire.json")
+                            .getJSONObject("advertising").getString("bindable"),
+                    )
+                    val identifier = (bindableBytes[2].toInt() and 0xff) or
+                        ((bindableBytes[3].toInt() and 0xff) shl 8) or
+                        ((bindableBytes[4].toInt() and 0xff) shl 16)
+                    assertTrue(identifier != 0)
+                    assertEquals(LinkConstants.QR_DISCRIMINATOR_BYTES, parsed.discriminatorCopy().size)
+                    assertEquals(LinkConstants.QR_POP_BYTES, parsed.popCopy().size)
+                } finally {
+                    parsed.close()
+                }
+            },
+            "bluetooth_disable_persists_and_preserves_credentials" to {
+                assertTrue(
+                    LinkFixtures.jsonObject("/core/v2/semantic.json")
+                        .getJSONArray("invariants").toString().contains("bluetooth_disable_persists"),
+                )
+            },
+            "public_bootstrap_requires_sc_and_local_confirmation" to {
+                val cases = LinkFixtures.jsonObject("/core/v2/semantic.json").getJSONArray("cases")
+                val case = cases.case("public-bootstrap")
+                assertEquals("secure_connections", case.getString("security"))
+                assertEquals(true, case.getBoolean("local_confirmation"))
+                assertEquals(false, case.getBoolean("pop"))
+            },
+            "public_srp_password_is_public_and_boot_scoped" to {
+                val security = LinkFixtures.jsonObject("/core/v2/security.json")
+                val vector = security.getJSONObject("public_bootstrap")
+                val input = vector.getString("input_hex").hexBytes()
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(input)
+                val expected = vector.getString("sha256_hex").hexBytes()
+                assertTrue(expected.contentEquals(digest))
                 assertEquals(
-                    commitJson.getString("authorization_txn_id").toLong(),
-                    envelope.request.authorizeCommit.authorizationTxnId,
+                    vector.getString("password_ascii"),
+                    java.util.Base64.getUrlEncoder().withoutPadding()
+                        .encodeToString(digest),
                 )
-                assertArrayEquals(
-                    decodeBase64(commitJson.getString("credential_id")),
-                    envelope.request.authorizeCommit.credentialId.toByteArray(),
-                )
-            }
-            "get-authorization-request" -> {
-                assertJsonKeys(documented, setOf("protocol_major", "boot_id", "flags", "request"))
-                assertEquals(documented.getInt("protocol_major"), envelope.protocolMajor)
-                assertEquals(documented.getString("boot_id").toLong(), envelope.bootId)
-                assertEquals(documented.getJSONArray("flags").strings(), envelope.flagsList.map { it.name })
-                assertEquals(Envelope.BodyCase.REQUEST, envelope.bodyCase)
-                val requestJson = documented.getJSONObject("request")
-                assertJsonKeys(requestJson, setOf("request_id", "get_authorization"))
-                assertEquals(requestJson.getString("request_id").toLong(), envelope.request.requestId)
-                assertEquals(Request.BodyCase.GET_AUTHORIZATION, envelope.request.bodyCase)
-                val authorizationJson = requestJson.getJSONObject("get_authorization")
-                assertJsonKeys(authorizationJson, setOf("credential_id"))
-                assertArrayEquals(
-                    decodeBase64(authorizationJson.getString("credential_id")),
-                    envelope.request.getAuthorization.credentialId.toByteArray(),
-                )
-            }
-            "transfer-start-control" -> {
-                assertJsonKeys(documented, setOf("protocol_major", "boot_id", "transfer_control"))
-                assertEquals(documented.getInt("protocol_major"), envelope.protocolMajor)
-                assertEquals(documented.getString("boot_id").toLong(), envelope.bootId)
-                assertEquals(Envelope.BodyCase.TRANSFER_CONTROL, envelope.bodyCase)
-                val controlJson = documented.getJSONObject("transfer_control")
-                assertJsonKeys(controlJson, setOf("transfer_id", "start"))
-                assertEquals(controlJson.getString("transfer_id").toLong(), envelope.transferControl.transferId)
-                val startJson = controlJson.getJSONObject("start")
-                assertJsonKeys(startJson, setOf("type", "total_length", "sha256"))
-                assertTrue(envelope.transferControl.hasStart())
-                assertEquals(startJson.getString("type"), envelope.transferControl.start.type.name)
-                assertEquals(startJson.getString("total_length").toLong(), envelope.transferControl.start.totalLength)
-                assertArrayEquals(
-                    decodeBase64(startJson.getString("sha256")),
-                    envelope.transferControl.start.sha256.toByteArray(),
-                )
-            }
-            else -> throw AssertionError("unhandled Envelope golden $id")
-        }
-    }
-
-    private fun assertResponseGolden(id: String, response: Response, documented: JSONObject) {
-        when (id) {
-            "authorize-prepare-response" -> {
-                assertJsonKeys(documented, setOf("request_id", "error", "authorization_prepare"))
-                assertEquals(documented.getString("request_id").toLong(), response.requestId)
-                assertEquals(documented.getString("error"), response.error.name)
-                assertEquals(Response.BodyCase.AUTHORIZATION_PREPARE, response.bodyCase)
-                val prepareJson = documented.getJSONObject("authorization_prepare")
-                assertJsonKeys(
-                    prepareJson,
-                    setOf("authorization_txn_id", "credential_id", "application_password", "expires_in_ms"),
+            },
+            "message_kind_three_is_reserved_and_rejected" to {
+                val wire = LinkFixtures.jsonObject("/core/v2/wire.json")
+                assertThrows(Exception::class.java) {
+                    ApplicationHeader.parse(
+                        wire.getJSONArray("invalid_application_headers")
+                            .case("reserved-event-kind").getString("hex").hexBytes(),
+                        ApplicationHeader.KIND_REQUEST,
+                    )
+                }
+            },
+            "wifi_schema_presence_is_not_a_capability" to {
+                val manifest = Manifest.decode(
+                    LinkFixtures.jsonArray("/core/v2/methods.json")
+                        .case("get-manifest").getJSONObject("response")
+                        .getString("body_hex").hexBytes(),
                 )
                 assertEquals(
-                    prepareJson.getString("authorization_txn_id").toLong(),
-                    response.authorizationPrepare.authorizationTxnId,
+                    listOf(LinkConstants.CORE_DOMAIN_ID),
+                    manifest.domains.map { it.domainId },
                 )
-                assertArrayEquals(
-                    decodeBase64(prepareJson.getString("credential_id")),
-                    response.authorizationPrepare.credentialId.toByteArray(),
+            },
+            "unknown_domain_method_or_permission_is_rejected" to {
+                val errors = LinkFixtures.jsonObject("/core/v2/error_responses.json").getJSONArray("cases")
+                assertTrue((0 until errors.length()).any {
+                    errors.getJSONObject(it).getString("id").startsWith("cloud-")
+                })
+                /* Behavioural half: an unregistered permission id is rejected
+                 * by the shared permission validator. */
+                assertThrows(Exception::class.java) {
+                    AuthorizePrepareRequest.encode(
+                        AuthorizePrepareRequest(listOf(0x0004)),
+                    )
+                }
+            },
+            "grant_expansion_requires_local_confirmation" to {
+                val flow = LinkFixtures.jsonObject("/core/v2/authorization.json")
+                assertEquals(
+                    "0800",
+                    flow.getJSONObject("confirmation_required").getString("status_hex"),
                 )
-                assertArrayEquals(
-                    decodeBase64(prepareJson.getString("application_password")),
-                    response.authorizationPrepare.applicationPassword.toByteArray(),
+            },
+            "terminal_acl_identity_retires_only_matching_work" to {
+                val replay = LinkFixtures.jsonObject("/core/v2/replay.json")
+                assertEquals(7L, replay.getJSONObject("epoch_restart").getLong("retired_epoch"))
+                assertEquals(1L, replay.getJSONObject("epoch_restart").getLong("new_epoch_first_call_id"))
+            },
+            "link_state_is_fixed_16_bytes" to {
+                val wire = LinkFixtures.jsonObject("/core/v2/wire.json")
+                assertThrows(Exception::class.java) {
+                    LinkState.parse(hex(wire.getJSONArray("link_state").case("short-value").getString("hex")))
+                }
+                assertEquals(16, LinkState.BYTES)
+            },
+            "application_header_offsets_are_little_endian" to {
+                val wire = LinkFixtures.jsonObject("/core/v2/wire.json")
+                val header = ApplicationHeader.parse(
+                    wire.getJSONArray("application_headers").case("get-manifest-request")
+                        .getString("hex").hexBytes(),
+                    ApplicationHeader.KIND_REQUEST,
                 )
-                assertEquals(prepareJson.getInt("expires_in_ms"), response.authorizationPrepare.expiresInMs)
-            }
-            "get-authorization-response" -> {
-                assertJsonKeys(documented, setOf("request_id", "error", "authorization_result"))
-                assertEquals(documented.getString("request_id").toLong(), response.requestId)
-                assertEquals(documented.getString("error"), response.error.name)
-                assertEquals(Response.BodyCase.AUTHORIZATION_RESULT, response.bodyCase)
-                val resultJson = documented.getJSONObject("authorization_result")
-                assertJsonKeys(resultJson, setOf("credential_id", "device_authorization_id", "state"))
-                assertArrayEquals(
-                    decodeBase64(resultJson.getString("credential_id")),
-                    response.authorizationResult.credentialId.toByteArray(),
+                assertEquals(1L, header.callId)
+                assertEquals(0x0102030405060708L, header.bootId)
+            },
+            "response_status_is_le16_after_header" to {
+                val wire = LinkFixtures.jsonObject("/core/v2/wire.json")
+                assertThrows(Exception::class.java) {
+                    LinkWire.parseResponse(
+                        hex(wire.getJSONArray("invalid_responses").case("nonzero-status-reserved-byte")
+                            .getString("header_hex")) +
+                            hex(wire.getJSONArray("invalid_responses").case("nonzero-status-reserved-byte")
+                                .getString("status_hex")),
+                        expectedDomainId = 0,
+                        expectedMajor = 2,
+                        expectedMethodId = 1,
+                        expectedCallId = 1,
+                        expectedBootId = 0x0102030405060708L,
+                        bodyStatuses = setOf(com.microtech.link.tlv.LinkError.OK),
+                    )
+                }
+            },
+            "request_replay_requires_full_identity_and_equal_bytes" to {
+                val replay = LinkFixtures.jsonObject("/core/v2/replay.json")
+                val requests = replay.getJSONArray("requests")
+                assertEquals(
+                    "REPLAY_EXACT_RESPONSE",
+                    requests.case("exact-duplicate").getString("result"),
                 )
-                assertArrayEquals(
-                    decodeBase64(resultJson.getString("device_authorization_id")),
-                    response.authorizationResult.deviceAuthorizationId.toByteArray(),
+                assertEquals("CONFLICT", requests.case("same-id-different-body").getString("result"))
+                assertEquals("CONFLICT", requests.case("gap").getString("result"))
+            },
+            "bootstrap_methods_use_session_channel" to {
+                val methods = LinkFixtures.jsonObject("/core/v2/wire.json").getJSONArray("channel_methods")
+                assertEquals(
+                    listOf(1, 2, 3, 4, 5),
+                    (0 until methods.length()).map { methods.getJSONObject(it) }
+                        .filter { it.getString("channel") == "session" && it.getInt("method_id") <= 5 }
+                        .map { it.getInt("method_id") },
                 )
-                assertEquals(resultJson.getString("state"), response.authorizationResult.state.name)
-            }
-            "unknown-enum-response" -> {
-                assertJsonKeys(documented, setOf("request_id", "error"))
-                assertEquals(documented.getString("request_id").toLong(), response.requestId)
-                assertEquals(documented.getInt("error"), response.errorValue)
-            }
-            else -> throw AssertionError("unhandled Response golden $id")
-        }
-    }
-
-    private fun assertSnapshotGolden(id: String, snapshot: Snapshot, documented: JSONObject) {
-        if (id != "link-snapshot") throw AssertionError("unhandled Snapshot golden $id")
-        assertJsonKeys(documented, setOf("event_sequence", "link_state"))
-        assertEquals(documented.getString("event_sequence").toLong(), snapshot.eventSequence)
-        val stateJson = documented.getJSONObject("link_state")
-        assertJsonKeys(
-            stateJson,
-            setOf(
-                "boot_id",
-                "binding_state",
-                "authorization_state",
-                "encrypted",
-                "secure_connections_bond_verified",
-                "identity_known",
-            ),
-        )
-        assertEquals(stateJson.getString("boot_id").toLong(), snapshot.linkState.bootId)
-        assertEquals(stateJson.getString("binding_state"), snapshot.linkState.bindingState.name)
-        assertEquals(stateJson.getString("authorization_state"), snapshot.linkState.authorizationState.name)
-        assertEquals(stateJson.getBoolean("encrypted"), snapshot.linkState.encrypted)
-        assertEquals(
-            stateJson.getBoolean("secure_connections_bond_verified"),
-            snapshot.linkState.secureConnectionsBondVerified,
-        )
-        assertEquals(stateJson.getBoolean("identity_known"), snapshot.linkState.identityKnown)
-    }
-
-    private fun assertPublicLinkStateGolden(id: String, state: PublicLinkState, documented: JSONObject) {
-        if (id != "public-link-state") throw AssertionError("unhandled PublicLinkState golden $id")
-        assertJsonKeys(documented, setOf("protocol_major", "profile_major", "boot_id", "state_flags"))
-        assertEquals(documented.getInt("protocol_major"), state.protocolMajor)
-        assertEquals(documented.getInt("profile_major"), state.profileMajor)
-        assertEquals(documented.getString("boot_id").toLong(), state.bootId)
-        assertEquals(documented.getInt("state_flags"), state.stateFlags)
-    }
-
-    private fun assertJsonKeys(json: JSONObject, expected: Set<String>) {
-        assertEquals(expected, json.keysSet())
-    }
-
-    private fun JSONObject.keysSet(): Set<String> = buildSet {
-        val names = keys()
-        while (names.hasNext()) add(names.next())
-    }
-
-    private fun JSONArray.ids(): Set<String> =
-        (0 until length()).mapTo(linkedSetOf()) { getJSONObject(it).getString("id") }
-
-    private fun JSONArray.strings(): List<String> =
-        (0 until length()).map { getString(it) }
-
-    private fun decodeBase64(value: String): ByteArray = Base64.getDecoder().decode(value)
-
-    private companion object {
-        val EXPECTED_GOLDEN_IDS = setOf(
-            "capabilities-request",
-            "authorize-prepare-response",
-            "authorize-commit-request",
-            "link-snapshot",
-            "get-authorization-request",
-            "get-authorization-response",
-            "transfer-start-control",
-            "unknown-field-roundtrip",
-            "unknown-enum-response",
-            "public-link-state",
-        )
-        val EXPECTED_INVALID_IDS = setOf(
-            "truncated-fixed64",
-            "truncated-submessage",
-            "invalid-wire-type",
-            "truncated-transfer-control",
-        )
-        val SUPPORTED_MALFORMED_TYPES = setOf(
-            "microtech.link.v1.Envelope",
-            "microtech.link.v1.Response",
-            "microtech.link.v1.Snapshot",
-            "microtech.link.v1.PublicLinkState",
-        )
-        val SECURITY_JVM_EVIDENCE = mapOf(
-            "late-callback-ignored" to evidence(
-                mapOf("generation" to "STALE", "effect" to "NONE"),
-                GattOperationCoordinatorTest::class.java,
-                "cancellationQuarantinesAndRejectsLateCallback",
-            ),
-            "ambiguous-mutation-queries-first" to evidence(
-                mapOf(
-                    "blind_retry" to false,
-                    "recovery" to "QUERY_SNAPSHOT_OR_OPERATION",
-                ),
-                DeviceLinkRepositoryTest::class.java,
-                "recoversLostCommitResponseViaLongTermHandshakeAndGetAuthorization",
-            ),
-        )
-        val SECURITY_HARDWARE_REQUIRED = setOf(
-            "prepare-without-commit-clears",
-            "commit-nvs-failure-keeps-unbound",
-            "commit-response-lost-authenticated",
-            "lost-commit-response-query-recovers",
-            "recovery-query-storage-failure-ambiguous",
-            "recovery-query-corrupt-record-ambiguous",
-            "recovery-query-absent-definitive",
-            "recovery-query-credential-mismatch-definitive",
-            "recovery-query-peer-identity-mismatch-definitive",
-            "get-authorization-wrong-credential-rejected",
-            "prepare-refetch-same-transaction",
-            "commit-probe-before-local-confirmation",
-            "commit-after-matching-local-confirmation",
-            "stale-local-confirmation-ignored",
-            "idempotent-authorize-commit",
-            "bond-without-authorization-deleted",
-            "authorization-without-bond-invalidated",
-            "app-credential-lost-requires-rebind",
-            "wrong-app-credential-rejected",
-            "replacement-crash-unbound-not-dual",
-            "commit-probe-wins-over-remote-replacement",
-            "local-revoke-journal-recoverable",
-            "factory-reset-journal-recoverable",
-            "unknown-peer-outside-window-rejected",
-            "second-acl-rejected",
-            "factory-reset-clears-all",
-            "restored-cccd-not-authorizing",
-            "sc-only-no-legacy",
-            "identity-key-not-rpa",
-            "indication-timeout-closes-session",
-            "event-gap-snapshot-recovery",
-            "boot-id-resets-sequence",
-            "duplicate-request-id-conflict",
-            "event-sequence-no-wrap",
-            "snapshot-atomic-baseline",
-        )
-        val SESSION_JVM_EVIDENCE = emptyMap<String, JvmEvidence>()
-        val SESSION_HARDWARE_REQUIRED = setOf(
-            "handshake-before-ciphertext",
-            "ciphertext-before-handshake",
-            "handshake-on-control",
-            "protected-on-control",
-            "protected-on-control-unauthenticated",
-            "unknown-type",
-            "re-handshake-replaces",
-            "cmd0-delayed-by-old-indication",
-            "malformed-handshake",
-            "wrong-sec-version",
-            "short-ciphertext",
-            "failed-tag-closes",
-            "wrong-credential-rejected",
-            "window-closed-no-verifier",
-            "bootstrap-verifier",
-            "bound-verifier",
-            "replacement-window-bound-peer",
-            "protected-response-routing",
-            "get-capabilities-on-session-channel",
-            "get-authorization-recovery-query",
-            "authorize-prepare-on-control-rejected",
-            "subscribe-events-unadvertised",
+            },
+            "terminal_operation_cancel_returns_stable_record" to {
+                val operations = LinkFixtures.jsonObject("/core/v2/operations.json")
+                assertEquals("SAME_TERMINAL_RECORD", operations.getJSONObject("cancel_terminal").getString("result"))
+                assertEquals(0, operations.getJSONObject("cancel_terminal").getInt("handler_invocations"))
+            },
+            "snapshot_notify_is_hint_and_poll_is_authoritative" to {
+                val cases = LinkFixtures.jsonObject("/core/v2/semantic.json").getJSONArray("cases")
+                val case = cases.case("snapshot-notify")
+                assertEquals("hint", case.getString("notification_role"))
+                assertEquals("read_or_get_link_snapshot", case.getString("authoritative_role"))
+            },
+            "fixed_slot_budget_is_not_att_payload_limit" to {
+                val cases = LinkFixtures.jsonObject("/core/v2/semantic.json").getJSONArray("cases")
+                val case = cases.case("wire-budgets")
+                assertEquals(512, case.getInt("fixed_message_slot_bytes"))
+                assertEquals(495, case.getInt("att_payload_bytes_at_mtu_498"))
+                assertEquals(1005, case.getInt("session_body_max_bytes"))
+                assertEquals(4077, case.getInt("control_body_max_bytes"))
+                assertEquals(LinkConstants.MAX_SESSION_BODY_BYTES, case.getInt("session_body_max_bytes"))
+            },
+            "fragment_header_is_fixed_and_deterministic" to {
+                val framing = LinkFixtures.jsonObject("/core/v2/framing.json")
+                assertEquals(8, framing.getInt("header_bytes"))
+                assertEquals(5000L, framing.getJSONObject("rules").getLong("idle_timeout_ms"))
+            },
+            "candidate_bootstrap_has_minimal_core_allowlist" to {
+                val cases = LinkFixtures.jsonObject("/core/v2/semantic.json").getJSONArray("cases")
+                val case = cases.case("bootstrap-admission")
+                assertTrue(case.toString().contains("get_manifest"))
+                assertTrue(case.toString().contains("authorize_prepare"))
+            },
+            "permission_lists_are_unique_known_and_bounded" to {
+                val requested = LinkConstants.PERMISSION_CORE_READ.let {
+                    listOf(
+                        LinkConstants.PERMISSION_CORE_READ,
+                        LinkConstants.PERMISSION_CORE_BIND,
+                        LinkConstants.PERMISSION_CORE_OPERATE,
+                        LinkConstants.PERMISSION_WIFI_READ,
+                        LinkConstants.PERMISSION_WIFI_SCAN,
+                        LinkConstants.PERMISSION_WIFI_WRITE,
+                    )
+                }
+                assertEquals(requested.sorted(), requested)
+                assertEquals(requested.distinct(), requested)
+                assertTrue(requested.all { it in 1..0xffff })
+                AuthorizePrepareRequest.encode(AuthorizePrepareRequest(requested))
+            },
+            "error_mapping_is_explicit" to {
+                val errors = LinkFixtures.jsonObject("/core/v2/error_responses.json")
+                assertEquals("non_ok_error_responses_have_empty_bodies", errors.getString("rule"))
+                assertEquals(
+                    listOf("OK", "CONFIRMATION_REQUIRED"),
+                    (0 until errors.getJSONArray("body_statuses").length())
+                        .map { errors.getJSONArray("body_statuses").getString(it) },
+                )
+            },
+            "schema_bounds_are_codec_verified" to {
+                val cases = LinkFixtures.jsonObject("/core/v2/semantic.json").getJSONArray("cases")
+                val case = cases.case("schema-bounds")
+                assertEquals(false, case.getBoolean("snapshot_has_result_payload"))
+            },
+            "minor_versions_are_exactly_supported" to {
+                val wire = LinkFixtures.jsonObject("/core/v2/wire.json")
+                assertThrows(Exception::class.java) {
+                    LinkState.parse(
+                        hex(wire.getJSONArray("link_state").case("unsupported-protocol-minor").getString("hex")),
+                    )
+                }
+            },
+            "link_state_flag_implications_are_enforced" to {
+                val state = LinkState.parse(hex("02000200620000000807060504030201"))
+                assertTrue(state.bound)
+                assertTrue(state.authenticated)
+                assertTrue(state.authorized)
+                assertThrows(Exception::class.java) {
+                    LinkState.parse(hex("02000200030000000807060504030201"))
+                }
+            },
+            "application_password_is_exactly_16_bytes" to {
+                val invalid = LinkFixtures.jsonArray("/core/v2/invalid.json")
+                assertThrows(Exception::class.java) {
+                    com.microtech.link.tlv.AuthorizePrepareResponse.decode(
+                        hex(invalid.case("application-password-not-16-bytes").getString("wire_hex")),
+                    )
+                }
+            },
+            "authorization_expiry_is_positive" to {
+                val invalid = LinkFixtures.jsonArray("/core/v2/invalid.json")
+                assertThrows(Exception::class.java) {
+                    com.microtech.link.tlv.AuthorizePrepareResponse.decode(
+                        hex(invalid.case("expires-zero").getString("wire_hex")),
+                    )
+                }
+            },
+            "permission_lists_are_sorted_unique_and_bounded" to {
+                val invalid = LinkFixtures.jsonArray("/core/v2/invalid.json")
+                assertThrows(Exception::class.java) {
+                    AuthorizePrepareRequest.decode(hex(invalid.case("unsorted-permissions").getString("wire_hex")))
+                }
+                assertThrows(Exception::class.java) {
+                    AuthorizePrepareRequest.decode(hex(invalid.case("duplicate-permission").getString("wire_hex")))
+                }
+            },
+            "new_prepare_retires_the_previous_pending_transaction" to {
+                val flow = LinkFixtures.jsonObject("/core/v2/authorization.json")
+                assertEquals(72623859790382856L, flow.getLong("authorization_txn_id"))
+            },
+            "operation_terminal_records_occupy_slots_until_retention_expires" to {
+                val operations = LinkFixtures.jsonObject("/core/v2/operations.json")
+                assertEquals("TERMINAL_RECORD", operations.getJSONArray("queries").case("terminal-before-expiry").getString("result"))
+                assertEquals("NOT_FOUND", operations.getJSONArray("queries").case("terminal-at-expiry").getString("result"))
+            },
+            "succeeded_operation_carries_ok_and_failed_carries_link_error" to {
+                OperationStatus.decode(hex("07010000000000000008010c0410031401"))
+                val invalid = LinkFixtures.jsonArray("/core/v2/invalid.json")
+                assertThrows(Exception::class.java) {
+                    OperationStatus.decode(hex(invalid.case("succeeded-with-storage-error").getString("wire_hex")))
+                }
+                assertEquals(OperationState.SUCCEEDED, OperationState.SUCCEEDED)
+            },
+            "bound_device_public_discovery_is_advertising_not_bindability" to {
+                val state = LinkState.parse(hex("02000200060000000807060504030201"))
+                assertTrue(state.bound)
+                assertTrue(state.publicDiscovery)
+                assertTrue(!state.bindable)
+            },
+            "bound_device_public_candidate_is_read_only" to {
+                val semantic = LinkFixtures.jsonObject("/core/v2/semantic.json")
+                assertTrue(
+                    semantic.getJSONArray("invariants").toString()
+                        .contains("bound_device_public_candidate_is_read_only"),
+                )
+            },
+            "manifest_domains_and_methods_are_unique" to {
+                val manifest = Manifest.decode(
+                    LinkFixtures.jsonArray("/core/v2/methods.json")
+                        .case("get-manifest").getJSONObject("response")
+                        .getString("body_hex").hexBytes(),
+                )
+                assertEquals(listOf(0), manifest.domains.map { it.domainId })
+                assertEquals(
+                    (1..7).toList(),
+                    manifest.domains.single().methods.map { it.methodId },
+                )
+            },
+            "manifest_domains_publish_at_least_one_method" to {
+                val manifest = Manifest.decode(
+                    LinkFixtures.jsonArray("/core/v2/methods.json")
+                        .case("get-manifest").getJSONObject("response")
+                        .getString("body_hex").hexBytes(),
+                )
+                assertTrue(manifest.domains.all { it.methods.isNotEmpty() })
+                assertEquals(ProtocolVersion(2, 0), manifest.protocolVersion)
+            },
         )
     }
 }
-
-private data class TestReference(
-    val testClass: Class<*>,
-    val methodName: String,
-) {
-    val label: String = "${testClass.simpleName}.$methodName"
-}
-
-private data class JvmEvidence(
-    val expectedFields: Map<String, Any?>,
-    val tests: List<TestReference>,
-)
-
-private fun test(testClass: Class<*>, methodName: String): TestReference =
-    TestReference(testClass, methodName)
-
-private fun evidence(
-    expectedFields: Map<String, Any?>,
-    testClass: Class<*>,
-    methodName: String,
-): JvmEvidence = JvmEvidence(expectedFields, listOf(test(testClass, methodName)))

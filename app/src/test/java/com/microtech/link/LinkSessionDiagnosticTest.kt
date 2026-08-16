@@ -175,13 +175,14 @@ class LinkSessionDiagnosticTest {
     fun requestIdExhaustionClosesSessionBeforeReuse() = runTest {
         val password = (0x20..0x2f).map { it.toByte() }.toByteArray()
         val device = FakeDeviceLinkDevice(password) { _, plaintext -> plaintext }
-        val session = LinkSession(FakeLinkTransport(device)) { ULong.MAX_VALUE.toLong() }
+        val session = LinkSession(FakeLinkTransport(device))
         try {
             session.bootstrap(password)
-            assertEquals(ULong.MAX_VALUE.toLong(), session.nextRequestId())
+            assertEquals(1L, session.nextRequestId())
+            session.close()
             assertTrue(
                 runCatching { session.nextRequestId() }
-                    .exceptionOrNull() is LinkException.SessionExhausted,
+                    .exceptionOrNull() is LinkException.InvalidWire,
             )
             assertTrue(
                 runCatching { session.request(LinkChannel.SESSION, byteArrayOf(1)) }
@@ -193,17 +194,17 @@ class LinkSessionDiagnosticTest {
     }
 
     @Test
-    fun eachBootstrapResetsTheRequestIdSeed() = runTest {
+    fun eachBootstrapRestartsCallIdsAtOne() = runTest {
         val password = (0x20..0x2f).map { it.toByte() }.toByteArray()
         val device = FakeDeviceLinkDevice(password) { _, plaintext -> plaintext }
-        val seeds = mutableListOf(7L, 11L)
-        val session = LinkSession(FakeLinkTransport(device)) { seeds.removeAt(0) }
+        val session = LinkSession(FakeLinkTransport(device))
         try {
             session.bootstrap(password)
-            assertEquals(7L, session.nextRequestId())
+            assertEquals(1L, session.nextRequestId())
+            assertEquals(2L, session.nextRequestId())
 
             session.bootstrap(password)
-            assertEquals(11L, session.nextRequestId())
+            assertEquals(1L, session.nextRequestId())
         } finally {
             session.close()
         }
@@ -212,10 +213,10 @@ class LinkSessionDiagnosticTest {
     @Test
     fun bootstrapWithQrPopPassword() = runTest {
         val qr = com.microtech.link.qr.LinkQrParser.parse(
-            "{\"ver\":\"link-v1\",\"name\":\"MT\"," +
-                "\"service\":\"3e203192-b4bb-4e59-a28a-3d1157854ea3\"," +
-                "\"discriminator\":\"782r\",\"pop\":\"AAECAwQFBgcICQoLDA0ODw\"," +
-                "\"expires_in_ms\":600000}",
+            "{\"ver\":\"link-v2\",\"name\":\"MT\"," +
+                "\"service\":\"2c77e48c-c510-4230-8d05-63d036dc038b\"," +
+                "\"discriminator\":\"qrvM\",\"pop\":\"AAECAwQFBgcICQoLDA0ODw\"," +
+                "\"expires_in_ms\":120000}",
         )
         val pop = qr.popCopy()
         try {
@@ -255,7 +256,7 @@ class LinkSessionDiagnosticTest {
                 if (request == null) break
                 val response = device.exchange(
                     LinkChannel.SESSION,
-                    byteArrayOf(LinkConstants.SESSION_TRANSPORT_HANDSHAKE.toByte()) + request,
+                    byteArrayOf(LinkConstants.TRANSPORT_HANDSHAKE.toByte()) + request,
                 )
                 previous = response.copyOfRange(1, response.size)
                 val sessionData = com.microtech.link.security.proto.SessionData.parseFrom(previous)

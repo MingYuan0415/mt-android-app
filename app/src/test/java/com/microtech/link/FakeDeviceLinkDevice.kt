@@ -67,10 +67,10 @@ class FakeDeviceLinkDevice(
         if (wire.isEmpty()) throw LinkException.InvalidWire("empty device message")
         val type = wire[0].toInt() and 0xff
         val payload = wire.copyOfRange(1, wire.size)
-        if (type == LinkConstants.SESSION_TRANSPORT_HANDSHAKE) {
-            return framed(LinkConstants.SESSION_TRANSPORT_HANDSHAKE, handshake(payload))
+        if (type == LinkConstants.TRANSPORT_HANDSHAKE) {
+            return framed(LinkConstants.TRANSPORT_HANDSHAKE, handshake(payload))
         }
-        require(type == LinkConstants.SESSION_TRANSPORT_ENCRYPTED) { "unknown device transport type" }
+        require(type == LinkConstants.TRANSPORT_ENCRYPTED) { "unknown device transport type" }
         check(authenticated) { "device is not authenticated" }
         val plaintext = decrypt(payload)
         val response = try {
@@ -83,7 +83,7 @@ class FakeDeviceLinkDevice(
         } finally {
             response.fill(0)
         }
-        return framed(LinkConstants.SESSION_TRANSPORT_ENCRYPTED, ciphertext)
+        return framed(LinkConstants.TRANSPORT_ENCRYPTED, ciphertext)
     }
 
     private fun handshake(payload: ByteArray): ByteArray {

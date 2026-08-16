@@ -9,9 +9,9 @@ import com.microtech.link.FakeLinkTransport
 import com.microtech.link.LinkErrorDomain
 import com.microtech.link.RepositoryInitializationState
 import com.microtech.link.RepositoryState
-import com.microtech.link.contract.v1.LinkError
 import com.microtech.link.storage.BindingJournal
 import com.microtech.link.storage.BindingJournalState
+import com.microtech.link.tlv.LinkError
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -89,7 +89,7 @@ class DeviceLinkViewModelTest {
     @Test
     fun failedAutomaticRecoveryDoesNotLoopWithinTheSameHostGeneration() = runTest {
         val fixture = fixture(
-            recoveryError = LinkError.LINK_ERROR_UNAVAILABLE,
+            recoveryError = LinkError.UNAVAILABLE,
             commitUnknown = true,
         )
         fixture.repository.initialize()
@@ -301,7 +301,7 @@ class DeviceLinkViewModelTest {
         }
         if (withJournal) store.save(journal)
         val repository = DeviceLinkRepository(
-            transportFactory = { transport },
+            transportFactory = { _, _, _ -> transport },
             vault = FakeCredentialVault(),
             journalStore = store,
             clock = { testScheduler.currentTime },

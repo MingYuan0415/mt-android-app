@@ -162,6 +162,22 @@ class DeviceLinkViewModel(
         }
     }
 
+    /** Starts a QR-less public-discovery bootstrap on the first advertised
+     * public device. */
+    fun onBindFirstPublicDevice() {
+        val canBind = canShowScanner(
+            host = hostAvailability.value,
+            initialization = repository.initialization.value,
+            journal = repository.journal.value,
+            operationBusy = repository.operationBusy.value,
+            repositoryState = repository.state.value,
+        )
+        if (canBind) {
+            cancellationRequested = false
+            repository.bindFirstPublicDevice()
+        }
+    }
+
     fun recover() {
         val journal = repository.journal.value
         if (repository.initialization.value == RepositoryInitializationState.Ready &&

@@ -1,23 +1,23 @@
 package com.microtech.link
 
-import com.google.protobuf.ByteString
-import com.microtech.link.contract.v1.AuthorizationResult
-import com.microtech.link.contract.v1.AuthorizationState
-import com.microtech.link.contract.v1.BindingState
-import com.microtech.link.contract.v1.Capabilities
-import com.microtech.link.contract.v1.Envelope
-import com.microtech.link.contract.v1.EnvelopeFlag
-import com.microtech.link.contract.v1.FramingLimits
-import com.microtech.link.contract.v1.LinkError
-import com.microtech.link.contract.v1.LinkState
-import com.microtech.link.contract.v1.ProfileVersion
-import com.microtech.link.contract.v1.ProtocolVersion
-import com.microtech.link.contract.v1.Request
-import com.microtech.link.contract.v1.Response
-import com.microtech.link.contract.v1.SecurityRequirements
-import com.microtech.link.contract.v1.Snapshot
 import com.microtech.link.storage.BindingJournalStore
 import com.microtech.link.storage.CredentialVault
+import com.microtech.link.tlv.AuthorizationResult
+import com.microtech.link.tlv.AuthorizationState
+import com.microtech.link.tlv.AuthorizeCommitRequest
+import com.microtech.link.tlv.AuthorizePrepareRequest
+import com.microtech.link.tlv.AuthorizePrepareResponse
+import com.microtech.link.tlv.DomainDescriptor
+import com.microtech.link.tlv.FramingLimits
+import com.microtech.link.tlv.GetAuthorizationRequest
+import com.microtech.link.tlv.LinkError
+import com.microtech.link.tlv.Manifest
+import com.microtech.link.tlv.MethodDescriptor
+import com.microtech.link.tlv.ProtocolVersion
+import com.microtech.link.tlv.SecurityRequirements
+import com.microtech.link.tlv.Snapshot
+import com.microtech.link.wire.ApplicationHeader
+import com.microtech.link.wire.LinkState
 import com.microtech.link.wire.LinkWire
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -25,9 +25,9 @@ import kotlinx.coroutines.withContext
 
 data class ObservedLinkRequest(
     val channel: LinkChannel,
-    val requestId: Long,
-    val bodyCase: Request.BodyCase,
-    val flagsValues: List<Int>,
+    val methodId: Int,
+    val callId: Long,
+    val recovery: Boolean,
 )
 
 class FakeLinkDeviceProtocol(
@@ -38,17 +38,23 @@ class FakeLinkDeviceProtocol(
     var recoveryError: LinkError? = null,
     var recoveryMalformedSuccess: Boolean = false,
     var recoveryInvalidAuthorizationId: Boolean = false,
-    var malformedEnvelopeResponseOnce: Boolean = false,
+    /** First N `GetAuthorization` probes answer `OK` with a
+     * `CONFIRMATION_PENDING` result before falling through to the normal
+     * recovery response. */
+    var recoveryPendingResponses: Int = 0,
+    var malformedResponseOnce: Boolean = false,
     var commitCredentialMatches: Boolean = true,
     var commitMalformedSuccess: Boolean = false,
     var commitError: LinkError? = null,
     var commitErrorValue: Int? = null,
     var snapshotEventSequence: Long = 1,
+    var manifest: Manifest = defaultManifest(),
 ) {
     val txnId = 0x1122334455667788L
     val credentialId: ByteArray = (1..16).map { it.toByte() }.toByteArray()
     val applicationPassword: ByteArray = (0x20..0x2f).map { it.toByte() }.toByteArray()
     val deviceAuthId: ByteArray = (0x40..0x4f).map { it.toByte() }.toByteArray()
+    val confirmationToken = 0x0102030405060708L
     var committed = false
     var commitRequestCount = 0
     var onCommitRequest: (() -> Unit)? = null
@@ -57,91 +63,139 @@ class FakeLinkDeviceProtocol(
     val observedRequests = mutableListOf<ObservedLinkRequest>()
 
     fun handle(channel: LinkChannel, plaintext: ByteArray): ByteArray {
-        val envelope = Envelope.parseFrom(plaintext)
-        LinkWire.validateEnvelope(envelope)
+        val header = ApplicationHeader.parse(
+            plaintext.copyOfRange(0, ApplicationHeader.BYTES),
+            ApplicationHeader.KIND_REQUEST,
+        )
         observedRequests += ObservedLinkRequest(
             channel = channel,
-            requestId = envelope.request.requestId,
-            bodyCase = envelope.request.bodyCase,
-            flagsValues = envelope.flagsValueList.toList(),
+            methodId = header.methodId,
+            callId = header.callId,
+            recovery = header.recovery,
         )
-        if (malformedEnvelopeResponseOnce) {
-            malformedEnvelopeResponseOnce = false
+        if (malformedResponseOnce) {
+            malformedResponseOnce = false
             return byteArrayOf(0x80.toByte())
         }
-        val request = envelope.request
-        val response = when (request.bodyCase) {
-            Request.BodyCase.GET_CAPABILITIES -> Response.newBuilder()
-                .setRequestId(request.requestId)
-                .setError(LinkError.LINK_ERROR_OK)
-                .setCapabilities(capabilities())
-                .build()
-            Request.BodyCase.GET_LINK_SNAPSHOT -> {
-                onSnapshotRequest?.invoke()
-                Response.newBuilder()
-                    .setRequestId(request.requestId)
-                    .setError(LinkError.LINK_ERROR_OK)
-                    .setSnapshot(snapshot(envelope.bootId))
-                    .build()
+        val body = plaintext.copyOfRange(ApplicationHeader.BYTES, plaintext.size)
+        val response = when (header.methodId) {
+            LinkConstants.METHOD_GET_MANIFEST -> manifestResponse(header)
+            LinkConstants.METHOD_GET_LINK_SNAPSHOT -> snapshotResponse(header)
+            LinkConstants.METHOD_AUTHORIZE_PREPARE -> prepareResponse(header, body)
+            LinkConstants.METHOD_AUTHORIZE_COMMIT -> commitResponse(header, body)
+            LinkConstants.METHOD_GET_AUTHORIZATION -> recoveryResponse(header, body)
+            else -> LinkWire.buildRequest(
+                domainId = LinkConstants.CORE_DOMAIN_ID,
+                domainMajor = LinkConstants.CORE_DOMAIN_MAJOR,
+                methodId = header.methodId,
+                callId = header.callId,
+                bootId = header.bootId,
+                body = EMPTY_BODY,
+            ).let { request ->
+                respond(
+                    header = header,
+                    status = LinkError.UNSUPPORTED_OPERATION,
+                    body = ByteArray(0),
+                )
             }
-            Request.BodyCase.AUTHORIZE_PREPARE -> prepare(request)
-            Request.BodyCase.AUTHORIZE_COMMIT -> commit(request)
-            Request.BodyCase.GET_AUTHORIZATION -> recovery(envelope, request)
-            else -> Response.newBuilder()
-                .setRequestId(request.requestId)
-                .setError(LinkError.LINK_ERROR_UNSUPPORTED_OPERATION)
-                .build()
         }
-        return Envelope.newBuilder()
-            .setProtocolMajor(LinkConstants.PROTOCOL_MAJOR)
-            .setBootId(envelope.bootId)
-            .setResponse(response)
-            .build()
-            .toByteArray()
+        return response
     }
 
-    private fun prepare(request: Request): Response = Response.newBuilder()
-        .setRequestId(request.requestId)
-        .setError(LinkError.LINK_ERROR_OK)
-        .setAuthorizationPrepare(
-            com.microtech.link.contract.v1.AuthorizePrepareResponse.newBuilder()
-                .setAuthorizationTxnId(txnId)
-                .setCredentialId(ByteString.copyFrom(credentialId))
-                .setApplicationPassword(ByteString.copyFrom(applicationPassword))
-                .setExpiresInMs(60_000),
+    private fun respond(header: ApplicationHeader.Header, status: LinkError, body: ByteArray): ByteArray {
+        val responseHeader = ApplicationHeader.encodeResponse(
+            domainId = header.domainId,
+            domainMajor = header.domainMajor,
+            methodId = header.methodId,
+            callId = header.callId,
+            bootId = header.bootId,
         )
-        .build()
+        val statusBytes = byteArrayOf((status.value and 0xff).toByte(), 0)
+        return responseHeader + statusBytes + body
+    }
 
-    private fun commit(request: Request): Response {
+    private fun manifestResponse(header: ApplicationHeader.Header): ByteArray {
+        val body = Manifest.encode(manifest)
+        return respond(header, LinkError.OK, body)
+    }
+
+    private fun snapshotResponse(header: ApplicationHeader.Header): ByteArray {
+        onSnapshotRequest?.invoke()
+        val linkState = LinkState.parse(linkStateBytes(header.bootId)).encode()
+        val body = Snapshot.encode(
+            Snapshot(
+                eventSequence = snapshotEventSequence,
+                linkState = linkState,
+                operations = emptyList(),
+            ),
+        )
+        return respond(header, LinkError.OK, body)
+    }
+
+    private fun linkStateBytes(bootId: Long): ByteArray {
+        val flags = LinkState.FLAG_BOUND or
+            LinkState.FLAG_AUTHENTICATED or
+            LinkState.FLAG_AUTHORIZED
+        return byteArrayOf(2, 0, 2, 0) +
+            byteArrayOf(
+                (flags and 0xff).toByte(),
+                ((flags ushr 8) and 0xff).toByte(),
+                ((flags ushr 16) and 0xff).toByte(),
+                ((flags ushr 24) and 0xff).toByte(),
+            ) +
+            longLe(bootId)
+    }
+
+    private fun longLe(value: Long): ByteArray {
+        val bytes = ByteArray(8)
+        for (i in 0 until 8) {
+            bytes[i] = ((value ushr (8 * i)) and 0xff).toByte()
+        }
+        return bytes
+    }
+
+    private fun prepareResponse(header: ApplicationHeader.Header, body: ByteArray): ByteArray {
+        val request = AuthorizePrepareRequest.decode(body)
+        val response = AuthorizePrepareResponse(
+            authorizationTxnId = txnId,
+            credentialId = credentialId.copyOf(),
+            applicationPassword = applicationPassword.copyOf(),
+            expiresInMs = 60_000,
+            requestedPermissions = request.requestedPermissions,
+        )
+        return respond(header, LinkError.OK, AuthorizePrepareResponse.encode(response))
+    }
+
+    private fun commitResponse(header: ApplicationHeader.Header, body: ByteArray): ByteArray {
         commitRequestCount++
         onCommitRequest?.invoke()
-        val commit = request.authorizeCommit
+        val commit = AuthorizeCommitRequest.decode(body)
         val valid = commit.authorizationTxnId == txnId &&
-            commit.credentialId.toByteArray().contentEquals(credentialId)
+            commit.credentialId.contentEquals(credentialId)
         if (!valid) {
-            return Response.newBuilder()
-                .setRequestId(request.requestId)
-                .setError(LinkError.LINK_ERROR_INVALID_ARGUMENT)
-                .build()
+            return respond(header, LinkError.INVALID_ARGUMENT, ByteArray(0))
         }
         if (confirmationsRequired > 0) {
             confirmationsRequired--
-            return Response.newBuilder()
-                .setRequestId(request.requestId)
-                .setError(LinkError.LINK_ERROR_CONFIRMATION_REQUIRED)
-                .build()
+            return respond(
+                header,
+                LinkError.CONFIRMATION_REQUIRED,
+                AuthorizationResult.encode(
+                    AuthorizationResult(
+                        credentialId = credentialId.copyOf(),
+                        deviceAuthorizationId = deviceAuthId.copyOf(),
+                        state = AuthorizationState.CONFIRMATION_PENDING,
+                        grantedPermissions = REQUESTED_PERMISSIONS,
+                        confirmationToken = confirmationToken,
+                    ),
+                ),
+            )
         }
         commitErrorValue?.let { errorValue ->
-            return Response.newBuilder()
-                .setRequestId(request.requestId)
-                .setErrorValue(errorValue)
-                .build()
+            return respond(header, LinkError.fromValue(errorValue.toLong()), ByteArray(0))
         }
         commitError?.let { error ->
-            return Response.newBuilder()
-                .setRequestId(request.requestId)
-                .setError(error)
-                .build()
+            return respond(header, error, ByteArray(0))
         }
         committed = true
         onCommitSuccess?.invoke()
@@ -149,107 +203,140 @@ class FakeLinkDeviceProtocol(
             failCommitOnce = null
             throw it
         }
-        val response = Response.newBuilder()
-            .setRequestId(request.requestId)
-            .setError(LinkError.LINK_ERROR_OK)
-        if (commitMalformedSuccess) return response.build()
-        return response
-            .setAuthorizationResult(
-                AuthorizationResult.newBuilder()
-                    .setCredentialId(
-                        ByteString.copyFrom(
-                            if (commitCredentialMatches) credentialId else ByteArray(16) { 9 },
-                        ),
-                    )
-                    .setDeviceAuthorizationId(ByteString.copyFrom(deviceAuthId))
-                    .setState(AuthorizationState.AUTHORIZATION_STATE_AUTHORIZED),
-            )
-            .build()
+        if (commitMalformedSuccess) {
+            return respond(header, LinkError.OK, ByteArray(0))
+        }
+        return respond(
+            header,
+            LinkError.OK,
+            AuthorizationResult.encode(
+                AuthorizationResult(
+                    credentialId = if (commitCredentialMatches) credentialId.copyOf() else ByteArray(16) { 9 },
+                    deviceAuthorizationId = deviceAuthId.copyOf(),
+                    state = AuthorizationState.AUTHORIZED,
+                    grantedPermissions = REQUESTED_PERMISSIONS,
+                    confirmationToken = null,
+                ),
+            ),
+        )
     }
 
-    private fun recovery(envelope: Envelope, request: Request): Response {
-        if (!envelope.flagsList.contains(EnvelopeFlag.ENVELOPE_FLAG_RECOVERY_QUERY)) {
-            return Response.newBuilder()
-                .setRequestId(request.requestId)
-                .setError(LinkError.LINK_ERROR_INVALID_ARGUMENT)
-                .build()
+    private fun recoveryResponse(header: ApplicationHeader.Header, body: ByteArray): ByteArray {
+        if (!header.recovery) {
+            return respond(header, LinkError.INVALID_ARGUMENT, ByteArray(0))
+        }
+        if (recoveryPendingResponses > 0) {
+            recoveryPendingResponses--
+            return respond(
+                header,
+                LinkError.OK,
+                AuthorizationResult.encode(
+                    AuthorizationResult(
+                        credentialId = credentialId.copyOf(),
+                        deviceAuthorizationId = deviceAuthId.copyOf(),
+                        state = AuthorizationState.CONFIRMATION_PENDING,
+                        grantedPermissions = REQUESTED_PERMISSIONS,
+                        confirmationToken = confirmationToken,
+                    ),
+                ),
+            )
         }
         recoveryError?.let {
-            return Response.newBuilder()
-                .setRequestId(request.requestId)
-                .setError(it)
-                .build()
+            return respond(header, it, ByteArray(0))
         }
         if (recoveryMalformedSuccess) {
-            return Response.newBuilder()
-                .setRequestId(request.requestId)
-                .setError(LinkError.LINK_ERROR_OK)
-                .build()
+            return respond(header, LinkError.OK, ByteArray(0))
         }
-        val credential = request.getAuthorization.credentialId.toByteArray()
+        val credential = GetAuthorizationRequest.decode(body).credentialId
         if (!recoveryAvailable || !committed || !credential.contentEquals(credentialId)) {
-            return Response.newBuilder()
-                .setRequestId(request.requestId)
-                .setError(LinkError.LINK_ERROR_NOT_FOUND)
-                .build()
+            return respond(header, LinkError.NOT_FOUND, ByteArray(0))
         }
-        return Response.newBuilder()
-            .setRequestId(request.requestId)
-            .setError(LinkError.LINK_ERROR_OK)
-            .setAuthorizationResult(
-                AuthorizationResult.newBuilder()
-                    .setCredentialId(
-                        ByteString.copyFrom(if (recoveryCredentialMatches) credentialId else ByteArray(16) { 5 }),
-                    )
-                    .setDeviceAuthorizationId(
-                        ByteString.copyFrom(if (recoveryInvalidAuthorizationId) ByteArray(0) else deviceAuthId),
-                    )
-                    .setState(AuthorizationState.AUTHORIZATION_STATE_AUTHORIZED),
-            )
-            .build()
+        return respond(
+            header,
+            LinkError.OK,
+            if (recoveryInvalidAuthorizationId) {
+                /* Raw TLV bypassing the strict encoder: an all-zero
+                 * device_authorization_id must be rejected by the App decoder. */
+                com.microtech.link.tlv.TlvBuilder(256)
+                    .bytes(1, credentialId)
+                    .bytes(2, ByteArray(16))
+                    .enum(3, AuthorizationState.AUTHORIZED.value)
+                    .uint(4, 1)
+                    .build()
+            } else {
+                AuthorizationResult.encode(
+                    AuthorizationResult(
+                        credentialId = if (recoveryCredentialMatches) credentialId.copyOf() else ByteArray(16) { 5 },
+                        deviceAuthorizationId = deviceAuthId.copyOf(),
+                        state = AuthorizationState.AUTHORIZED,
+                        grantedPermissions = REQUESTED_PERMISSIONS,
+                        confirmationToken = null,
+                    ),
+                )
+            },
+        )
     }
 
-    private fun snapshot(bootId: Long): Snapshot = Snapshot.newBuilder()
-        .setEventSequence(snapshotEventSequence)
-        .setLinkState(
-            LinkState.newBuilder()
-                .setBootId(bootId)
-                .setBindingState(BindingState.BINDING_STATE_BOUND)
-                .setAuthorizationState(AuthorizationState.AUTHORIZATION_STATE_AUTHORIZED)
-                .setEncrypted(true)
-                .setSecureConnectionsBondVerified(true)
-                .setIdentityKnown(true),
+    companion object {
+        val REQUESTED_PERMISSIONS = listOf(
+            LinkConstants.PERMISSION_CORE_READ,
+            LinkConstants.PERMISSION_CORE_BIND,
+            LinkConstants.PERMISSION_CORE_OPERATE,
+            LinkConstants.PERMISSION_WIFI_READ,
+            LinkConstants.PERMISSION_WIFI_SCAN,
+            LinkConstants.PERMISSION_WIFI_WRITE,
         )
-        .build()
 
-    private fun capabilities(): Capabilities = Capabilities.newBuilder()
-        .setProtocolVersion(ProtocolVersion.newBuilder().setMajor(1))
-        .setProfileVersion(ProfileVersion.newBuilder().setMajor(1))
-        .setFraming(
-            FramingLimits.newBuilder()
-                .setFramingVersion(1)
-                .setHeaderBytes(8)
-                .setPreferredAttMtu(498)
-                .setMaximumControlMessageBytes(4096)
-                .setMaximumSessionMessageBytes(1024),
+        val EMPTY_BODY = ByteArray(0)
+
+        fun defaultManifest(): Manifest = Manifest(
+            protocolVersion = ProtocolVersion(2, 0),
+            profileVersion = ProtocolVersion(2, 0),
+            framing = FramingLimits(
+                framingVersion = 1,
+                headerBytes = 8,
+                preferredAttMtu = 498,
+                maximumControlMessageBytes = 4096,
+                maximumSessionMessageBytes = 1024,
+                maximumDomainPayloadBytes = 3072,
+            ),
+            security = SecurityRequirements(
+                leSecureConnectionsOnly = true,
+                encryptionKeyBytes = 16,
+                maximumBonds = 1,
+                protocommSecurityVersion = 2,
+                protocommSecurityPatchVersion = 1,
+                localConfirmationForGrants = true,
+                qrBootstrapUsesPop = true,
+                publicBootstrapUsesScLocalConfirmation = true,
+            ),
+            domains = listOf(
+                DomainDescriptor(
+                    domainId = 0,
+                    major = 2,
+                    minor = 0,
+                    methods = listOf(
+                        MethodDescriptor(1, 1, false, 0, 1005),
+                        MethodDescriptor(2, 1, false, 0, 1005),
+                        MethodDescriptor(3, 2, false, 80, 256),
+                        MethodDescriptor(4, 2, false, 64, 256),
+                        MethodDescriptor(5, 1, false, 20, 256),
+                        MethodDescriptor(6, 1, false, 32, 3072),
+                        MethodDescriptor(7, 3, false, 32, 3072),
+                    ),
+                ),
+            ),
         )
-        .setSecurity(
-            SecurityRequirements.newBuilder()
-                .setLeSecureConnectionsOnly(true)
-                .setEncryptionKeyBytes(16)
-                .setMaximumBonds(1)
-                .setProtocommSecurityVersion(2)
-                .setProtocommSecurityPatchVersion(1)
-                .setLocalConfirmationRequired(true)
-                .setApplicationCredentialRequired(true),
-        )
-        .build()
+    }
 }
 
 class FakeLinkTransport(
     private val device: FakeDeviceLinkDevice,
     var bootId: Long = 42,
     var bindable: Boolean = true,
+    var publicDiscovery: Boolean = false,
+    var authorized: Boolean = true,
+    var publicInstanceId: Int? = null,
 ) : LinkTransport {
     private val mutableEvents =
         kotlinx.coroutines.flow.MutableSharedFlow<LinkTransportEvent>(extraBufferCapacity = 8)
@@ -262,13 +349,15 @@ class FakeLinkTransport(
     var connectAfterRejectFailure: Throwable? = null
     var connectGate: CompletableDeferred<Unit>? = null
     var exchangeResponseGate: CompletableDeferred<Unit>? = null
-    var publicProtocolMajor = 1
-    var publicProfileMajor = 1
+    var publicProtocolMajor = 2
+    var publicProfileMajor = 2
     var publicStateReadCount = 0
     var failPublicStateReadAtCall: Int? = null
     var publicStateReadFailure: Throwable? = null
     var ignoreConnectCancellation = false
-    private var candidateRejected = false
+    /** Set by [rejectCurrentCandidate]; tests may reset it to simulate a
+     * fresh candidate scan (e.g. for expiry-retry recovery tests). */
+    var candidateRejected = false
 
     override suspend fun connect(): LinkTransportInfo {
         connectCount++
@@ -284,20 +373,51 @@ class FakeLinkTransport(
                 gate.await()
             }
         }
-        return LinkTransportInfo(bootId, 498)
+        return LinkTransportInfo(bootId, 498, publicInstanceId)
     }
 
-    override suspend fun readPublicState(): com.microtech.link.contract.v1.PublicLinkState {
+    override suspend fun readPublicState(): LinkState {
         publicStateReadCount++
         if (publicStateReadCount == failPublicStateReadAtCall) {
             throw requireNotNull(publicStateReadFailure)
         }
-        return com.microtech.link.contract.v1.PublicLinkState.newBuilder()
-            .setProtocolMajor(publicProtocolMajor)
-            .setProfileMajor(publicProfileMajor)
-            .setBootId(bootId)
-            .setStateFlags(if (bindable) 1 else 0)
-            .build()
+        val flags = if (bindable) {
+            LinkState.FLAG_BINDABLE
+        } else if (publicDiscovery) {
+            LinkState.FLAG_PUBLIC_DISCOVERY
+        } else {
+            0
+        }
+        val sessionFlags = if (bindable || publicDiscovery) {
+            0
+        } else if (authorized) {
+            LinkState.FLAG_BOUND or LinkState.FLAG_AUTHENTICATED or LinkState.FLAG_AUTHORIZED
+        } else {
+            LinkState.FLAG_BOUND or LinkState.FLAG_AUTHENTICATED
+        }
+        return LinkState.parse(
+            byteArrayOf(
+                publicProtocolMajor.toByte(),
+                0,
+                publicProfileMajor.toByte(),
+                0,
+            ) +
+                byteArrayOf(
+                    ((flags or sessionFlags) and 0xff).toByte(),
+                    (((flags or sessionFlags) ushr 8) and 0xff).toByte(),
+                    0,
+                    0,
+                ) +
+                longLe(bootId),
+        )
+    }
+
+    private fun longLe(value: Long): ByteArray {
+        val bytes = ByteArray(8)
+        for (i in 0 until 8) {
+            bytes[i] = ((value ushr (8 * i)) and 0xff).toByte()
+        }
+        return bytes
     }
 
     override suspend fun exchange(channel: LinkChannel, wire: ByteArray): ByteArray {

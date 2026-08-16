@@ -93,11 +93,12 @@ class BindingJournal internal constructor(
         check(state == BindingJournalState.COMMIT_UNKNOWN) {
             "commit success requires COMMIT_UNKNOWN"
         }
-        /* The device authorization id is opaque; the contract requires only
-         * that it exists. The enclosing session message supplies the bound. */
-        require(deviceAuthorizationId.isNotEmpty()) {
-            "device authorization id must not be empty"
-        }
+        /* The contract fixes device_authorization_id as required, nonzero,
+         * exactly 16 bytes; a committed journal outside those bounds would
+         * poison every later recovery query. */
+        require(deviceAuthorizationId.size == LinkConstants.QR_POP_BYTES &&
+            deviceAuthorizationId.any { it != 0.toByte() }
+        ) { "device authorization id must be 16 bytes and nonzero" }
         newInstance(
             state = BindingJournalState.COMMITTED,
             deviceAuthorizationId = deviceAuthorizationId,

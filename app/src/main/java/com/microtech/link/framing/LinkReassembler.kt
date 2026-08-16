@@ -7,6 +7,8 @@ import com.microtech.link.LinkTransportTimeoutKind
 sealed interface LinkReassembly {
     data object InProgress : LinkReassembly
     data class Complete(val message: ByteArray) : LinkReassembly
+    /** Exact duplicate of the most recently accepted fragment; not appended and no-op. */
+    data object Duplicate : LinkReassembly
 }
 
 class LinkReassembler(
@@ -23,6 +25,14 @@ class LinkReassembler(
     private var lastFlags = 0
     private var started = false
     private var lastActivityMillis = 0L
+
+    /* Tombstone of the completed frame's final fragment: a late exact
+     * duplicate is answered without delivering the message twice. */
+    private var tombstoneFrameId = 0
+    private var tombstoneOffset = 0
+    private var tombstoneFlags = 0
+    private var tombstoneTotalLength = 0
+    private var tombstonePayload: ByteArray? = null
 
     val isStarted: Boolean get() = synchronized(lock) { started }
 
@@ -45,7 +55,19 @@ class LinkReassembler(
         resetLocked()
     }
 
+    /** Clears the partial state but retains the completed-frame tombstone so
+     * a late duplicate of the previous response is answered as a no-op
+     * instead of being accepted as the next message. */
+    fun resetPartial() = synchronized(lock) {
+        resetPartialLocked()
+    }
+
     private fun resetLocked() {
+        resetPartialLocked()
+        clearTombstoneLocked()
+    }
+
+    private fun resetPartialLocked() {
         started = false
         frameId = 0
         totalLength = 0
@@ -57,6 +79,15 @@ class LinkReassembler(
          * session material does not linger after disconnect, timeout, or
          * protocol errors. */
         buffer.fill(0)
+    }
+
+    private fun clearTombstoneLocked() {
+        tombstoneFrameId = 0
+        tombstoneOffset = 0
+        tombstoneFlags = 0
+        tombstoneTotalLength = 0
+        tombstonePayload?.fill(0)
+        tombstonePayload = null
     }
 
     fun accept(value: ByteArray, nowMillis: Long): LinkReassembly = synchronized(lock) {
@@ -102,12 +133,19 @@ class LinkReassembler(
         }
         val wasStarted = started
         if (!started) {
+            val tombstoneHit = checkTombstoneLocked(frame)
+            if (tombstoneHit) {
+                /* The completed frame's final fragment is retained: a late
+                 * exact duplicate is a no-op and never delivers twice. */
+                return LinkReassembly.Duplicate
+            }
             if (!frame.start || frame.offset != 0) {
                 throw LinkException.InvalidFrame("first fragment must carry START at offset zero")
             }
             if (frame.totalLength > capacity) {
                 throw LinkException.InvalidFrame("message exceeds reassembly capacity")
             }
+            clearTombstoneLocked()
             frameId = frame.frameId
             totalLength = frame.totalLength
             received = 0
@@ -137,11 +175,9 @@ class LinkReassembler(
                 throw LinkException.InvalidFrame("unexpected START fragment")
             }
             if (duplicate) {
-                if (frame.end) {
-                    throw LinkException.InvalidFrame("duplicate final fragment")
-                }
-                lastActivityMillis = nowMillis
-                return LinkReassembly.InProgress
+                /* An exact duplicate of the latest fragment is not appended
+                 * and does not refresh the idle deadline. */
+                return LinkReassembly.Duplicate
             }
         }
         if (frame.offset == received) {
@@ -159,13 +195,33 @@ class LinkReassembler(
                 throw LinkException.InvalidFrame("message ended before total length")
             }
             val message = buffer.copyOf(received)
-            resetLocked()
+            /* Retain the final fragment as the completion tombstone before
+             * clearing the partial state. */
+            tombstoneFrameId = frame.frameId
+            tombstoneOffset = frame.offset
+            tombstoneFlags = frame.flags
+            tombstoneTotalLength = frame.totalLength
+            tombstonePayload = frame.payload.copyOf()
+            resetPartialLocked()
             return LinkReassembly.Complete(message)
         }
         if (received == totalLength) {
             throw LinkException.InvalidFrame("message complete without END")
         }
         return LinkReassembly.InProgress
+    }
+
+    private fun checkTombstoneLocked(frame: LinkFrame): Boolean {
+        val payload = tombstonePayload ?: return false
+        if (frame.frameId != tombstoneFrameId ||
+            frame.offset != tombstoneOffset ||
+            frame.flags != tombstoneFlags ||
+            frame.totalLength != tombstoneTotalLength ||
+            frame.payload.size != payload.size
+        ) {
+            return false
+        }
+        return frame.payload.indices.all { frame.payload[it] == payload[it] }
     }
 
     private fun isExactDuplicate(frame: LinkFrame): Boolean {

@@ -51,6 +51,7 @@ fun DeviceLinkApp(
                 onRefresh = viewModel::refresh,
                 onClear = viewModel::clearBinding,
                 onCancel = viewModel::cancelBinding,
+                onBindFirstPublicDevice = viewModel::onBindFirstPublicDevice,
             )
             DeviceLinkRoute.SCANNER -> LinkScannerScreen(
                 onQrDetected = viewModel::onQrDetected,

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -59,8 +60,8 @@ import com.microtech.R
 import com.microtech.link.LinkConnectionPhase
 import com.microtech.link.LinkErrorDomain
 import com.microtech.link.RepositoryState
-import com.microtech.link.contract.v1.LinkState
 import com.microtech.link.storage.BindingJournalState
+import com.microtech.link.wire.LinkState
 import kotlinx.coroutines.delay
 
 @Composable
@@ -74,6 +75,7 @@ fun DeviceLinkHomeScreen(
     onRefresh: () -> Unit,
     onClear: (Long?) -> Unit,
     onCancel: () -> Unit,
+    onBindFirstPublicDevice: () -> Unit = {},
 ) {
     var confirmClear by remember { mutableStateOf(false) }
     var clearTargetUpdatedAtMillis by remember { mutableStateOf<Long?>(null) }
@@ -140,6 +142,7 @@ fun DeviceLinkHomeScreen(
                 RepositoryState.Idle -> when (state.journal?.state) {
                     BindingJournalState.NONE, null -> UnboundContent(
                         onScan = onScan,
+                        onBindFirstPublicDevice = onBindFirstPublicDevice,
                         scanEnabled = hostReady && actionsEnabled,
                     )
                     BindingJournalState.RECOVERY_BLOCKED -> RecoveryBlockedContent(
@@ -384,7 +387,11 @@ private fun DeviceLinkHeader(state: DeviceLinkUiState, hostState: DeviceLinkHost
 }
 
 @Composable
-private fun UnboundContent(onScan: () -> Unit, scanEnabled: Boolean) {
+private fun UnboundContent(
+    onScan: () -> Unit,
+    onBindFirstPublicDevice: () -> Unit,
+    scanEnabled: Boolean,
+) {
     Icon(
         Icons.Rounded.Devices,
         contentDescription = null,
@@ -411,6 +418,16 @@ private fun UnboundContent(onScan: () -> Unit, scanEnabled: Boolean) {
         Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
         Spacer(Modifier.size(10.dp))
         Text(stringResource(R.string.device_link_scan_action))
+    }
+    Spacer(Modifier.height(10.dp))
+    OutlinedButton(
+        onClick = onBindFirstPublicDevice,
+        enabled = scanEnabled,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Icon(Icons.Rounded.Search, contentDescription = null)
+        Spacer(Modifier.size(10.dp))
+        Text(stringResource(R.string.device_link_public_discovery_action))
     }
     Spacer(Modifier.height(18.dp))
     TechnicalNote(
@@ -634,12 +651,9 @@ private fun ReadyContent(
                 bootId.toULong().toString(16).uppercase().padStart(16, '0'),
             )
             HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
-            VerificationRow(stringResource(R.string.device_link_encrypted), snapshot.encrypted)
-            VerificationRow(
-                stringResource(R.string.device_link_secure_bond),
-                snapshot.secureConnectionsBondVerified,
-            )
-            VerificationRow(stringResource(R.string.device_link_identity_known), snapshot.identityKnown)
+            VerificationRow(stringResource(R.string.device_link_encrypted), snapshot.authenticated)
+            VerificationRow(stringResource(R.string.device_link_secure_bond), snapshot.bound)
+            VerificationRow(stringResource(R.string.device_link_identity_known), snapshot.authorized)
         }
     }
     Spacer(Modifier.height(18.dp))

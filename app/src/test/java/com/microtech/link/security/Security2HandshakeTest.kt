@@ -27,6 +27,16 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
+/**
+ * Security 2 client handshake and AES-GCM session tests against an
+ * in-repository SRP server fake.
+ *
+ * The counter convention under test (a single shared counter incremented
+ * after both encrypt and decrypt, starting at 1 from the Resp1 nonce) is
+ * NOT frozen by the pinned contract: `fixtures/core/v2/security_adapter.json`
+ * is descriptive and the contract repository contains no counter vectors.
+ * Real-device verification is tracked in DEVICE_LINK_HARDWARE_VALIDATION.md.
+ */
 class Security2HandshakeTest {
     private val config: SRP6CryptoParams = SRP6CryptoParams.getInstance(3072, "SHA-512")
     private val username = "microtech".toByteArray()

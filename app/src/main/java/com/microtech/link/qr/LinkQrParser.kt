@@ -27,6 +27,7 @@ object LinkQrParser {
         var popText: String? = null
         var expiresInMs: Long? = null
         val seenNames = mutableSetOf<String>()
+        var expectedKeyIndex = 0
         val reader = JsonReader.of(Buffer().writeUtf8(rawValue)).apply { isLenient = false }
         try {
             require(reader.peek() == JsonReader.Token.BEGIN_OBJECT) { "QR payload must be an object" }
@@ -34,6 +35,12 @@ object LinkQrParser {
             while (reader.hasNext()) {
                 val field = reader.nextName()
                 require(seenNames.add(field)) { "Duplicate QR field: $field" }
+                val expectedKey = CANONICAL_KEY_ORDER.getOrNull(expectedKeyIndex)
+                    ?: throw IllegalArgumentException("Unknown QR field: $field")
+                require(field == expectedKey) {
+                    "QR fields must follow the canonical order, got $field"
+                }
+                expectedKeyIndex++
                 when (field) {
                     "ver" -> version = reader.nextStrictString(field)
                     "name" -> name = reader.nextStrictString(field)
@@ -51,7 +58,6 @@ object LinkQrParser {
                         expiresInMs = encoded.toLongOrNull()
                             ?: throw IllegalArgumentException("expires_in_ms is out of range")
                     }
-                    else -> reader.skipValue()
                 }
             }
             reader.endObject()
@@ -81,17 +87,32 @@ object LinkQrParser {
         require(requiredExpiry in 1..LinkConstants.QR_EXPIRES_IN_MS_MAX) {
             "expires_in_ms is out of range"
         }
-        val discriminator = decodeBase64Url(
-            requiredDiscriminator,
-            LinkConstants.QR_DISCRIMINATOR_BYTES,
-            "discriminator",
-        )
-        require(discriminator.any { it != 0.toByte() }) {
-            "discriminator must be nonzero"
+        /* The payload must be byte-for-byte canonical JSON: whitespace,
+         * escapes and other equivalent spellings are rejected. */
+        require(canonicalJson(requiredVersion, requiredName, requiredService,
+            requiredDiscriminator, requiredPop, requiredExpiry) == rawValue
+        ) { "QR payload is not canonical" }
+        var discriminator: ByteArray? = null
+        var pop: ByteArray? = null
+        try {
+            discriminator = decodeBase64Url(
+                requiredDiscriminator,
+                LinkConstants.QR_DISCRIMINATOR_BYTES,
+                "discriminator",
+            )
+            require(discriminator.any { it != 0.toByte() }) {
+                "discriminator must be nonzero"
+            }
+            pop = decodeBase64Url(requiredPop, LinkConstants.QR_POP_BYTES, "pop")
+            require(pop.any { it != 0.toByte() }) { "pop must be nonzero" }
+            return LinkQr(requiredName, LinkConstants.SERVICE_UUID, discriminator, pop, requiredExpiry)
+        } catch (error: Throwable) {
+            /* A failed parse must not leave the decoded POP or discriminator
+             * alive: no LinkQr exists for close() to clean up. */
+            pop?.fill(0)
+            discriminator?.fill(0)
+            throw error
         }
-        val pop = decodeBase64Url(requiredPop, LinkConstants.QR_POP_BYTES, "pop")
-        require(pop.any { it != 0.toByte() }) { "pop must be nonzero" }
-        return LinkQr(requiredName, LinkConstants.SERVICE_UUID, discriminator, pop, requiredExpiry)
     }
 
     private fun JsonReader.nextStrictString(name: String): String {
@@ -109,11 +130,16 @@ object LinkQrParser {
         } catch (error: IllegalArgumentException) {
             throw LinkException.InvalidQr("$name is not strict Base64URL", error)
         }
-        require(decoded.size == expectedBytes) {
-            "$name must decode to $expectedBytes bytes"
+        try {
+            require(decoded.size == expectedBytes) {
+                "$name must decode to $expectedBytes bytes"
+            }
+            require(base64UrlEncode(decoded) == value) { "$name is not canonical Base64URL" }
+            return decoded
+        } catch (error: Throwable) {
+            decoded.fill(0)
+            throw error
         }
-        require(base64UrlEncode(decoded) == value) { "$name is not canonical Base64URL" }
-        return decoded
     }
 
     private fun base64UrlEncode(data: ByteArray): String {
@@ -145,4 +171,17 @@ object LinkQrParser {
     }
 
     private val STRICT_INTEGER = Regex("-?(0|[1-9][0-9]*)")
+
+    private val CANONICAL_KEY_ORDER = listOf("ver", "name", "service", "discriminator", "pop", "expires_in_ms")
+
+    /** The exact canonical serialization (fixtures/core/v2/qr.json). */
+    private fun canonicalJson(
+        version: String,
+        name: String,
+        service: String,
+        discriminator: String,
+        pop: String,
+        expiresInMs: Long,
+    ): String = "{\"ver\":\"$version\",\"name\":\"$name\",\"service\":\"$service\"," +
+        "\"discriminator\":\"$discriminator\",\"pop\":\"$pop\",\"expires_in_ms\":$expiresInMs}"
 }

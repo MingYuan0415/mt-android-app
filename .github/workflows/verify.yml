@@ -1,0 +1,30 @@
+name: verify
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout with contract submodule
+        uses: actions/checkout@v4
+        with:
+          # The contract submodule is a private repository (SSH URL). Configure
+          # a repository secret CONTRACT_DEPLOY_KEY with a read-only deploy key
+          # that can fetch it; without the secret the checkout fails.
+          submodules: true
+          ssh-key: ${{ secrets.CONTRACT_DEPLOY_KEY }}
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Unit tests and contract pin
+        run: ./gradlew --no-daemon testDebugUnitTest verifyContractPin

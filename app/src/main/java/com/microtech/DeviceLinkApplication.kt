@@ -17,7 +17,9 @@ class DeviceLinkApplication : Application() {
         super.onCreate()
         val journalStore = DataStoreBindingJournalStore(this)
         deviceLinkRepository = DeviceLinkRepository(
-            transportFactory = { discriminator -> BleLinkTransport(this, discriminator) },
+            transportFactory = { discriminator, publicDiscovery, publicInstanceId ->
+                BleLinkTransport(this, discriminator, publicDiscovery, publicInstanceId)
+            },
             vault = KeystoreCredentialVault(),
             journalStore = journalStore,
             diagnosticSink = LinkDiagnosticSink { event ->

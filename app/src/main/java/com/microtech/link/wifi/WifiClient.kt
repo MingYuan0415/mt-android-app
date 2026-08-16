@@ -383,8 +383,17 @@ class WifiClient(
             if (response.status == LinkError.CONFLICT) {
                 clearConnectionLocked()
             }
+            /* Device-wide INTERNAL escape hatch (operations.md): the device
+             * reports an unrecoverable handler/invariant failure. Retire the
+             * cached session so the next call reconnects and re-checks the
+             * public link state before touching the device again. */
+            if (response.status == LinkError.INTERNAL) {
+                clearConnectionLocked()
+            }
             val allowed = allowedStatuses(domainId, methodId)
-            if (response.status !in allowed && response.status !in GLOBAL_ROUTING_ERRORS) {
+            if (response.status !in allowed && response.status !in GLOBAL_ROUTING_ERRORS &&
+                response.status !in DEVICE_ESCAPE_HATCH_STATUSES
+            ) {
                 /* A status outside the method's allowed set is a protocol
                  * violation; retire the session. */
                 clearConnectionLocked()
@@ -621,7 +630,7 @@ class WifiClient(
         runBlocking { mutex.withLock { clearConnectionLocked() } }
     }
 
-    private companion object {
+    internal companion object {
         /** Asynchronous Wi-Fi methods that return `OperationAccepted`. */
         val WIFI_ASYNC_METHODS = setOf(2, 4, 5, 6, 7, 8)
 
@@ -647,6 +656,11 @@ class WifiClient(
             LinkError.PERMISSION_DENIED,
             LinkError.CONFLICT,
         )
+
+        /** Device-wide escape hatch (operations.md): an empty-body INTERNAL
+         * may accompany any method, independent of its `allowed_statuses`
+         * list. The connection is retired on receipt (see `call`). */
+        val DEVICE_ESCAPE_HATCH_STATUSES = setOf(LinkError.INTERNAL)
 
         /** Method-specific `allowed_statuses` (schemas/domains/wifi/v1.yaml). */
         val WIFI_ALLOWED_STATUSES = mapOf(

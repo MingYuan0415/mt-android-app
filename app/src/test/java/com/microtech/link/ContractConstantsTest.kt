@@ -61,7 +61,7 @@ class ContractConstantsTest {
         assertEquals(intAt("qr", "discriminator_base64url_chars"), LinkConstants.QR_DISCRIMINATOR_BASE64URL_CHARS)
         assertEquals(intAt("qr", "pop_bytes"), LinkConstants.QR_POP_BYTES)
         assertEquals(intAt("qr", "pop_base64url_chars"), LinkConstants.QR_POP_BASE64URL_CHARS)
-        assertEquals(longAt("qr", "expires_in_ms"), LinkConstants.QR_EXPIRES_IN_MS_MAX)
+        assertEquals(longAt("qr", "expires_in_ms"), LinkConstants.QR_EXPIRES_IN_MS)
         assertEquals(stringAt("qr_version"), LinkConstants.QR_VERSION)
 
         assertEquals(intAt("advertising", "version"), LinkConstants.ADVERTISING_VERSION)
@@ -274,4 +274,30 @@ class ContractConstantsTest {
         assertTrue(requested.all { it in registered.values })
         assertEquals(requested.sorted(), requested)
     }
+
+    @Test
+    fun statusMatricesMatchPinnedSchemas() {
+        /* The method-specific allowed_statuses maps must equal the pinned
+         * schemas exactly. The INTERNAL escape hatch (operations.md) is
+         * handled separately by the callers and is deliberately NOT part of
+         * these maps. */
+        assertEquals(
+            statusMatrix(coreSchema["methods"] as List<Map<String, Any?>>),
+            com.microtech.link.DeviceLinkRepository.CORE_ALLOWED_STATUSES,
+        )
+        assertEquals(
+            statusMatrix(
+                yaml("/domains/wifi/v1.yaml")["methods"] as List<Map<String, Any?>>,
+            ),
+            com.microtech.link.wifi.WifiClient.WIFI_ALLOWED_STATUSES,
+        )
+    }
+
+    private fun statusMatrix(methods: List<Map<String, Any?>>): Map<Int, Set<LinkError>> =
+        methods.associate { method ->
+            (method["id"] as Number).toInt() to
+                (method["allowed_statuses"] as List<*>)
+                    .map { LinkError.valueOf(it as String) }
+                    .toSet()
+        }
 }

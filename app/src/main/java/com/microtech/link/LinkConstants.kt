@@ -48,7 +48,9 @@ object LinkConstants {
     const val QR_DISCRIMINATOR_BASE64URL_CHARS = 4
     const val QR_POP_BYTES = 16
     const val QR_POP_BASE64URL_CHARS = 22
-    const val QR_EXPIRES_IN_MS_MAX = 120_000L
+    /** Frozen QR `expires_in_ms` (profile `qr.expires_in_ms`); any other
+     * value is rejected as non-canonical. */
+    const val QR_EXPIRES_IN_MS = 120_000L
     const val QR_MAX_PAYLOAD_BYTES = 1_024
 
     const val SECURITY_USERNAME = "microtech"

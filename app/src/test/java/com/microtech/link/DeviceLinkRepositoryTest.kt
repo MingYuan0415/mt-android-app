@@ -777,6 +777,133 @@ class DeviceLinkRepositoryTest {
         }
     }
 
+    @Test
+    fun prepareInvalidArgumentIsADefinitiveNegativeResult() = runTest {
+        /* INVALID_ARGUMENT is in AuthorizePrepare's frozen allowed_statuses:
+         * the device rejected the permission list, which is a definitive
+         * negative (journal stays NONE, no recovery state). */
+        val protocol = FakeLinkDeviceProtocol(prepareError = LinkError.INVALID_ARGUMENT)
+        val diagnostics = mutableListOf<LinkDiagnosticEvent>()
+        val fixture = harness(protocol, this, diagnostics = diagnostics)
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Failed(LinkErrorDomain.PROTOCOL), fixture.repository.state.value)
+        assertEquals(null, fixture.store.load())
+        assertEquals(LinkDiagnosticStage.AUTHORIZE_PREPARE, diagnostics.last().stage)
+        assertEquals(LinkDiagnosticReason.CONTRACT_MISMATCH, diagnostics.last().reason)
+        assertEquals(LinkDiagnosticCheck.PREPARE_RESPONSE, diagnostics.last().check)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun internalEscapeHatchIsAdmittedAsRemoteFailure() = runTest {
+        /* INTERNAL is the device-wide escape hatch (operations.md): it must
+         * be accepted for methods whose allowed_statuses do not list it and
+         * classified as a remote failure, never as "unexpected status". */
+        class Case(
+            val label: String,
+            val inject: (FakeLinkDeviceProtocol) -> Unit,
+            val stage: LinkDiagnosticStage,
+            val check: LinkDiagnosticCheck,
+        )
+        val cases = listOf(
+            Case(
+                "manifest",
+                { it.manifestError = LinkError.INTERNAL },
+                LinkDiagnosticStage.CAPABILITIES,
+                LinkDiagnosticCheck.CAPABILITIES_RESPONSE,
+            ),
+            Case(
+                "prepare",
+                { it.prepareError = LinkError.INTERNAL },
+                LinkDiagnosticStage.AUTHORIZE_PREPARE,
+                LinkDiagnosticCheck.PREPARE_RESPONSE,
+            ),
+            Case(
+                "snapshot",
+                { it.snapshotError = LinkError.INTERNAL },
+                LinkDiagnosticStage.SNAPSHOT,
+                LinkDiagnosticCheck.SNAPSHOT_REMOTE_ERROR,
+            ),
+        )
+        for (case in cases) {
+            val protocol = FakeLinkDeviceProtocol().also(case.inject)
+            val diagnostics = mutableListOf<LinkDiagnosticEvent>()
+            val fixture = harness(protocol, this, diagnostics = diagnostics)
+
+            fixture.repository.startBinding(validQr())
+            advanceUntilIdle()
+
+            assertEquals(
+                "case=${case.label}",
+                RepositoryState.Failed(LinkErrorDomain.PROTOCOL),
+                fixture.repository.state.value,
+            )
+            assertEquals("case=${case.label}", LinkErrorDomain.PROTOCOL, diagnostics.last().domain)
+            assertEquals("case=${case.label}", case.stage, diagnostics.last().stage)
+            assertEquals("case=${case.label}", LinkDiagnosticReason.REMOTE_ERROR, diagnostics.last().reason)
+            assertEquals("case=${case.label}", case.check, diagnostics.last().check)
+            fixture.repository.shutdown()
+            advanceUntilIdle()
+        }
+    }
+
+    @Test
+    fun successfulBindSubscribesLinkStateAfterAuthorization() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(), this)
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+        assertEquals(1, fixture.transport.subscribeLinkStateCalls)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun failedBindNeverSubscribesLinkState() = runTest {
+        val fixture = harness(
+            FakeLinkDeviceProtocol(prepareError = LinkError.INVALID_ARGUMENT),
+            this,
+        )
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertEquals(RepositoryState.Failed(LinkErrorDomain.PROTOCOL), fixture.repository.state.value)
+        assertEquals(0, fixture.transport.subscribeLinkStateCalls)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun subscriptionFailureDoesNotFailTheBind() = runTest {
+        val fixture = harness(FakeLinkDeviceProtocol(), this)
+        fixture.transport.subscribeLinkStateFailure = LinkException.InvalidWire("cccd rejected")
+
+        fixture.repository.startBinding(validQr())
+        advanceUntilIdle()
+
+        assertTrue(fixture.repository.state.value is RepositoryState.Ready)
+        assertEquals(1, fixture.transport.subscribeLinkStateCalls)
+        fixture.repository.shutdown()
+    }
+
+    @Test
+    fun committedRecoverySubscribesLinkState() = runTest {
+        val protocol = FakeLinkDeviceProtocol().also { it.committed = true }
+        val fixture = harness(protocol, this, protocol.applicationPassword)
+        fixture.store.save(commitUnknown(protocol))
+
+        fixture.repository.recover()
+        advanceUntilIdle()
+
+        assertEquals(BindingJournalState.COMMITTED, fixture.store.load()?.state)
+        assertEquals(1, fixture.transport.subscribeLinkStateCalls)
+        fixture.repository.shutdown()
+    }
+
     private fun wifiDomain(): com.microtech.link.tlv.DomainDescriptor {
         fun descriptor(methodId: Int, permissionId: Int, async: Boolean, req: Int, resp: Int) =
             com.microtech.link.tlv.MethodDescriptor(methodId, permissionId, async, req, resp)

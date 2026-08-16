@@ -38,6 +38,14 @@ interface LinkTransport {
 
     suspend fun readPublicState(): LinkState
 
+    /**
+     * Enables link_state notifications. Only call once the session is
+     * authorized: the profile freezes `notify_admission: authorized` for
+     * `link_state` (gatt.md), so a candidate session must not subscribe.
+     * Notifications are a hint; reading `link_state` stays authoritative.
+     */
+    suspend fun subscribeLinkState()
+
     suspend fun exchange(channel: LinkChannel, wire: ByteArray): ByteArray
 
     fun rejectCurrentCandidate()

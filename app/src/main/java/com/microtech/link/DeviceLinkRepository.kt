@@ -1,5 +1,6 @@
 package com.microtech.link
 
+import android.util.Log
 import com.microtech.link.qr.LinkQr
 import com.microtech.link.storage.BindingJournal
 import com.microtech.link.storage.BindingJournalCorruptedException
@@ -381,6 +382,7 @@ class DeviceLinkRepository(
                 pop.fill(0)
             }
             restoreLongTerm(activeTransport)
+            subscribeLinkStateAdvisory(activeTransport)
         } catch (error: Throwable) {
             val cleanupError = try {
                 withContext(NonCancellable) { clearPreparedJournal() }
@@ -456,6 +458,7 @@ class DeviceLinkRepository(
                 password.fill(0)
             }
             restoreLongTerm(activeTransport)
+            subscribeLinkStateAdvisory(activeTransport)
         } catch (error: Throwable) {
             val cleanupError = try {
                 withContext(NonCancellable) { clearPreparedJournal() }
@@ -579,6 +582,7 @@ class DeviceLinkRepository(
                             saveJournal(recovered)
                             publishJournal(recovered)
                             publishSnapshot(recovered)
+                            subscribeLinkStateAdvisory(candidateTransport)
                         }
                         BindingJournalState.NONE -> {
                             saveJournal(recovered)
@@ -896,6 +900,29 @@ class DeviceLinkRepository(
                 "device already has an administrator; public bootstrap is read-only",
                 diagnosticStage = LinkDiagnosticStage.AUTHORIZE_PREPARE,
                 diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.PREPARE_RESPONSE,
+            )
+        }
+        if (prepareResponse.status == LinkError.INVALID_ARGUMENT) {
+            /* Definitive negative: the device rejected the permission list
+             * (unregistered or semantically invalid). The journal is still
+             * NONE here, so this fails the bind without any recovery state. */
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "device rejected the requested permission list",
+                diagnosticStage = LinkDiagnosticStage.AUTHORIZE_PREPARE,
+                diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                diagnosticCheck = LinkDiagnosticCheck.PREPARE_RESPONSE,
+            )
+        }
+        if (prepareResponse.status == LinkError.INTERNAL) {
+            /* Device-wide escape hatch: the device is unrecoverable and the
+             * client must treat it as closed (gatt.md). */
+            throw LinkRepositoryException(
+                LinkErrorDomain.PROTOCOL,
+                "device reported an unrecoverable internal error during prepare",
+                diagnosticStage = LinkDiagnosticStage.AUTHORIZE_PREPARE,
+                diagnosticReason = LinkDiagnosticReason.REMOTE_ERROR,
                 diagnosticCheck = LinkDiagnosticCheck.PREPARE_RESPONSE,
             )
         }
@@ -1238,6 +1265,17 @@ class DeviceLinkRepository(
         } else {
             current
         }
+    }
+
+    /** link_state Notify is reserved for authorized sessions (profile
+     * `notify_admission: authorized`); subscribe only after authorization is
+     * established. Notifications are a hint and polling stays authoritative,
+     * so a subscription failure is logged and never fails the bind. */
+    private suspend fun subscribeLinkStateAdvisory(activeTransport: LinkTransport) {
+        runCatching { activeTransport.subscribeLinkState() }
+            .onFailure { error ->
+                Log.w(LOG_TAG, "link_state notification subscription failed", error)
+            }
     }
 
     /** Fetches and validates the runtime manifest so domain capability state
@@ -1870,7 +1908,9 @@ class DeviceLinkRepository(
         }
         if (response.status != LinkError.OK) {
             val allowed = CORE_ALLOWED_STATUSES[methodId] ?: emptySet()
-            if (response.status !in allowed && response.status !in GLOBAL_ROUTING_ERRORS) {
+            if (response.status !in allowed && response.status !in GLOBAL_ROUTING_ERRORS &&
+                response.status !in DEVICE_ESCAPE_HATCH_STATUSES
+            ) {
                 throw LinkRepositoryException(
                     LinkErrorDomain.PROTOCOL,
                     "unexpected status ${response.status} for method $methodId",
@@ -2354,6 +2394,8 @@ class DeviceLinkRepository(
     )
 
     internal companion object {
+        private const val LOG_TAG = "DeviceLinkRepository"
+
         const val RECOVERY_TIMEOUT_MS = 60_000L
         const val RECOVERY_RETRY_DELAY_MS = 500L
 
@@ -2435,7 +2477,8 @@ class DeviceLinkRepository(
             LinkConstants.METHOD_GET_MANIFEST to setOf(LinkError.OK),
             LinkConstants.METHOD_GET_LINK_SNAPSHOT to setOf(LinkError.OK),
             LinkConstants.METHOD_AUTHORIZE_PREPARE to setOf(
-                LinkError.OK, LinkError.BUSY, LinkError.RESOURCE_EXHAUSTED, LinkError.UNAVAILABLE,
+                LinkError.OK, LinkError.INVALID_ARGUMENT, LinkError.BUSY,
+                LinkError.RESOURCE_EXHAUSTED, LinkError.UNAVAILABLE,
             ),
             LinkConstants.METHOD_AUTHORIZE_COMMIT to setOf(
                 LinkError.OK, LinkError.CONFIRMATION_REQUIRED, LinkError.INVALID_ARGUMENT,
@@ -2463,6 +2506,13 @@ class DeviceLinkRepository(
             LinkError.PERMISSION_DENIED,
             LinkError.CONFLICT,
         )
+
+        /** Device-wide escape hatch (operations.md): a handler or invariant
+         * failure the device cannot map to a method-specific
+         * `allowed_statuses` entry is returned as an empty-body INTERNAL,
+         * independent of the method's allowed set. Accepted for every method;
+         * call sites classify it as an unrecoverable remote failure. */
+        val DEVICE_ESCAPE_HATCH_STATUSES = setOf(LinkError.INTERNAL)
 
         val REQUESTED_PERMISSIONS = listOf(
             LinkConstants.PERMISSION_CORE_READ,

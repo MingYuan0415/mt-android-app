@@ -164,6 +164,41 @@ class WifiClientTest {
     }
 
     @Test
+    fun internalOnWifiMethodRetiresTheSession() = runTest {
+        val fixture = wifiFixture(this)
+        FakeWifiDevice.getStatusStatus = LinkError.INTERNAL
+        try {
+            val error = runCatching { fixture.client.status() }.exceptionOrNull()
+            assertTrue(error is WifiRemoteException)
+            assertEquals(LinkError.INTERNAL, (error as WifiRemoteException).status)
+        } finally {
+            FakeWifiDevice.reset()
+        }
+        /* INTERNAL is the device-wide escape hatch: the device is
+         * unrecoverable, so the cached session is retired and the next call
+         * reconnects and re-checks the public link state. */
+        assertTrue(fixture.transport.disconnectCount > 0)
+        fixture.client.close()
+    }
+
+    @Test
+    fun internalEscapeHatchIsAdmittedForCoreOperationMethods() = runTest {
+        val fixture = wifiFixture(this)
+        /* GetOperation's allowed_statuses does not list INTERNAL; the escape
+         * hatch must admit it instead of flagging "unexpected status". */
+        FakeWifiDevice.getOperationStatus = LinkError.INTERNAL
+        try {
+            val error = runCatching { fixture.client.operation(1) }.exceptionOrNull()
+            assertTrue(error is WifiRemoteException)
+            assertEquals(LinkError.INTERNAL, (error as WifiRemoteException).status)
+        } finally {
+            FakeWifiDevice.reset()
+        }
+        assertTrue(fixture.transport.disconnectCount > 0)
+        fixture.client.close()
+    }
+
+    @Test
     fun operationIdentityMismatchIsRejected() = runTest {
         val fixture = wifiFixture(this)
         FakeWifiDevice.operationIdOverride = 99L
@@ -250,6 +285,14 @@ class WifiClientTest {
         @Volatile
         var startScanStatus: LinkError? = null
 
+        /** When set, Core `GetOperation` (method 6) answers this status. */
+        @Volatile
+        var getOperationStatus: LinkError? = null
+
+        /** When set, Wi-Fi `GetStatus` (method 1) answers this status. */
+        @Volatile
+        var getStatusStatus: LinkError? = null
+
         @Volatile
         var operationIdOverride: Long? = null
 
@@ -266,6 +309,8 @@ class WifiClientTest {
 
         fun reset() {
             startScanStatus = null
+            getOperationStatus = null
+            getStatusStatus = null
             operationIdOverride = null
             pendingPolls = 0
             pollCount = 0
@@ -297,7 +342,8 @@ class WifiClientTest {
             val body = plaintext.copyOfRange(ApplicationHeader.BYTES, plaintext.size)
             return when {
                 header.domainId == LinkConstants.CORE_DOMAIN_ID && header.methodId == 6 ->
-                    respond(header, OperationStatus.encode(coreOperation(OperationRequest.decode(body).operationId)))
+                    getOperationStatus?.let { respond(header, it, ByteArray(0)) }
+                        ?: respond(header, OperationStatus.encode(coreOperation(OperationRequest.decode(body).operationId)))
                 header.domainId == LinkConstants.CORE_DOMAIN_ID && header.methodId == 7 ->
                     respond(
                         header,
@@ -312,7 +358,8 @@ class WifiClientTest {
 
         private fun wifiMethod(header: ApplicationHeader.Header, body: ByteArray): ByteArray =
             when (header.methodId) {
-                1 -> respond(header, WifiStatus.encode(connectedStatus()))
+                1 -> getStatusStatus?.let { respond(header, it, ByteArray(0)) }
+                    ?: respond(header, WifiStatus.encode(connectedStatus()))
                 2 -> {
                     StartScanRequest.decode(body)
                     startScanStatus?.let {

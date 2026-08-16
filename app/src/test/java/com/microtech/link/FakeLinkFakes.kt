@@ -50,6 +50,10 @@ class FakeLinkDeviceProtocol(
     /** When set, `AuthorizePrepare` answers this non-OK status with an empty
      * body (e.g. RESOURCE_EXHAUSTED for an occupied administrator slot). */
     var prepareError: LinkError? = null,
+    /** When set, `GetManifest` answers this non-OK status with an empty body. */
+    var manifestError: LinkError? = null,
+    /** When set, `GetLinkSnapshot` answers this non-OK status with an empty body. */
+    var snapshotError: LinkError? = null,
     var snapshotEventSequence: Long = 1,
     var manifest: Manifest = defaultManifest(),
 ) {
@@ -118,11 +122,13 @@ class FakeLinkDeviceProtocol(
     }
 
     private fun manifestResponse(header: ApplicationHeader.Header): ByteArray {
+        manifestError?.let { return respond(header, it, ByteArray(0)) }
         val body = Manifest.encode(manifest)
         return respond(header, LinkError.OK, body)
     }
 
     private fun snapshotResponse(header: ApplicationHeader.Header): ByteArray {
+        snapshotError?.let { return respond(header, it, ByteArray(0)) }
         onSnapshotRequest?.invoke()
         val linkState = LinkState.parse(linkStateBytes(header.bootId)).encode()
         val body = Snapshot.encode(
@@ -414,6 +420,14 @@ class FakeLinkTransport(
                 ) +
                 longLe(bootId),
         )
+    }
+
+    var subscribeLinkStateCalls = 0
+    var subscribeLinkStateFailure: Throwable? = null
+
+    override suspend fun subscribeLinkState() {
+        subscribeLinkStateCalls++
+        subscribeLinkStateFailure?.let { throw it }
     }
 
     private fun longLe(value: Long): ByteArray {

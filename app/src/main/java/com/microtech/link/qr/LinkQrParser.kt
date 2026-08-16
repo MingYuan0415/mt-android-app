@@ -84,8 +84,8 @@ object LinkQrParser {
         require(requiredService == LinkConstants.SERVICE_UUID.toString()) {
             "Unexpected Device Link service"
         }
-        require(requiredExpiry in 1..LinkConstants.QR_EXPIRES_IN_MS_MAX) {
-            "expires_in_ms is out of range"
+        require(requiredExpiry == LinkConstants.QR_EXPIRES_IN_MS) {
+            "expires_in_ms must be the frozen integer 120000"
         }
         /* The payload must be byte-for-byte canonical JSON: whitespace,
          * escapes and other equivalent spellings are rejected. */

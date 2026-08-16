@@ -92,9 +92,11 @@ class BleLinkTransport(
     private var controlTx: BluetoothGattCharacteristic? = null
 
     /** Completes once the current connection has negotiated MTU, discovered
-     * services, bound characteristics and enabled the indication CCCDs.
-     * `exchange`/`readPublicState` wait on it so they can never observe a
-     * half-configured connection. */
+     * services, bound characteristics and enabled the session indication
+     * CCCD. `exchange`/`readPublicState` wait on it so they can never observe
+     * a half-configured connection. The link_state CCCD is NOT enabled here:
+     * its Notify is reserved for authorized sessions and is subscribed via
+     * [subscribeLinkState] after authorization completes. */
     private var connectionReady: CompletableDeferred<Unit>? = null
 
     private var connectOp: PendingConnect? = null
@@ -151,7 +153,6 @@ class BleLinkTransport(
             }
             ensureBonded(connection, device)
             ensureIndicationCccd(connection, sessionTx ?: error("session TX is unavailable"))
-            ensureIndicationCccd(connection, linkStateCharacteristic ?: error("link state is unavailable"))
             val publicState = readPublicStateDirect()
             mutableEvents.tryEmit(LinkTransportEvent.Connected)
             LinkTransportInfo(
@@ -175,6 +176,14 @@ class BleLinkTransport(
     }
 
     override suspend fun readPublicState(): LinkState = readPublicStateInternal(awaitReady = true)
+
+    override suspend fun subscribeLinkState(): Unit = operationMutex.withLock {
+        awaitConnectionReady()
+        val connection = activeConnection()
+        val characteristic = linkStateCharacteristic
+            ?: throw LinkException.InvalidWire("link state endpoint is unavailable")
+        ensureIndicationCccd(connection, characteristic)
+    }
 
     private suspend fun readPublicStateDirect(): LinkState = readPublicStateInternal(awaitReady = false)
 
@@ -1137,9 +1146,11 @@ class BleLinkTransport(
             if (!isActiveConnection(generation, gatt)) return
             synchronized(exchangeStateLock) {
                 if (activeConnectionGeneration != generation || gatt !== activeGatt) return
-                /* link_state notify: a public state hint. Parse it and emit
-                 * PublicStateChanged before exchange routing so consumers can
-                 * observe BINDABLE/BOUND/ERROR transitions. */
+                /* link_state notify: reserved for authorized sessions
+                 * (profile `notify_admission: authorized`) and only a hint.
+                 * Parse it and emit PublicStateChanged before exchange
+                 * routing so consumers can observe BINDABLE/BOUND/ERROR
+                 * transitions; polling readPublicState stays authoritative. */
                 if (characteristic === linkStateCharacteristic) {
                     val state = try {
                         LinkState.parse(value)

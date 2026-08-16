@@ -68,7 +68,16 @@ abstract class VerifyContractPin @Inject constructor(
         )
         val headGitlink = HEAD_GITLINK_PATTERN.matchEntire(headGitlinkEntry)?.groupValues?.get(1)
             ?: error("contracts/provisioning is not a single HEAD gitlink: $headGitlinkEntry")
-        val checkout = gitOutput(contract, "rev-parse", "HEAD")
+        val checkout = try {
+            gitOutput(contract, "rev-parse", "HEAD")
+        } catch (error: RuntimeException) {
+            /* The repository-side git calls above already succeeded, so any
+             * failure here means the checkout is absent or not a git repo. */
+            error(
+                "contract checkout is missing or not a git repository at " +
+                    "$contract; run `git submodule update --init contracts/provisioning`",
+            )
+        }
         val contractStatus = gitOutput(
             contract,
             "status",
@@ -170,8 +179,8 @@ val generateSecurityProto = tasks.register<Exec>("generateSecurityProto") {
     )
 }
 
-val expectedContractCommit = "3d6ff36fa80e68c6bc12ad02f7afdc9e24687cd0"
-val expectedContractDigest = "e2cefd8e5db4cb5faf6dbe46f26e76d19384ed05ac92af54f7c48983bdb7bf2c"
+val expectedContractCommit = "10c3a27866cd2a5bff591a24a32000c275956060"
+val expectedContractDigest = "7a05f1857f3d86343319eccc488710c1c26d96d828bc71c4e8e26c6a47daf28d"
 
 val verifyContractPin = tasks.register<VerifyContractPin>("verifyContractPin") {
     group = "verification"

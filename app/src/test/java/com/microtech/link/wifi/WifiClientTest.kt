@@ -416,7 +416,7 @@ class WifiClientTest {
             framing = com.microtech.link.tlv.FramingLimits(1, 8, 498, 4096, 1024, 3072),
             security = com.microtech.link.tlv.SecurityRequirements(
                 leSecureConnectionsOnly = true,
-                encryptionKeyBytes = 16,
+                encryptionKeyBytes = LinkConstants.SECURITY_ENCRYPTION_KEY_BYTES,
                 maximumBonds = 1,
                 protocommSecurityVersion = 2,
                 protocommSecurityPatchVersion = 1,

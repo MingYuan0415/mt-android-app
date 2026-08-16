@@ -163,6 +163,7 @@ class ContractAdapterFixturesTest {
     fun replayIdentityAllocatesContiguousCallIdsAndRestartsPerEpoch() {
         val replay = LinkFixtures.jsonObject("/core/v2/replay.json")
         val ids = SessionRequestIds()
+        ids.reset()
         /* The fixture's dispatchable requests are call ids 1 and 2; the
          * app-side allocator must produce them contiguously. */
         assertEquals(1L, ids.nextOrNull())

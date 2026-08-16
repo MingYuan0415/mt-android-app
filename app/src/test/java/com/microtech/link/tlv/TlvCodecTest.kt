@@ -176,7 +176,7 @@ class TlvCodecTest {
                 SecurityRequirements.encode(
                     SecurityRequirements(
                         leSecureConnectionsOnly = true,
-                        encryptionKeyBytes = 16,
+                        encryptionKeyBytes = 32,
                         maximumBonds = 1,
                         protocommSecurityVersion = 2,
                         protocommSecurityPatchVersion = 1,
@@ -207,7 +207,7 @@ class TlvCodecTest {
             framing = FramingLimits(1, 8, 498, 4096, 1024, 3072),
             security = SecurityRequirements(
                 leSecureConnectionsOnly = true,
-                encryptionKeyBytes = 16,
+                encryptionKeyBytes = 32,
                 maximumBonds = 1,
                 protocommSecurityVersion = 2,
                 protocommSecurityPatchVersion = 1,
@@ -244,7 +244,7 @@ class TlvCodecTest {
             .message(4, SecurityRequirements.encode(
                 SecurityRequirements(
                     leSecureConnectionsOnly = true,
-                    encryptionKeyBytes = 16,
+                    encryptionKeyBytes = 32,
                     maximumBonds = 1,
                     protocommSecurityVersion = 2,
                     protocommSecurityPatchVersion = 1,

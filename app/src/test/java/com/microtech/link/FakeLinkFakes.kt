@@ -306,7 +306,7 @@ class FakeLinkDeviceProtocol(
             ),
             security = SecurityRequirements(
                 leSecureConnectionsOnly = true,
-                encryptionKeyBytes = 16,
+                encryptionKeyBytes = LinkConstants.SECURITY_ENCRYPTION_KEY_BYTES,
                 maximumBonds = 1,
                 protocommSecurityVersion = 2,
                 protocommSecurityPatchVersion = 1,

@@ -80,9 +80,7 @@ class WifiClient(
     @Volatile
     private var wifiMethods: Set<Int> = emptySet()
 
-    @Volatile
-    private var closed = false
-
+    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
     val enabled: Boolean get() = wifiMethods.isNotEmpty()
 
     /** Test-only seed; production capability state is manifest-derived. */
@@ -327,7 +325,7 @@ class WifiClient(
         requireWifi: Boolean,
         decoder: (ByteArray) -> T,
     ): T = mutex.withLock {
-        if (closed) {
+        if (closed.get()) {
             throw LinkException.InvalidWire("wifi client is closed")
         }
         /* Establish the connection and fetch the manifest first: a fresh
@@ -561,7 +559,7 @@ class WifiClient(
              * failed fetch retires the connection so the next call retries. */
             val manifestMethods = fetchManifestMethods(newSession, publicState.bootId)
             synchronized(connectionLock) {
-                if (closed) {
+                if (closed.get()) {
                     throw LinkException.InvalidWire("wifi client is closed")
                 }
                 transport = newTransport

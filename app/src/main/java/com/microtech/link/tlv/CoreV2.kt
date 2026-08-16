@@ -301,7 +301,7 @@ data class SecurityRequirements(
 
         fun encode(value: SecurityRequirements): ByteArray {
             fun check(name: String, v: Int, max: Int) = TlvCodec.requireRange(v.toLong(), 0, max.toLong(), name)
-            check("encryption_key_bytes", value.encryptionKeyBytes, 16)
+            check("encryption_key_bytes", value.encryptionKeyBytes, 32)
             check("maximum_bonds", value.maximumBonds, 1)
             check("protocomm_security_version", value.protocommSecurityVersion, 2)
             check("protocomm_security_patch_version", value.protocommSecurityPatchVersion, 1)
@@ -328,7 +328,7 @@ data class SecurityRequirements(
                 CoreTlv.uIntRange(CoreTlv.singular(fields, id), name, 0, max)
             val value = SecurityRequirements(
                 leSecureConnectionsOnly = b(1, "le_secure_connections_only"),
-                encryptionKeyBytes = u(2, "encryption_key_bytes", 16),
+                encryptionKeyBytes = u(2, "encryption_key_bytes", 32),
                 maximumBonds = u(3, "maximum_bonds", 1),
                 protocommSecurityVersion = u(4, "protocomm_security_version", 2),
                 protocommSecurityPatchVersion = u(5, "protocomm_security_patch_version", 1),

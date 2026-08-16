@@ -1,6 +1,7 @@
 package com.microtech.link
 
 import com.microtech.link.LinkFixtures
+import com.microtech.link.hexBytes
 import com.microtech.link.security.PublicSrp
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -33,7 +34,7 @@ class PublicSrpTest {
         /* The scanner packs ad bytes id0 id1 id2 into a little-endian int;
          * instanceIdBytes must reconstruct the original advertisement order. */
         assertArrayEquals(
-            hexBytes("123456"),
+            "123456".hexBytes(),
             PublicSrp.instanceIdBytes(0x563412),
         )
     }
@@ -62,9 +63,4 @@ class PublicSrpTest {
             PublicSrp.instanceIdBytes(-1)
         }
     }
-
-    private fun hexBytes(hex: String): ByteArray =
-        hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-
-    private fun String.hexBytes(): ByteArray = hexBytes(this)
 }

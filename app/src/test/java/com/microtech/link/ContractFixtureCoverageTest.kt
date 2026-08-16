@@ -265,10 +265,11 @@ class ContractFixtureCoverageTest {
                 )
                 assertEquals(
                     listOf(6, 7),
-                    entries.filter { it.getString("channel") == "control" }
-                        .map { it.getInt("method_id") },
+                    entries.filter {
+                        it.getString("channel") == "control" && it.getInt("domain_id") == 0
+                    }.map { it.getInt("method_id") },
                 )
-                assertEquals(7, entries.size)
+                assertEquals(7, entries.count { it.getInt("domain_id") == 0 })
             },
             "terminal_operation_cancel_returns_stable_record" to {
                 val operations = LinkFixtures.jsonObject("/core/v2/operations.json")

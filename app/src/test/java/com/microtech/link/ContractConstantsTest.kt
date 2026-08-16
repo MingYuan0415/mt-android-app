@@ -108,7 +108,10 @@ class ContractConstantsTest {
             ),
             ApplicationHeader.RECOVERY_METHODS.toList().sorted(),
         )
-        assertEquals(intAt("wire", "reserved_meta_mask"), ApplicationHeader.META_RESERVED_BIT)
+        assertEquals(
+            intAt("wire", "application_header_layout", "reserved_meta_mask"),
+            ApplicationHeader.META_RESERVED_BIT,
+        )
 
         assertEquals(intAt("gatt", "preferred_att_mtu"), LinkConstants.PREFERRED_ATT_MTU)
         assertEquals(intAt("gatt", "public_link_state_bytes"), LinkConstants.PUBLIC_LINK_STATE_BYTES)
@@ -197,9 +200,9 @@ class ContractConstantsTest {
     fun appConstantsMatchPinnedLinkState() {
         assertEquals(intAt("link_state", "bytes"), LinkState.BYTES)
         assertEquals(intAt("link_state", "protocol_major"), LinkState.PROTOCOL_MAJOR)
-        assertEquals(intAt("link_state", "protocol_minor"), LinkState.PROTOCOL_MINOR)
+        assertEquals(intAt("link_state", "fields", "protocol_minor", "value"), LinkState.PROTOCOL_MINOR)
         assertEquals(intAt("link_state", "profile_major"), LinkState.PROFILE_MAJOR)
-        assertEquals(intAt("link_state", "profile_minor"), LinkState.PROFILE_MINOR)
+        assertEquals(intAt("link_state", "fields", "profile_minor", "value"), LinkState.PROFILE_MINOR)
         val flags = mapAt("link_state", "flags")
         assertEquals(flags["BINDABLE"], LinkState.FLAG_BINDABLE)
         assertEquals(flags["BOUND"], LinkState.FLAG_BOUND)

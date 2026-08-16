@@ -17,6 +17,18 @@ class LinkSession(
 
     suspend fun bootstrap(password: ByteArray) = mutex.withLock {
         require(password.isNotEmpty()) { "SRP password must not be empty" }
+        /* The session owns its copy of the password: the caller's buffer is
+         * untouched, and this copy is zeroed on every exit path so the SRP
+         * secret cannot outlive the handshake. */
+        val passwordCopy = password.copyOf()
+        try {
+            bootstrapLocked(passwordCopy)
+        } finally {
+            passwordCopy.fill(0)
+        }
+    }
+
+    private suspend fun bootstrapLocked(password: ByteArray) {
         val bootstrapGeneration = replaceSession(resetRequestIds = true)
         val candidate = Security2(
             LinkConstants.SECURITY_USERNAME.toByteArray(Charsets.US_ASCII),

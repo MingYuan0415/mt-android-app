@@ -102,18 +102,18 @@ data class WifiCredentials(
             when (security) {
                 WifiSecurity.OPEN -> {
                     if (password.isNotEmpty()) {
-                        throw LinkException.Protocol("open credentials require an empty password")
+                        throw LinkException.InvalidCredentials("open credentials require an empty password")
                     }
                 }
 
                 WifiSecurity.PERSONAL -> {
                     if (password.isEmpty()) {
-                        throw LinkException.Protocol("personal credentials require a nonempty password")
+                        throw LinkException.InvalidCredentials("personal credentials require a nonempty password")
                     }
                 }
 
                 WifiSecurity.UNSUPPORTED -> {
-                    throw LinkException.Protocol("unsupported credential security is rejected")
+                    throw LinkException.InvalidCredentials("unsupported credential security is rejected")
                 }
             }
         }

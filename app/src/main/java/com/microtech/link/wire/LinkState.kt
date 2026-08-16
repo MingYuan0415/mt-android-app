@@ -48,6 +48,9 @@ class LinkState private constructor(
         const val PROFILE_MAJOR = 2
         const val PROFILE_MINOR = 0
 
+        const val BOOT_ID_OFFSET = 8
+        const val BOOT_ID_BYTES = 8
+
         const val FLAG_BINDABLE = 0x01
         const val FLAG_BOUND = 0x02
         const val FLAG_PUBLIC_DISCOVERY = 0x04

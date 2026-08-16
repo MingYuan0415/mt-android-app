@@ -661,7 +661,9 @@ class DeviceLinkRepositoryTest {
     fun bindFirstPublicDeviceDerivesThePasswordAndBecomesReady() = runTest {
         val protocol = FakeLinkDeviceProtocol()
         val instanceId = 0x123456
-        val publicPassword = com.microtech.link.security.PublicSrp.derive(instanceId)
+        val publicPassword = com.microtech.link.security.PublicSrp.derive(
+            com.microtech.link.security.PublicSrp.instanceIdBytes(instanceId),
+        )
         val factoryCalls = mutableListOf<Triple<Int?, Boolean, Int?>>()
         val device = FakeDeviceLinkDevice(publicPassword) { channel, plaintext ->
             protocol.handle(channel, plaintext)
@@ -730,6 +732,49 @@ class DeviceLinkRepositoryTest {
         )
         assertEquals(null, store.load())
         repository.shutdown()
+    }
+
+    @Test
+    fun boundDevicePublicCandidateIsReadOnly() = runTest {
+        /* A bound device keeps public discovery as advertising: the public
+         * candidate may read but the single administrator slot is occupied,
+         * so AuthorizePrepare answers RESOURCE_EXHAUSTED. */
+        val protocol = FakeLinkDeviceProtocol(prepareError = LinkError.RESOURCE_EXHAUSTED)
+        val instanceId = 0x123456
+        val publicPassword = com.microtech.link.security.PublicSrp.derive(
+            com.microtech.link.security.PublicSrp.instanceIdBytes(instanceId),
+        )
+        val device = FakeDeviceLinkDevice(publicPassword) { channel, plaintext ->
+            protocol.handle(channel, plaintext)
+        }
+        val transport = FakeLinkTransport(device).also {
+            it.publicInstanceId = instanceId
+            it.bindable = false
+            it.publicDiscovery = true
+        }
+        val store = FakeJournalStore()
+        val repository = DeviceLinkRepository(
+            transportFactory = { _, _, _ -> transport },
+            vault = FakeCredentialVault(),
+            journalStore = store,
+            clock = { testScheduler.currentTime },
+            monotonicClock = { testScheduler.currentTime },
+            commitPollIntervalMillis = 1_000,
+            scope = this,
+        )
+        try {
+            repository.bindFirstPublicDevice()
+            advanceUntilIdle()
+
+            assertEquals(
+                RepositoryState.Failed(LinkErrorDomain.PROTOCOL),
+                repository.state.value,
+            )
+            assertEquals(null, store.load())
+        } finally {
+            publicPassword.fill(0)
+            repository.shutdown()
+        }
     }
 
     private fun wifiDomain(): com.microtech.link.tlv.DomainDescriptor {

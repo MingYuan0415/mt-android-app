@@ -3,6 +3,7 @@ package com.microtech.link
 import com.microtech.link.LinkFixtures
 import com.microtech.link.qr.LinkQrParser
 import com.microtech.link.tlv.AuthorizePrepareRequest
+import com.microtech.link.tlv.AuthorizePrepareResponse
 import com.microtech.link.tlv.Manifest
 import com.microtech.link.tlv.OperationState
 import com.microtech.link.tlv.OperationStatus
@@ -15,6 +16,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.yaml.snakeyaml.Yaml
 
 /**
  * Maps every frozen semantic invariant in `fixtures/core/v2/semantic.json`
@@ -46,6 +48,21 @@ class ContractFixtureCoverageTest {
     companion object {
         private fun hex(value: String): ByteArray =
             value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+        private fun profileYaml(): Map<String, Any?> =
+            Yaml().load(
+                checkNotNull(
+                    ContractFixtureCoverageTest::class.java
+                        .getResource("/device-link/v2/profile.yaml"),
+                ) { "profile.yaml resource missing" }.readText(),
+            ) as Map<String, Any?>
+
+        private fun registryYaml(): Map<String, Any?> =
+            Yaml().load(
+                checkNotNull(ContractFixtureCoverageTest::class.java.getResource("/permissions.yaml")) {
+                    "permissions.yaml resource missing"
+                }.readText(),
+            ) as Map<String, Any?>
 
         private val COVERAGE_CHECKS: Map<String, () -> Unit> = mapOf(
             "initial_snapshot_sequence_is_one" to {
@@ -85,10 +102,14 @@ class ContractFixtureCoverageTest {
                 }
             },
             "bluetooth_disable_persists_and_preserves_credentials" to {
-                assertTrue(
-                    LinkFixtures.jsonObject("/core/v2/semantic.json")
-                        .getJSONArray("invariants").toString().contains("bluetooth_disable_persists"),
-                )
+                /* Device-local policy fixed by the profile; the App never
+                 * clears credentials on Bluetooth transitions. */
+                val policy = profileYaml()["bluetooth_policy"] as Map<String, Any?>
+                assertEquals(true, policy["default_enabled"])
+                assertEquals(true, policy["disabled_persists"])
+                assertEquals(true, policy["disable_preserves_credentials"])
+                assertEquals(true, policy["disable_disconnects_acl"])
+                assertEquals(true, policy["disable_releases_nimble"])
             },
             "public_bootstrap_requires_sc_and_local_confirmation" to {
                 val cases = LinkFixtures.jsonObject("/core/v2/semantic.json").getJSONArray("cases")
@@ -137,12 +158,12 @@ class ContractFixtureCoverageTest {
                 assertTrue((0 until errors.length()).any {
                     errors.getJSONObject(it).getString("id").startsWith("cloud-")
                 })
-                /* Behavioural half: an unregistered permission id is rejected
-                 * by the shared permission validator. */
+                /* Behavioural half: schema bounds live in the codec (an
+                 * in-range unknown id still encodes), while the App-side
+                 * policy layer rejects permission ids it does not know. */
+                AuthorizePrepareRequest.encode(AuthorizePrepareRequest(listOf(0x0004)))
                 assertThrows(Exception::class.java) {
-                    AuthorizePrepareRequest.encode(
-                        AuthorizePrepareRequest(listOf(0x0004)),
-                    )
+                    DeviceLinkRepository.validateKnownPermissions(listOf(0x0004))
                 }
             },
             "grant_expansion_requires_local_confirmation" to {
@@ -192,8 +213,41 @@ class ContractFixtureCoverageTest {
                 }
             },
             "request_replay_requires_full_identity_and_equal_bytes" to {
-                val replay = LinkFixtures.jsonObject("/core/v2/replay.json")
-                val requests = replay.getJSONArray("requests")
+                val response = LinkFixtures.jsonArray("/core/v2/methods.json")
+                    .case("get-manifest").getJSONObject("response")
+                val payload = response.getString("protected_hex").substring(2).hexBytes()
+                val header = ApplicationHeader.parse(
+                    payload.copyOfRange(0, ApplicationHeader.BYTES),
+                    ApplicationHeader.KIND_RESPONSE,
+                )
+                /* A response whose echoed identity differs from the request
+                 * (call id or boot id) must be rejected before dispatch. */
+                assertThrows(Exception::class.java) {
+                    LinkWire.parseResponse(
+                        payload,
+                        expectedDomainId = header.domainId,
+                        expectedMajor = header.domainMajor,
+                        expectedMethodId = header.methodId,
+                        expectedCallId = header.callId + 1,
+                        expectedBootId = header.bootId,
+                        bodyStatuses = setOf(com.microtech.link.tlv.LinkError.OK),
+                    )
+                }
+                assertThrows(Exception::class.java) {
+                    LinkWire.parseResponse(
+                        payload,
+                        expectedDomainId = header.domainId,
+                        expectedMajor = header.domainMajor,
+                        expectedMethodId = header.methodId,
+                        expectedCallId = header.callId,
+                        expectedBootId = header.bootId + 1,
+                        bodyStatuses = setOf(com.microtech.link.tlv.LinkError.OK),
+                    )
+                }
+                /* The replay fixture fixes the device-side verdicts for the
+                 * request path; the app never reuses a call id within an
+                 * epoch (SessionRequestIds), so it never triggers them. */
+                val requests = LinkFixtures.jsonObject("/core/v2/replay.json").getJSONArray("requests")
                 assertEquals(
                     "REPLAY_EXACT_RESPONSE",
                     requests.case("exact-duplicate").getString("result"),
@@ -203,12 +257,18 @@ class ContractFixtureCoverageTest {
             },
             "bootstrap_methods_use_session_channel" to {
                 val methods = LinkFixtures.jsonObject("/core/v2/wire.json").getJSONArray("channel_methods")
+                val entries = (0 until methods.length()).map { methods.getJSONObject(it) }
                 assertEquals(
                     listOf(1, 2, 3, 4, 5),
-                    (0 until methods.length()).map { methods.getJSONObject(it) }
-                        .filter { it.getString("channel") == "session" && it.getInt("method_id") <= 5 }
+                    entries.filter { it.getString("channel") == "session" }
                         .map { it.getInt("method_id") },
                 )
+                assertEquals(
+                    listOf(6, 7),
+                    entries.filter { it.getString("channel") == "control" }
+                        .map { it.getInt("method_id") },
+                )
+                assertEquals(7, entries.size)
             },
             "terminal_operation_cancel_returns_stable_record" to {
                 val operations = LinkFixtures.jsonObject("/core/v2/operations.json")
@@ -242,19 +302,14 @@ class ContractFixtureCoverageTest {
                 assertTrue(case.toString().contains("authorize_prepare"))
             },
             "permission_lists_are_unique_known_and_bounded" to {
-                val requested = LinkConstants.PERMISSION_CORE_READ.let {
-                    listOf(
-                        LinkConstants.PERMISSION_CORE_READ,
-                        LinkConstants.PERMISSION_CORE_BIND,
-                        LinkConstants.PERMISSION_CORE_OPERATE,
-                        LinkConstants.PERMISSION_WIFI_READ,
-                        LinkConstants.PERMISSION_WIFI_SCAN,
-                        LinkConstants.PERMISSION_WIFI_WRITE,
-                    )
-                }
+                val registered = (registryYaml()["permissions"] as List<Map<String, Any?>>)
+                    .map { (it["id"] as Number).toInt() }
+                val requested = DeviceLinkRepository.REQUESTED_PERMISSIONS
                 assertEquals(requested.sorted(), requested)
                 assertEquals(requested.distinct(), requested)
                 assertTrue(requested.all { it in 1..0xffff })
+                assertTrue(requested.all { it in registered })
+                DeviceLinkRepository.validateKnownPermissions(requested)
                 AuthorizePrepareRequest.encode(AuthorizePrepareRequest(requested))
             },
             "error_mapping_is_explicit" to {
@@ -314,8 +369,45 @@ class ContractFixtureCoverageTest {
                 }
             },
             "new_prepare_retires_the_previous_pending_transaction" to {
+                /* The canonical prepare/commit flow is decoded and its
+                 * identity bytes must match the frozen fixture; the retry
+                 * commit uses the next call id in the same epoch. */
                 val flow = LinkFixtures.jsonObject("/core/v2/authorization.json")
-                assertEquals(72623859790382856L, flow.getLong("authorization_txn_id"))
+                val prepared = AuthorizePrepareResponse.decode(
+                    flow.getJSONObject("prepare_response").getString("body_hex").hexBytes(),
+                )
+                assertEquals(flow.getLong("authorization_txn_id"), prepared.authorizationTxnId)
+                assertEquals(listOf(1, 2), prepared.requestedPermissions)
+                assertEquals(
+                    flow.getString("credential_id_hex").hexBytes().toList(),
+                    prepared.credentialId.toList(),
+                )
+                assertEquals(
+                    flow.getString("application_password_hex").hexBytes().toList(),
+                    prepared.applicationPassword.toList(),
+                )
+                val probeHeader = ApplicationHeader.parse(
+                    flow.getJSONObject("commit_probe").getString("header_hex").hexBytes(),
+                    ApplicationHeader.KIND_REQUEST,
+                )
+                val successHeader = ApplicationHeader.parse(
+                    flow.getJSONObject("commit_success").getString("header_hex").hexBytes(),
+                    ApplicationHeader.KIND_RESPONSE,
+                )
+                assertEquals(2L, probeHeader.callId)
+                assertEquals(3L, successHeader.callId)
+                /* A zero transaction id can never enter the wire. */
+                assertThrows(Exception::class.java) {
+                    AuthorizePrepareResponse.encode(
+                        AuthorizePrepareResponse(
+                            authorizationTxnId = 0,
+                            credentialId = ByteArray(16) { 1 },
+                            applicationPassword = ByteArray(16) { 2 },
+                            expiresInMs = 60_000,
+                            requestedPermissions = listOf(1),
+                        ),
+                    )
+                }
             },
             "operation_terminal_records_occupy_slots_until_retention_expires" to {
                 val operations = LinkFixtures.jsonObject("/core/v2/operations.json")
@@ -323,12 +415,17 @@ class ContractFixtureCoverageTest {
                 assertEquals("NOT_FOUND", operations.getJSONArray("queries").case("terminal-at-expiry").getString("result"))
             },
             "succeeded_operation_carries_ok_and_failed_carries_link_error" to {
-                OperationStatus.decode(hex("07010000000000000008010c0410031401"))
+                val succeeded = OperationStatus.decode(hex("07010000000000000008010c0410031401"))
+                assertEquals(OperationState.SUCCEEDED, succeeded.state)
+                assertEquals(com.microtech.link.tlv.LinkError.OK, succeeded.error)
+                assertEquals(null, succeeded.resultPayload)
                 val invalid = LinkFixtures.jsonArray("/core/v2/invalid.json")
                 assertThrows(Exception::class.java) {
                     OperationStatus.decode(hex(invalid.case("succeeded-with-storage-error").getString("wire_hex")))
                 }
-                assertEquals(OperationState.SUCCEEDED, OperationState.SUCCEEDED)
+                assertThrows(Exception::class.java) {
+                    OperationStatus.decode(hex(invalid.case("running-with-storage-error").getString("wire_hex")))
+                }
             },
             "bound_device_public_discovery_is_advertising_not_bindability" to {
                 val state = LinkState.parse(hex("02000200060000000807060504030201"))
@@ -337,11 +434,36 @@ class ContractFixtureCoverageTest {
                 assertTrue(!state.bindable)
             },
             "bound_device_public_candidate_is_read_only" to {
-                val semantic = LinkFixtures.jsonObject("/core/v2/semantic.json")
-                assertTrue(
-                    semantic.getJSONArray("invariants").toString()
-                        .contains("bound_device_public_candidate_is_read_only"),
+                val security = LinkFixtures.jsonObject("/core/v2/security.json")
+                val invalid = security.getJSONArray("invalid")
+                assertTrue((0 until invalid.length()).any {
+                    invalid.getJSONObject(it).getString("id") == "public-password-in-qr-mode"
+                })
+                /* The two bootstrap paths use different password sources:
+                 * the QR path carries a 16-byte POP, the public path derives
+                 * a 43-byte ASCII password from the instance id. */
+                val qr = LinkQrParser.parse(
+                    LinkFixtures.jsonObject("/core/v2/qr.json").getString("canonical"),
                 )
+                try {
+                    val pop = qr.popCopy()
+                    val publicPassword = com.microtech.link.security.PublicSrp.derive(
+                        com.microtech.link.security.PublicSrp.instanceIdBytes(0x123456),
+                    )
+                    try {
+                        assertEquals(LinkConstants.QR_POP_BYTES, pop.size)
+                        assertEquals(
+                            com.microtech.link.security.PublicSrp.PASSWORD_ASCII_BYTES,
+                            publicPassword.size,
+                        )
+                        assertTrue(!publicPassword.contentEquals(pop))
+                    } finally {
+                        publicPassword.fill(0)
+                        pop.fill(0)
+                    }
+                } finally {
+                    qr.close()
+                }
             },
             "manifest_domains_and_methods_are_unique" to {
                 val manifest = Manifest.decode(

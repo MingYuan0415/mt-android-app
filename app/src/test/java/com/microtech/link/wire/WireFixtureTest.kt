@@ -51,8 +51,14 @@ class WireFixtureTest {
                 },
             )
             assertEquals("${case.getString("id")} recovery", case.getBoolean("recovery"), header.recovery)
-            assertEquals(2, header.domainMajor)
-            assertEquals(0, header.domainId)
+            assertTrue("${case.getString("id")} domain id", header.domainId in 0..254)
+            assertTrue("${case.getString("id")} domain major", header.domainMajor in 1..255)
+            if (case.getBoolean("recovery")) {
+                /* The recovery bit is frozen to Core v2 methods 5 and 6. */
+                assertTrue(header.methodId in ApplicationHeader.RECOVERY_METHODS)
+                assertEquals(0, header.domainId)
+                assertEquals(2, header.domainMajor)
+            }
         }
     }
 
@@ -175,7 +181,7 @@ class WireFixtureTest {
                 expectedMajor = header[2].toInt() and 0xff,
                 expectedMethodId = header[3].toInt() and 0xff,
                 expectedCallId = readCallId(header),
-                expectedBootId = 0x0102030405060708L,
+                expectedBootId = readBootId(header),
                 bodyStatuses = setOf(LinkError.OK, LinkError.CONFIRMATION_REQUIRED),
             )
             assertEquals(LinkError.valueOf(case.getString("status")), response.status)
@@ -187,16 +193,15 @@ class WireFixtureTest {
         val wire = LinkFixtures.jsonObject("/core/v2/wire.json")
         for (index in 0 until wire.getJSONArray("invalid_responses").length()) {
             val case = wire.getJSONArray("invalid_responses").getJSONObject(index)
-            val payload = case.getString("header_hex").hexBytes() +
-                case.getString("status_hex").hexBytes()
             assertThrows("${case.getString("id")} must be rejected", LinkException::class.java) {
+                val header = case.getString("header_hex").hexBytes()
                 LinkWire.parseResponse(
-                    payload = payload,
-                    expectedDomainId = 0,
-                    expectedMajor = 2,
-                    expectedMethodId = 1,
-                    expectedCallId = 1,
-                    expectedBootId = 0x0102030405060708L,
+                    payload = header + case.getString("status_hex").hexBytes(),
+                    expectedDomainId = header[1].toInt() and 0xff,
+                    expectedMajor = header[2].toInt() and 0xff,
+                    expectedMethodId = header[3].toInt() and 0xff,
+                    expectedCallId = readCallId(header),
+                    expectedBootId = readBootId(header),
                     bodyStatuses = setOf(LinkError.OK),
                 )
             }
@@ -217,8 +222,8 @@ class WireFixtureTest {
                 expectedDomainId = header[1].toInt() and 0xff,
                 expectedMajor = header[2].toInt() and 0xff,
                 expectedMethodId = header[3].toInt() and 0xff,
-                expectedCallId = 1,
-                expectedBootId = 0x0102030405060708L,
+                expectedCallId = readCallId(header),
+                expectedBootId = readBootId(header),
                 bodyStatuses = setOf(LinkError.OK, LinkError.CONFIRMATION_REQUIRED),
             )
             assertEquals(LinkError.valueOf(case.getString("status")), response.status)
@@ -353,6 +358,14 @@ class WireFixtureTest {
         var value = 0L
         for (i in 0 until 4) {
             value = value or ((header[4 + i].toLong() and 0xff) shl (8 * i))
+        }
+        return value
+    }
+
+    private fun readBootId(header: ByteArray): Long {
+        var value = 0L
+        for (i in 0 until 8) {
+            value = value or ((header[8 + i].toLong() and 0xff) shl (8 * i))
         }
         return value
     }

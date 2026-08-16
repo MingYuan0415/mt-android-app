@@ -31,6 +31,9 @@ abstract class VerifyContractPin @Inject constructor(
     @get:InputFile
     abstract val lockFile: RegularFileProperty
 
+    @get:InputFile
+    abstract val buildConfigFile: RegularFileProperty
+
     @TaskAction
     fun verify() {
         fun gitOutput(workingDirectory: File, vararg arguments: String): String {
@@ -109,6 +112,17 @@ abstract class VerifyContractPin @Inject constructor(
         check(readmeText.split("\r\n", "\n").any { it.trim() == readmeMarker }) {
             "README missing exact marker line: $readmeMarker"
         }
+
+        /* The App must expose the pinned commit as its build constant
+         * (docs/consumers/contract-pin.md); the generated BuildConfig source
+         * is the authoritative artifact. */
+        val buildConfigText = buildConfigFile.get().asFile.readText()
+        val buildConstant = Regex(
+            """EXPECTED_CONTRACT_COMMIT\s*=\s*"([0-9a-f]{40})"""",
+        ).find(buildConfigText)?.groupValues?.get(1)
+        check(buildConstant == gitlink) {
+            "BuildConfig.EXPECTED_CONTRACT_COMMIT is missing or does not match the pinned commit"
+        }
     }
 
     private companion object {
@@ -156,18 +170,22 @@ val generateSecurityProto = tasks.register<Exec>("generateSecurityProto") {
     )
 }
 
-val expectedContractCommit = "b82612f9c7c1e87c2aa2580302318db59207a855"
-val expectedContractDigest = "d568b6415979c6a29815841b53adca0e89e613ccdfbaea2096773c1c06798398"
+val expectedContractCommit = "3d6ff36fa80e68c6bc12ad02f7afdc9e24687cd0"
+val expectedContractDigest = "e2cefd8e5db4cb5faf6dbe46f26e76d19384ed05ac92af54f7c48983bdb7bf2c"
 
 val verifyContractPin = tasks.register<VerifyContractPin>("verifyContractPin") {
     group = "verification"
-    description = "Verifies the provisioning gitlink, checkout, lock, and documented commit agree."
+    description = "Verifies the provisioning gitlink, checkout, lock, documented commit, and App build constant agree."
     expectedCommit.set(expectedContractCommit)
     expectedDigest.set(expectedContractDigest)
     repositoryDirectory.set(rootProject.layout.projectDirectory)
     contractDirectory.set(rootProject.layout.projectDirectory.dir("contracts/provisioning"))
     readmeFile.set(rootProject.layout.projectDirectory.file("README.md"))
     lockFile.set(rootProject.layout.projectDirectory.file("device-link-contract.lock"))
+    buildConfigFile.set(
+        layout.buildDirectory.file("generated/source/buildConfig/debug/com/microtech/BuildConfig.java"),
+    )
+    dependsOn(tasks.named("generateDebugBuildConfig"))
 }
 
 android {
@@ -184,6 +202,8 @@ android {
         versionName = "0.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        buildConfigField("String", "EXPECTED_CONTRACT_COMMIT", "\"$expectedContractCommit\"")
     }
 
     buildTypes {
@@ -203,7 +223,12 @@ android {
     }
     sourceSets {
         getByName("main").java.srcDir(generatedSecurityProto.absolutePath)
-        getByName("test").resources.srcDir("${rootDir}/contracts/provisioning/fixtures")
+        getByName("test").resources.apply {
+            srcDir("${rootDir}/contracts/provisioning/fixtures")
+            srcDir("${rootDir}/contracts/provisioning/profiles")
+            srcDir("${rootDir}/contracts/provisioning/schemas")
+            srcDir("${rootDir}/contracts/provisioning/registry")
+        }
     }
 }
 
@@ -238,6 +263,7 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.json.jvm)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.snakeyaml)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.espresso.core)

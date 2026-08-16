@@ -13,7 +13,7 @@ the library level but is not yet surfaced in the application UI.
 The canonical wire contract is pinned as the `contracts/provisioning` Git
 submodule. The gitlink is authoritative; this revision pins
 
-expectedContractCommit=b82612f9c7c1e87c2aa2580302318db59207a855
+expectedContractCommit=3d6ff36fa80e68c6bc12ad02f7afdc9e24687cd0
 
 with the consumer lock recorded in `device-link-contract.lock`. The lock,
 README marker, gitlink, and checkout must agree; `verifyContractPin` enforces

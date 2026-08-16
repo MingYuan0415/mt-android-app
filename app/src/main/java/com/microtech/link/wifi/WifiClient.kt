@@ -25,6 +25,7 @@ import com.microtech.link.tlv.WifiSecurity
 import com.microtech.link.tlv.WifiStatus
 import com.microtech.link.wire.LinkWire
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -59,8 +60,11 @@ class WifiClient(
     private val vault: CredentialVault,
     private val journalStore: BindingJournalStore,
     private val operationPollIntervalMillis: Long = 1_000L,
-    private val operationDeadlineMillis: Long = 60_000L,
+    /** Kept below the device-side 60 s half-open terminal retention window
+     * (operations.md) so the final poll cannot race a record expiry. */
+    private val operationDeadlineMillis: Long = 55_000L,
     private val monotonicClock: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val wallClock: () -> Long = System::currentTimeMillis,
 ) : AutoCloseable {
     init {
         require(operationPollIntervalMillis > 0) { "operation poll interval must be positive" }
@@ -101,10 +105,22 @@ class WifiClient(
         clientSyncId: Long,
         autoConnect: Boolean,
     ): OperationAccepted {
-        val credentials = WifiCredentials(ssid, password, security)
-        val body = SetCredentialsRequest.encode(
-            SetCredentialsRequest(credentials, clientSyncId, autoConnect),
-        )
+        /* Copy the caller's password so this client owns the cleartext
+         * lifetime; the copy and the wire body are zeroed on every path. */
+        val passwordCopy = password.copyOf()
+        val body = try {
+            SetCredentialsRequest.encode(
+                SetCredentialsRequest(
+                    WifiCredentials(ssid, passwordCopy, security),
+                    clientSyncId,
+                    autoConnect,
+                ),
+            )
+        } catch (error: LinkException.InvalidCredentials) {
+            throw WifiRemoteException(LinkError.INVALID_ARGUMENT, error.message ?: "invalid wifi credentials")
+        } finally {
+            passwordCopy.fill(0)
+        }
         return try {
             accepted(4, body)
         } finally {
@@ -199,7 +215,21 @@ class WifiClient(
             if (monotonicClock() >= deadline) {
                 throw LinkException.Protocol("wifi operation did not finish in time")
             }
-            val status = operation(operationId)
+            val status = try {
+                operation(operationId)
+            } catch (error: WifiRemoteException) {
+                if (error.status == LinkError.NOT_FOUND) {
+                    /* The record expired or was never there: polling can
+                     * never observe it. Retire the session and surface the
+                     * documented NOT_FOUND semantics. */
+                    mutex.withLock { clearConnectionLocked() }
+                    throw LinkException.Protocol(
+                        "wifi operation record was lost (NOT_FOUND)",
+                        error,
+                    )
+                }
+                throw error
+            }
             if (monotonicClock() >= deadline) {
                 throw LinkException.Protocol("wifi operation did not finish in time")
             }
@@ -339,6 +369,7 @@ class WifiClient(
                 expectedCallId = callId,
                 expectedBootId = activeBootId,
                 bodyStatuses = setOf(LinkError.OK),
+                maxBodyBytes = LinkConstants.MAX_CONTROL_BODY_BYTES,
             )
         } catch (error: Throwable) {
             /* A malformed protected response means the epoch is unreliable. */
@@ -348,6 +379,12 @@ class WifiClient(
             plaintext.fill(0)
         }
         if (response.status != LinkError.OK) {
+            /* A replay CONFLICT marks the epoch unreliable (framing.md): the
+             * device never dispatches it, and the cached session must be
+             * retired so the next call reconnects with a fresh epoch. */
+            if (response.status == LinkError.CONFLICT) {
+                clearConnectionLocked()
+            }
             val allowed = allowedStatuses(domainId, methodId)
             if (response.status !in allowed && response.status !in GLOBAL_ROUTING_ERRORS) {
                 /* A status outside the method's allowed set is a protocol
@@ -411,6 +448,7 @@ class WifiClient(
                 expectedCallId = callId,
                 expectedBootId = activeBootId,
                 bodyStatuses = setOf(LinkError.OK),
+                maxBodyBytes = LinkConstants.MAX_SESSION_BODY_BYTES,
             )
         } finally {
             plaintext.fill(0)
@@ -459,25 +497,24 @@ class WifiClient(
         if (wifi.major != LinkConstants.WIFI_DOMAIN_MAJOR || wifi.minor != 0) {
             throw LinkException.Protocol("wifi domain version is unsupported")
         }
-        for (expected in WIFI_METHOD_DESCRIPTORS) {
-            val actual = wifi.methods.firstOrNull { it.methodId == expected.key }
+        /* Validate every published method against its frozen descriptor and
+         * reject unknown ids. A device that only implements a subset of the
+         * registered Wi-Fi methods stays usable: the per-method gate below
+         * surfaces a clean "method not published" for the missing ones. */
+        for (actual in wifi.methods) {
+            val descriptor = WIFI_METHOD_DESCRIPTORS[actual.methodId]
                 ?: throw LinkException.Protocol(
-                    "wifi method ${expected.key} is missing from the manifest",
+                    "wifi domain publishes unknown method ${actual.methodId}",
                 )
-            val descriptor = expected.value
             if (actual.permissionId != descriptor.permissionId ||
                 actual.asynchronous != descriptor.asynchronous ||
                 actual.maximumRequestBytes != descriptor.maximumRequestBytes ||
                 actual.maximumResponseBytes != descriptor.maximumResponseBytes
             ) {
                 throw LinkException.Protocol(
-                    "wifi method ${expected.key} descriptor mismatch",
+                    "wifi method ${actual.methodId} descriptor mismatch",
                 )
             }
-        }
-        val extra = wifi.methods.map { it.methodId }.filterNot { it in WIFI_METHOD_DESCRIPTORS }
-        if (extra.isNotEmpty()) {
-            throw LinkException.Protocol("wifi domain publishes unknown methods $extra")
         }
         return wifi.methods.map { it.methodId }.toSet()
     }
@@ -498,8 +535,16 @@ class WifiClient(
             if (info.bootId != publicState.bootId) {
                 throw LinkException.Protocol("device boot changed during connection setup")
             }
+            /* Reconcile a stale journal boot id with the live device boot and
+             * persist the adjustment so later resumes see the current boot. */
+            val reconciled = if (journal.bootId != 0L && journal.bootId != publicState.bootId) {
+                journal.onDeviceBootChanged(publicState.bootId, wallClock())
+                    .also { journalStore.save(it) }
+            } else {
+                journal
+            }
             newSession = LinkSession(newTransport)
-            val password = vault.unwrap(journal.wrappedCredential)
+            val password = vault.unwrap(reconciled.wrappedCredential)
             try {
                 newSession.bootstrap(password)
             } finally {
@@ -572,8 +617,10 @@ class WifiClient(
     }
 
     override fun close() {
-        closed = true
-        clearConnectionLocked()
+        if (!closed.compareAndSet(false, true)) return
+        /* Take the execution mutex so teardown cannot interleave with an
+         * in-flight exchange; runBlocking bounds the wait on close(). */
+        runBlocking { mutex.withLock { clearConnectionLocked() } }
     }
 
     private companion object {

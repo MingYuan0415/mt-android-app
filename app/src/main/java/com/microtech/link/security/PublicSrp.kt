@@ -20,9 +20,9 @@ import java.util.UUID
  * ```
  *
  * `UUID_BYTES` is the 16-byte RFC 4122 network-order representation and the
- * instance identifier is copied in advertisement order. The result is 43
- * ASCII bytes. The value is public, not a POP, and must never be displayed
- * or stored as a credential.
+ * three instance-identifier bytes are copied in advertisement order. The
+ * result is 43 ASCII bytes. The value is public, not a POP, and must never be
+ * displayed or stored as a credential.
  */
 object PublicSrp {
     const val LABEL = "microtech.device-link.v2.public-srp"
@@ -30,26 +30,42 @@ object PublicSrp {
     const val INSTANCE_ID_BYTES = 3
     const val PASSWORD_ASCII_BYTES = 43
 
-    fun derive(instanceId: Int, serviceUuid: UUID = LinkConstants.SERVICE_UUID): ByteArray {
-        if (instanceId <= 0 || instanceId > 0xffffff) {
-            throw LinkException.Protocol("public instance id must be a nonzero 24-bit value")
+    /** Derives the public password from the three raw advertisement-order
+     * instance-identifier bytes (the same order the scanner received them). */
+    fun derive(instanceIdBytes: ByteArray, serviceUuid: UUID = LinkConstants.SERVICE_UUID): ByteArray {
+        if (instanceIdBytes.size != INSTANCE_ID_BYTES) {
+            throw LinkException.Protocol("public instance id must be exactly $INSTANCE_ID_BYTES bytes")
+        }
+        if (instanceIdBytes.all { it == 0.toByte() }) {
+            throw LinkException.Protocol("public instance id must be nonzero")
         }
         val input = ByteArrayOutputStream()
         input.write(LABEL.toByteArray(Charsets.UTF_8))
         input.write(0x00)
         input.write(uuidNetworkBytes(serviceUuid))
         input.write(VERSION_BYTE)
-        input.write(
-            byteArrayOf(
-                (instanceId and 0xff).toByte(),
-                ((instanceId shr 8) and 0xff).toByte(),
-                ((instanceId shr 16) and 0xff).toByte(),
-            ),
-        )
+        input.write(instanceIdBytes)
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
         input.fill(0)
         return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
             .toByteArray(Charsets.US_ASCII)
+    }
+
+    /**
+     * Converts the little-endian integer identifier produced by
+     * [com.microtech.link.discovery.LinkServiceDataParser] back into the
+     * three advertisement-order bytes. Prefer [derive] with the raw bytes
+     * when the scanner already exposes them.
+     */
+    fun instanceIdBytes(identifier: Int): ByteArray {
+        if (identifier <= 0 || identifier > 0xffffff) {
+            throw LinkException.Protocol("public instance id must be a nonzero 24-bit value")
+        }
+        return byteArrayOf(
+            (identifier and 0xff).toByte(),
+            ((identifier shr 8) and 0xff).toByte(),
+            ((identifier shr 16) and 0xff).toByte(),
+        )
     }
 
     private fun uuidNetworkBytes(uuid: UUID): ByteArray {

@@ -39,9 +39,10 @@ object LinkWire {
 
     /**
      * Parses a protected response and validates the full echo identity
-     * (domain, major, method, call id, boot id) and the status byte rules.
-     * A body is present only for a status listed in [bodyStatuses]; every
-     * other status must carry an empty body.
+     * (domain, major, method, call id, boot id), the status byte rules, and
+     * the channel body budget ([maxBodyBytes]; session 1005 / control 4077,
+     * docs/core/v2/framing.md). A body is present only for a status listed in
+     * [bodyStatuses]; every other status must carry an empty body.
      */
     fun parseResponse(
         payload: ByteArray,
@@ -51,6 +52,7 @@ object LinkWire {
         expectedCallId: Long,
         expectedBootId: Long,
         bodyStatuses: Set<LinkError>,
+        maxBodyBytes: Int = Int.MAX_VALUE,
     ): Response {
         if (payload.size < ApplicationHeader.BYTES + 2) {
             throw LinkException.Protocol("response is shorter than header plus status")
@@ -75,6 +77,11 @@ object LinkWire {
         val status = LinkError.fromValue(statusLow.toLong())
         val body = payload.copyOfRange(ApplicationHeader.BYTES + 2, payload.size)
         try {
+            if (body.size > maxBodyBytes) {
+                throw LinkException.Protocol(
+                    "response body exceeds the channel budget: ${body.size} > $maxBodyBytes",
+                )
+            }
             if (status !in bodyStatuses) {
                 if (body.isNotEmpty()) {
                     throw LinkException.Protocol(

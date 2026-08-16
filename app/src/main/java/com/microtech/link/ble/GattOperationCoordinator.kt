@@ -46,7 +46,9 @@ internal class GattOperationCoordinator {
         val deferred = CompletableDeferred<GattOperationResult>()
         val operation = Pending(key, deferred)
         synchronized(stateLock) {
-            check(pending == null) { "a GATT operation is already pending" }
+            if (pending != null) {
+                throw LinkException.Internal("a GATT operation is already pending")
+            }
             pending = operation
         }
         var enqueued = false

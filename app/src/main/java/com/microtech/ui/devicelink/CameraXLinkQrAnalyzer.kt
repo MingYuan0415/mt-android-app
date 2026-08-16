@@ -81,6 +81,15 @@ class CameraXLinkQrAnalyzer(
             inFlight.compareAndSet(job, null)
             if (closed.get()) closeResources()
         }
+        /* close() may have run while the frame was being prepared: a lazy
+         * job started on an already-cancelled scope never executes its
+         * finally, leaking the image proxy. Release it explicitly. */
+        if (closed.get()) {
+            job.cancel()
+            analyzing.set(false)
+            imageProxy.close()
+            return
+        }
         job.start()
     }
 

@@ -123,7 +123,7 @@ public class SRP6Routines implements Serializable {
 	                                         final BigInteger g,
 	                                         final BigInteger x) {
 
-		return g.modPow(x, N);
+		return BigIntegerUtils.modPowFixedWindow(g, x, N);
 	}
 
 	/**
@@ -168,7 +168,7 @@ public class SRP6Routines implements Serializable {
 	                                                  final BigInteger g,
 	                                                  final BigInteger a) {
 
-		return g.modPow(a, N);
+		return BigIntegerUtils.modPowFixedWindow(g, a, N);
 	}
 
 
@@ -196,7 +196,7 @@ public class SRP6Routines implements Serializable {
 		// return k.multiply(v).add(g.modPow(b, N));
 
 		// Below from http://srp.stanford.edu/demo/demo.html
-		return g.modPow(b, N).add(v.multiply(k)).mod(N);
+		return BigIntegerUtils.modPowFixedWindow(g, b, N).add(v.multiply(k)).mod(N);
 	}
 
 
@@ -267,8 +267,8 @@ public class SRP6Routines implements Serializable {
 	                                           final BigInteger B) {
 
 		final BigInteger exp = u.multiply(x).add(a);
-		final BigInteger tmp = g.modPow(x, N).multiply(k);
-		return B.subtract(tmp).modPow(exp, N);
+		final BigInteger tmp = BigIntegerUtils.modPowFixedWindow(g, x, N).multiply(k);
+		return BigIntegerUtils.modPowFixedWindow(B.subtract(tmp), exp, N);
 	}
 
 
@@ -293,7 +293,8 @@ public class SRP6Routines implements Serializable {
 	                                           final BigInteger A,
 	                                           final BigInteger b) {
 
-		return v.modPow(u, N).multiply(A).modPow(b, N);
+		return BigIntegerUtils.modPowFixedWindow(
+			BigIntegerUtils.modPowFixedWindow(v, u, N).multiply(A), b, N);
 	}
 
 	/**

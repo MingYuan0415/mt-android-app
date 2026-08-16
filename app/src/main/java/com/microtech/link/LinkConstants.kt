@@ -37,6 +37,12 @@ object LinkConstants {
     const val MAX_CONTROL_BODY_BYTES = MAX_CONTROL_MESSAGE_BYTES - 1 - APPLICATION_HEADER_BYTES - RESPONSE_STATUS_BYTES
     const val MAX_DOMAIN_PAYLOAD_BYTES = 3_072
 
+    /** Internal per-message memory budget (profile `limits.fixed_message_slot_bytes`). */
+    const val FIXED_MESSAGE_SLOT_BYTES = 512
+
+    /** Fixed 16-byte public link state (profile `gatt.public_link_state_bytes`). */
+    const val PUBLIC_LINK_STATE_BYTES = 16
+
     const val QR_VERSION = "link-v2"
     const val QR_DISCRIMINATOR_BYTES = 3
     const val QR_DISCRIMINATOR_BASE64URL_CHARS = 4
@@ -48,13 +54,20 @@ object LinkConstants {
     const val SECURITY_USERNAME = "microtech"
     const val PROTOCOMM_SECURITY_VERSION = 2
     const val PROTOCOMM_SECURITY_PATCH_VERSION = 1
-    const val SECURITY_ENCRYPTION_KEY_BYTES = 16
+    /**
+     * Protected session cipher key size in bytes (docs/core/v2/security.md):
+     * AES-256-GCM with the first 32 bytes of the 64-byte SRP session-key
+     * digest. This is also the frozen `SecurityRequirements.encryption_key_bytes`
+     * manifest value; `Security2.AES_KEY_BYTES` must stay equal to it.
+     */
+    const val SECURITY_ENCRYPTION_KEY_BYTES = 32
     const val MAXIMUM_BONDS = 1
 
     const val AUTHORIZATION_TXN_EXPIRES_IN_MS_MAX = 120_000L
 
     const val OPERATION_SLOTS = 4
     const val OPERATION_TERMINAL_RETENTION_MS = 60_000L
+    const val MAX_PERMISSIONS = 16
 
     const val CORE_DOMAIN_ID = 0
     const val CORE_DOMAIN_MAJOR = 2

@@ -187,7 +187,9 @@ class DeviceLinkRepository(
         if (instanceId <= 0 || instanceId > 0xffffff) {
             throw LinkException.Protocol("public instance id must be a nonzero 24-bit value")
         }
-        val password = com.microtech.link.security.PublicSrp.derive(instanceId)
+        val password = com.microtech.link.security.PublicSrp.derive(
+            com.microtech.link.security.PublicSrp.instanceIdBytes(instanceId),
+        )
         val started = launchOperation(replaceActive = false) {
             try {
                 runPublicBinding(instanceId, password)
@@ -215,7 +217,9 @@ class DeviceLinkRepository(
                 } finally {
                     discoveryTransport.disconnect()
                 }
-                val password = com.microtech.link.security.PublicSrp.derive(instanceId)
+                val password = com.microtech.link.security.PublicSrp.derive(
+                    com.microtech.link.security.PublicSrp.instanceIdBytes(instanceId),
+                )
                 try {
                     runPublicBinding(instanceId, password)
                 } finally {
@@ -1718,7 +1722,7 @@ class DeviceLinkRepository(
                 diagnosticCheck = LinkDiagnosticCheck.CAPABILITIES_FIELDS,
             )
         }
-        validateMethodDescriptors(core, CORE_METHOD_DESCRIPTORS, "core")
+        validateMethodDescriptors(core, CORE_METHOD_DESCRIPTORS, "core", requireAll = true)
         val wifi = manifest.domains.firstOrNull {
             it.domainId == LinkConstants.WIFI_DOMAIN_ID
         }
@@ -1734,20 +1738,23 @@ class DeviceLinkRepository(
                     diagnosticCheck = LinkDiagnosticCheck.CAPABILITIES_FIELDS,
                 )
             }
-            validateMethodDescriptors(wifi, WIFI_METHOD_DESCRIPTORS, "wifi")
+            validateMethodDescriptors(wifi, WIFI_METHOD_DESCRIPTORS, "wifi", requireAll = false)
         }
         manifestWifiEnabled = wifi != null
         wifiMethodIds = wifi?.methods?.map { it.methodId }?.toSet() ?: emptySet()
     }
 
     /** Requires every expected method to be advertised with the exact frozen
-     * descriptor, and rejects unknown methods inside the known domain
-     * (docs/repository/conformance.md); unsupported domains are tolerated
-     * but never called. */
+     * descriptor (when [requireAll]), and rejects unknown methods inside the
+     * known domain (docs/repository/conformance.md); unsupported domains are
+     * tolerated but never called. Core methods are mandatory; a domain that
+     * publishes only a subset of its registered methods stays usable through
+     * the per-method capability gate. */
     private fun validateMethodDescriptors(
         domain: DomainDescriptor,
         expected: Map<Int, MethodDescriptor>,
         what: String,
+        requireAll: Boolean,
     ) {
         val extra = domain.methods.map { it.methodId }.filterNot { it in expected.keys }
         if (extra.isNotEmpty()) {
@@ -1761,13 +1768,17 @@ class DeviceLinkRepository(
         }
         for ((methodId, descriptor) in expected) {
             val actual = domain.methods.firstOrNull { it.methodId == methodId }
-                ?: throw LinkRepositoryException(
-                    LinkErrorDomain.PROTOCOL,
-                    "$what method $methodId is missing from the manifest",
-                    diagnosticStage = LinkDiagnosticStage.CAPABILITIES,
-                    diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
-                    diagnosticCheck = LinkDiagnosticCheck.CAPABILITIES_FIELDS,
-                )
+                ?: if (requireAll) {
+                    throw LinkRepositoryException(
+                        LinkErrorDomain.PROTOCOL,
+                        "$what method $methodId is missing from the manifest",
+                        diagnosticStage = LinkDiagnosticStage.CAPABILITIES,
+                        diagnosticReason = LinkDiagnosticReason.CONTRACT_MISMATCH,
+                        diagnosticCheck = LinkDiagnosticCheck.CAPABILITIES_FIELDS,
+                    )
+                } else {
+                    continue
+                }
             if (actual.permissionId != descriptor.permissionId ||
                 actual.asynchronous != descriptor.asynchronous ||
                 actual.maximumRequestBytes != descriptor.maximumRequestBytes ||
@@ -1840,6 +1851,10 @@ class DeviceLinkRepository(
                 expectedCallId = callId,
                 expectedBootId = bootId,
                 bodyStatuses = bodyStatuses,
+                maxBodyBytes = when (channel) {
+                    LinkChannel.SESSION -> LinkConstants.MAX_SESSION_BODY_BYTES
+                    LinkChannel.CONTROL -> LinkConstants.MAX_CONTROL_BODY_BYTES
+                },
             )
         } catch (error: LinkException) {
             throw LinkRepositoryException(
@@ -2227,16 +2242,24 @@ class DeviceLinkRepository(
             transport = null
             val ownerJob = connectionOwnerJob
             connectionOwnerJob = null
-            val shouldFail = mutableState.value !is RepositoryState.Idle
-            if (shouldFail) {
+            /* Classify from the published journal; skip the write when the
+             * state already carries the same classification so a concurrent
+             * operation reconciliation is never downgraded or clobbered. */
+            val domain = if (mutableJournal.value?.state == BindingJournalState.COMMIT_UNKNOWN) {
+                LinkErrorDomain.RECOVERY_PENDING
+            } else {
+                LinkErrorDomain.TRANSPORT
+            }
+            val current = mutableState.value
+            if (current !is RepositoryState.Idle &&
+                (current !is RepositoryState.Failed || current.domain != domain)
+            ) {
                 interruptedDiagnosticStage = activeDiagnosticStage
                     ?: LinkDiagnosticStage.RECONCILE
-                val domain = if (mutableJournal.value?.state == BindingJournalState.COMMIT_UNKNOWN) {
-                    LinkErrorDomain.RECOVERY_PENDING
-                } else {
-                    LinkErrorDomain.TRANSPORT
-                }
                 mutableState.value = RepositoryState.Failed(domain)
+            } else {
+                interruptedDiagnosticStage = interruptedDiagnosticStage
+                    ?: (activeDiagnosticStage ?: LinkDiagnosticStage.RECONCILE)
             }
             RemoteDisconnectCleanup(
                 oldJob,
@@ -2330,7 +2353,7 @@ class DeviceLinkRepository(
         val confirmationDeadlineMonotonicMillis: Long,
     )
 
-    private companion object {
+    internal companion object {
         const val RECOVERY_TIMEOUT_MS = 60_000L
         const val RECOVERY_RETRY_DELAY_MS = 500L
 
@@ -2367,6 +2390,21 @@ class DeviceLinkRepository(
         const val EXPIRY_RETRY_ATTEMPTS = 3
 
         val EMPTY_BODY = ByteArray(0)
+
+        /**
+         * App-side permission policy: every permission the App requests or
+         * accepts must be one it knows (the supported subset of the frozen
+         * registry). The codec enforces only schema bounds; this layer
+         * rejects unknown registry ids (docs/core/v2/operations.md).
+         */
+        internal fun validateKnownPermissions(values: List<Int>, what: String = "permissions") {
+            if (values.isEmpty()) {
+                throw LinkException.Protocol("$what must not be empty")
+            }
+            if (values.any { it !in REQUESTED_PERMISSIONS }) {
+                throw LinkException.Protocol("$what contains an unknown permission id")
+            }
+        }
 
         /** Frozen Core v2 method descriptors (schemas/core/v2.yaml). */
         val CORE_METHOD_DESCRIPTORS = mapOf(

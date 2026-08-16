@@ -67,7 +67,7 @@ public class ClientSRP6Routines implements ClientEvidenceRoutine {
             c[i] = (byte) (hn[i] ^ hg[i]);
         }
 
-        digest.update(ctx.userID.getBytes());
+        digest.update(ctx.userID.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         byte[] hi = digest.digest();
 
         digest.update(c);

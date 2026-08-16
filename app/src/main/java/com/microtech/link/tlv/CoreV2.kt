@@ -154,23 +154,12 @@ internal object CoreTlv {
         for (value in values) {
             if (value < 1) throw LinkException.Protocol("$what contains a zero permission")
             if (value > 0xffff) throw LinkException.Protocol("$what exceeds uint16")
-            if (value !in REGISTERED_PERMISSION_IDS) {
-                throw LinkException.Protocol("$what contains an unregistered permission $value")
-            }
             if (value <= previous) {
                 throw LinkException.Protocol("$what must be unique and ascending")
             }
             previous = value
         }
     }
-
-    /** Frozen permission registry (registry/permissions.yaml). */
-    val REGISTERED_PERMISSION_IDS = setOf(
-        0x0001, 0x0002, 0x0003,
-        0x0101, 0x0102, 0x0103,
-        0x0201, 0x0202,
-        0x0301, 0x0302,
-    )
 
     fun validateOperationSemantics(state: OperationState, error: LinkError) {
         when (state) {

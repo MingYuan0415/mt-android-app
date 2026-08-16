@@ -67,7 +67,11 @@ public final class Security2 implements Security {
     private static final int PUBLIC_KEY_BYTES = 384;
     private static final int DIGEST_BYTES = 64;
     private static final int SALT_BYTES = 16;
-    private static final int AES_KEY_BYTES = 32;
+    /**
+     * Single source of truth for the AES-256 session key size: the frozen
+     * `SecurityRequirements.encryption_key_bytes` value (docs/core/v2/security.md).
+     */
+    public static final int AES_KEY_BYTES = com.microtech.link.LinkConstants.SECURITY_ENCRYPTION_KEY_BYTES;
 
     private int sessionState = SESSION_STATE_REQUEST1;
 
@@ -244,8 +248,14 @@ public final class Security2 implements Security {
             final BigInteger salt = BigIntegerUtils.bigIntegerFromBytes(deviceSalt);
             devicePublicKey = BigIntegerUtils.bigIntegerFromBytes(devicePubKey);
 
+            /* B must be a positive group element strictly below N; a value at
+             * or above the group size (or zero) is not a valid public value. */
+            final SRP6CryptoParams params = SRP6CryptoParams.getInstance(3072, "SHA-512");
+            if (devicePublicKey.signum() <= 0 || devicePublicKey.compareTo(params.N) >= 0) {
+                throw protocol("Security 2 device public key is outside the group");
+            }
+
             try {
-                final SRP6CryptoParams params = SRP6CryptoParams.getInstance(3072, "SHA-512");
                 final SRP6ClientCredentials clientCredentials =
                     client.step2_for_client_evidence(params, salt, devicePublicKey, deviceSalt);
                 final BigInteger M1 = clientCredentials.M1;

@@ -47,6 +47,9 @@ class FakeLinkDeviceProtocol(
     var commitMalformedSuccess: Boolean = false,
     var commitError: LinkError? = null,
     var commitErrorValue: Int? = null,
+    /** When set, `AuthorizePrepare` answers this non-OK status with an empty
+     * body (e.g. RESOURCE_EXHAUSTED for an occupied administrator slot). */
+    var prepareError: LinkError? = null,
     var snapshotEventSequence: Long = 1,
     var manifest: Manifest = defaultManifest(),
 ) {
@@ -155,6 +158,7 @@ class FakeLinkDeviceProtocol(
     }
 
     private fun prepareResponse(header: ApplicationHeader.Header, body: ByteArray): ByteArray {
+        prepareError?.let { return respond(header, it, ByteArray(0)) }
         val request = AuthorizePrepareRequest.decode(body)
         val response = AuthorizePrepareResponse(
             authorizationTxnId = txnId,

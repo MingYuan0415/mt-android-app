@@ -9,7 +9,8 @@ import org.junit.Test
 
 /**
  * Consumes `fixtures/core/v2/security.json`: the public SRP known-answer
- * vector and the invalid derivation inputs.
+ * vector and the invalid derivation inputs. The instance identifier is
+ * passed as the raw advertisement-order bytes the fixture documents.
  */
 class PublicSrpTest {
     @Test
@@ -21,24 +22,49 @@ class PublicSrpTest {
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(input)
         assertArrayEquals(vector.getString("sha256_hex").hexBytes(), digest)
 
-        val password = PublicSrp.derive(0x563412)
+        /* Advertisement-order bytes 12 34 56, exactly as documented. */
+        val password = PublicSrp.derive(vector.getString("instance_id_hex").hexBytes())
         assertEquals(vector.getString("password_ascii"), String(password, Charsets.US_ASCII))
         assertEquals(PublicSrp.PASSWORD_ASCII_BYTES, password.size)
     }
 
     @Test
+    fun littleEndianIdentifierRoundTripsToAdvertisementOrder() {
+        /* The scanner packs ad bytes id0 id1 id2 into a little-endian int;
+         * instanceIdBytes must reconstruct the original advertisement order. */
+        assertArrayEquals(
+            hexBytes("123456"),
+            PublicSrp.instanceIdBytes(0x563412),
+        )
+    }
+
+    @Test
     fun rejectsInvalidInstanceIds() {
         assertThrows(LinkException.Protocol::class.java) {
-            PublicSrp.derive(0)
+            PublicSrp.derive(ByteArray(0))
         }
         assertThrows(LinkException.Protocol::class.java) {
-            PublicSrp.derive(0x1000000)
+            PublicSrp.derive(ByteArray(2) { 1 })
         }
         assertThrows(LinkException.Protocol::class.java) {
-            PublicSrp.derive(-1)
+            PublicSrp.derive(ByteArray(4) { 1 })
+        }
+        assertThrows(LinkException.Protocol::class.java) {
+            PublicSrp.derive(ByteArray(3))
+        }
+        assertThrows(LinkException.Protocol::class.java) {
+            PublicSrp.instanceIdBytes(0)
+        }
+        assertThrows(LinkException.Protocol::class.java) {
+            PublicSrp.instanceIdBytes(0x1000000)
+        }
+        assertThrows(LinkException.Protocol::class.java) {
+            PublicSrp.instanceIdBytes(-1)
         }
     }
 
-    private fun String.hexBytes(): ByteArray =
-        chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    private fun hexBytes(hex: String): ByteArray =
+        hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+    private fun String.hexBytes(): ByteArray = hexBytes(this)
 }

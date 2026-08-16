@@ -90,7 +90,12 @@ class BleLinkTransport(
     private var sessionTx: BluetoothGattCharacteristic? = null
     private var controlRx: BluetoothGattCharacteristic? = null
     private var controlTx: BluetoothGattCharacteristic? = null
-    private var controlIndicationsEnabled = false
+
+    /** Completes once the current connection has negotiated MTU, discovered
+     * services, bound characteristics and enabled the indication CCCDs.
+     * `exchange`/`readPublicState` wait on it so they can never observe a
+     * half-configured connection. */
+    private var connectionReady: CompletableDeferred<Unit>? = null
 
     private var connectOp: PendingConnect? = null
     private var bondOp: PendingBond? = null
@@ -109,11 +114,18 @@ class BleLinkTransport(
     private val deadlineUpdates = Channel<Unit>(Channel.CONFLATED)
 
     override suspend fun connect(): LinkTransportInfo = lifecycleMutex.withLock {
+        val ready = CompletableDeferred<Unit>()
+        synchronized(exchangeStateLock) {
+            connectionReady = ready
+        }
         runCatching {
             requireBluetoothPermissions()
             disconnectInternal(emitEvent = false)
             attemptId = NEXT_ATTEMPT_ID.incrementAndGet()
             reportedConformanceAdvisories.clear()
+            /* A candidate rejected during a previous recovery round may
+             * legitimately re-advertise; rejection is per-attempt only. */
+            rejectedCandidates.clear()
             val adapter = bluetoothManager.adapter
                 ?: throw LinkException.InvalidWire("Bluetooth is not supported")
             if (!adapter.isEnabled) throw LinkException.InvalidWire("Bluetooth is disabled")
@@ -139,7 +151,8 @@ class BleLinkTransport(
             }
             ensureBonded(connection, device)
             ensureIndicationCccd(connection, sessionTx ?: error("session TX is unavailable"))
-            val publicState = readPublicState()
+            ensureIndicationCccd(connection, linkStateCharacteristic ?: error("link state is unavailable"))
+            val publicState = readPublicStateDirect()
             mutableEvents.tryEmit(LinkTransportEvent.Connected)
             LinkTransportInfo(
                 publicState.bootId,
@@ -154,12 +167,20 @@ class BleLinkTransport(
                 "attempt=$attemptId connect_failed " +
                     "reason=${classifyBleFailure(error).name.lowercase()}",
             )
+            ready.completeExceptionally(error)
             disconnectInternal(emitEvent = false)
+        }.onSuccess {
+            ready.complete(Unit)
         }.getOrElse { error -> throw normalizedBluetoothFailure(error) }
     }
 
-    override suspend fun readPublicState(): LinkState = try {
+    override suspend fun readPublicState(): LinkState = readPublicStateInternal(awaitReady = true)
+
+    private suspend fun readPublicStateDirect(): LinkState = readPublicStateInternal(awaitReady = false)
+
+    private suspend fun readPublicStateInternal(awaitReady: Boolean): LinkState = try {
         operationMutex.withLock {
+            if (awaitReady) awaitConnectionReady()
             val connection = activeConnection()
             val characteristic = linkStateCharacteristic
                 ?: throw LinkException.InvalidWire("link state endpoint is unavailable")
@@ -174,8 +195,18 @@ class BleLinkTransport(
         throw normalizedBluetoothFailure(error)
     }
 
+    /** Waits until the current connection finished setup; an exchange or
+     * public read issued while `connect()` is still negotiating must not
+     * observe a half-configured endpoint. */
+    private suspend fun awaitConnectionReady() {
+        val ready = synchronized(exchangeStateLock) { connectionReady }
+            ?: throw LinkException.InvalidWire("BLE connection is unavailable")
+        ready.await()
+    }
+
     override suspend fun exchange(channel: LinkChannel, wire: ByteArray): ByteArray = try {
         operationMutex.withLock {
+            awaitConnectionReady()
             val connection = activeConnection()
             val (rxCharacteristic, txCharacteristic) = when (channel) {
                 LinkChannel.SESSION -> {
@@ -482,16 +513,9 @@ class BleLinkTransport(
         ) {
             throw LinkException.GattProfile("control TX must support indications")
         }
-        val alreadyEnabled = synchronized(exchangeStateLock) {
-            if (activeConnectionGeneration != connection.generation ||
-                activeGatt !== connection.gatt
-            ) {
-                throw LinkException.InvalidWire("BLE connection is unavailable")
-            }
-            controlIndicationsEnabled
-        }
-        if (alreadyEnabled) return
-
+        /* Re-subscribe on every control exchange: the remote may have reset
+         * the CCCD since the previous operation, and the write is idempotent
+         * (ENABLE_INDICATION_VALUE is a fixed value, not a toggle). */
         ensureIndicationCccd(connection, txCharacteristic)
         synchronized(exchangeStateLock) {
             if (activeConnectionGeneration != connection.generation ||
@@ -499,7 +523,6 @@ class BleLinkTransport(
             ) {
                 throw LinkException.InvalidWire("BLE connection is unavailable")
             }
-            controlIndicationsEnabled = true
         }
     }
 
@@ -803,7 +826,6 @@ class BleLinkTransport(
         sessionTx = boundSessionTx
         controlRx = boundControlRx
         controlTx = boundControlTx
-        controlIndicationsEnabled = false
         assessment.advisoryCodes.forEach(::logConformanceAdvisory)
     }
 
@@ -913,12 +935,14 @@ class BleLinkTransport(
             val pendingConnect = connectOp
             val pendingBond = bondOp
             val pendingExchange = exchangeDeferred
+            val pendingReady = connectionReady
             connectOp = null
             bondOp = null
             exchangeToken = 0L
             exchangeDeferred = null
             exchangeChannel = null
             responseStartDeadlineMillis = 0L
+            connectionReady = null
             val oldIdleJob = idleJob
             idleJob = null
             val oldGatt = activeGatt
@@ -929,7 +953,6 @@ class BleLinkTransport(
             sessionTx = null
             controlRx = null
             controlTx = null
-            controlIndicationsEnabled = false
             negotiatedMtu = LinkConstants.DEFAULT_ATT_MTU
             matchedPublicInstanceId = null
             DisconnectedGeneration(
@@ -939,11 +962,13 @@ class BleLinkTransport(
                 pendingConnect,
                 pendingBond,
                 pendingExchange,
+                pendingReady,
             )
         }
         disconnected.connect?.deferred?.completeExceptionally(error)
         disconnected.bond?.deferred?.completeExceptionally(error)
         disconnected.exchange?.completeExceptionally(error)
+        disconnected.ready?.let { if (!it.isCompleted) it.completeExceptionally(error) }
         disconnected.gatt?.let { gatt ->
             gattOperations.failGeneration(disconnected.generation, gatt, error)
         }
@@ -1112,6 +1137,18 @@ class BleLinkTransport(
             if (!isActiveConnection(generation, gatt)) return
             synchronized(exchangeStateLock) {
                 if (activeConnectionGeneration != generation || gatt !== activeGatt) return
+                /* link_state notify: a public state hint. Parse it and emit
+                 * PublicStateChanged before exchange routing so consumers can
+                 * observe BINDABLE/BOUND/ERROR transitions. */
+                if (characteristic === linkStateCharacteristic) {
+                    val state = try {
+                        LinkState.parse(value)
+                    } catch (_: LinkException) {
+                        return
+                    }
+                    mutableEvents.tryEmit(LinkTransportEvent.PublicStateChanged(state))
+                    return
+                }
                 /* A stale indication from a superseded exchange must be
                  * discarded, never fed into the current reassembly slot. */
                 val token = exchangeToken
@@ -1198,6 +1235,7 @@ class BleLinkTransport(
         val connect: PendingConnect?,
         val bond: PendingBond?,
         val exchange: CompletableDeferred<ByteArray>?,
+        val ready: CompletableDeferred<Unit>?,
     )
 
     private companion object {

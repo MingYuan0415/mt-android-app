@@ -179,7 +179,7 @@ val generateSecurityProto = tasks.register<Exec>("generateSecurityProto") {
     )
 }
 
-val expectedContractCommit = "10c3a27866cd2a5bff591a24a32000c275956060"
+val expectedContractCommit = "88fe72ad45e8133a18e6e97e439e197f31a01d20"
 val expectedContractDigest = "7a05f1857f3d86343319eccc488710c1c26d96d828bc71c4e8e26c6a47daf28d"
 
 val verifyContractPin = tasks.register<VerifyContractPin>("verifyContractPin") {

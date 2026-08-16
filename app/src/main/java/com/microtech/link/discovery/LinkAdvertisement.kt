@@ -1,6 +1,5 @@
 package com.microtech.link.discovery
 
-import com.microtech.link.qr.LinkQr
 import java.util.UUID
 
 data class LinkAdvertisement(
@@ -18,7 +17,4 @@ data class LinkAdvertisement(
 
     val discriminator: Int
         get() = identifier
-
-    fun matches(qr: LinkQr): Boolean =
-        bindable && identifier != 0 && identifier == qr.discriminatorValue
 }

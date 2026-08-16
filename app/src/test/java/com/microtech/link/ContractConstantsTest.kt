@@ -280,7 +280,9 @@ class ContractConstantsTest {
         /* The method-specific allowed_statuses maps must equal the pinned
          * schemas exactly. The INTERNAL escape hatch (operations.md) is
          * handled separately by the callers and is deliberately NOT part of
-         * these maps. */
+         * these maps. The Core map keeps OK (it is only consulted for non-OK
+         * responses, mirroring the schema); the Wi-Fi map stores the non-OK
+         * statuses only. */
         assertEquals(
             statusMatrix(coreSchema["methods"] as List<Map<String, Any?>>),
             com.microtech.link.DeviceLinkRepository.CORE_ALLOWED_STATUSES,
@@ -288,16 +290,21 @@ class ContractConstantsTest {
         assertEquals(
             statusMatrix(
                 yaml("/domains/wifi/v1.yaml")["methods"] as List<Map<String, Any?>>,
+                dropOk = true,
             ),
             com.microtech.link.wifi.WifiClient.WIFI_ALLOWED_STATUSES,
         )
     }
 
-    private fun statusMatrix(methods: List<Map<String, Any?>>): Map<Int, Set<LinkError>> =
+    private fun statusMatrix(
+        methods: List<Map<String, Any?>>,
+        dropOk: Boolean = false,
+    ): Map<Int, Set<LinkError>> =
         methods.associate { method ->
             (method["id"] as Number).toInt() to
                 (method["allowed_statuses"] as List<*>)
                     .map { LinkError.valueOf(it as String) }
+                    .filter { !dropOk || it != LinkError.OK }
                     .toSet()
         }
 }

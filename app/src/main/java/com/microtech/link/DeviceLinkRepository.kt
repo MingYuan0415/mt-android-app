@@ -1,6 +1,5 @@
 package com.microtech.link
 
-import android.util.Log
 import com.microtech.link.qr.LinkQr
 import com.microtech.link.storage.BindingJournal
 import com.microtech.link.storage.BindingJournalCorruptedException
@@ -1270,12 +1269,10 @@ class DeviceLinkRepository(
     /** link_state Notify is reserved for authorized sessions (profile
      * `notify_admission: authorized`); subscribe only after authorization is
      * established. Notifications are a hint and polling stays authoritative,
-     * so a subscription failure is logged and never fails the bind. */
+     * so a subscription failure is ignored and never fails the bind (the
+     * transport logs its own subscription failures). */
     private suspend fun subscribeLinkStateAdvisory(activeTransport: LinkTransport) {
         runCatching { activeTransport.subscribeLinkState() }
-            .onFailure { error ->
-                Log.w(LOG_TAG, "link_state notification subscription failed", error)
-            }
     }
 
     /** Fetches and validates the runtime manifest so domain capability state
@@ -2394,8 +2391,6 @@ class DeviceLinkRepository(
     )
 
     internal companion object {
-        private const val LOG_TAG = "DeviceLinkRepository"
-
         const val RECOVERY_TIMEOUT_MS = 60_000L
         const val RECOVERY_RETRY_DELAY_MS = 500L
 

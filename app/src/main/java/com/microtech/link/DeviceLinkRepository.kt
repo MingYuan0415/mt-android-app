@@ -1414,7 +1414,7 @@ class DeviceLinkRepository(
             }
             throw error
         }
-        when (response.status) {
+        return when (response.status) {
             LinkError.OK -> {
                 val result = try {
                     AuthorizationResult.decode(response.body)

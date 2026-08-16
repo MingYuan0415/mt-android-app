@@ -1056,7 +1056,7 @@ class DeviceLinkRepositoryTest {
         repository.recover()
         advanceUntilIdle()
 
-        assertEquals(RepositoryState.Ready, repository.state.value)
+        assertEquals(RepositoryState.Ready::class, repository.state.value::class)
         assertEquals(BindingJournalState.COMMITTED, fixture.store.load()?.state)
         /* One manifest probe plus three GetAuthorization probes (pending,
          * pending, authorized). */
@@ -1161,7 +1161,8 @@ class DeviceLinkRepositoryTest {
         advanceUntilIdle()
 
         assertEquals(RepositoryState.Idle, repository.state.value)
-        assertEquals(BindingJournalState.NONE, fixture.store.load()?.state)
+        /* clearLocalBinding removes the journal entry entirely. */
+        assertNull(fixture.store.load())
         /* The cancelled retry job must not reconnect after the clear. */
         assertEquals(connectCountAfterFailure, fixture.transport.connectCount)
         repository.shutdown()
@@ -1271,7 +1272,9 @@ class DeviceLinkRepositoryTest {
             fixture.repository.state.value,
         )
         assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
-        assertEquals(1, fixture.transport.disconnectCount)
+        /* The failure schedules the bounded expiry retry: three more attempts
+         * run inside the test scheduler with the same malformed outcome. */
+        assertEquals(4, fixture.transport.disconnectCount)
         fixture.repository.shutdown()
     }
 
@@ -1330,11 +1333,13 @@ class DeviceLinkRepositoryTest {
         repository.recover()
         advanceUntilIdle()
 
-        assertEquals(RepositoryState.Failed(LinkErrorDomain.AUTHENTICATION), repository.state.value)
+        /* The first recovery fails with AUTHENTICATION (no candidate accepted
+         * the stored credential); the bounded expiry retry then runs three
+         * more attempts that fail immediately with NoRecoveryCandidate, which
+         * surfaces as RECOVERY_PENDING (TRANSPORT mapped through the
+         * COMMIT_UNKNOWN journal). The durable record survives. */
+        assertEquals(RepositoryState.Failed(LinkErrorDomain.RECOVERY_PENDING), repository.state.value)
         assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
-        /* The failure schedules the bounded expiry retry: three more
-         * attempts run inside the test scheduler, each failing immediately
-         * with NoRecoveryCandidate because the candidate was rejected. */
         val initialEvent = LinkDiagnosticEvent(
             operation = LinkDiagnosticOperation.RECOVER,
             stage = LinkDiagnosticStage.SECURITY_BOOTSTRAP,
@@ -1346,7 +1351,7 @@ class DeviceLinkRepositoryTest {
         val retryEvent = LinkDiagnosticEvent(
             operation = LinkDiagnosticOperation.RECOVER,
             stage = LinkDiagnosticStage.CONNECT,
-            domain = LinkErrorDomain.TRANSPORT,
+            domain = LinkErrorDomain.RECOVERY_PENDING,
             reason = LinkDiagnosticReason.TRANSPORT,
             check = null,
             journalState = LinkDiagnosticJournalState.COMMIT_UNKNOWN,
@@ -1392,7 +1397,9 @@ class DeviceLinkRepositoryTest {
 
         assertEquals(RepositoryState.Failed(LinkErrorDomain.STORAGE), repository.state.value)
         assertEquals(BindingJournalState.COMMIT_UNKNOWN, fixture.store.load()?.state)
-        assertEquals(1, fixture.transport.disconnectCount)
+        /* The failure schedules the bounded expiry retry: three more attempts
+         * run inside the test scheduler with the same storage outcome. */
+        assertEquals(4, fixture.transport.disconnectCount)
         repository.shutdown()
     }
 

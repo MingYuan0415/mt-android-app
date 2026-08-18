@@ -100,6 +100,25 @@ class DeviceLinkV3Test {
     }
 
     @Test
+    fun payloadStatusAndEventIdentityAreStrict() {
+        val info = goldenCases().getValue("get-info-response").clone()
+        info[4] = 2
+        assertThrows(V3CodecException::class.java) {
+            V3Codec.decodeInfo(V3Codec.decodeResponse(info))
+        }
+
+        val status = goldenCases().getValue("get-status-response").clone()
+        status[3] = V3Status.ACCEPTED.wireValue.toByte()
+        assertThrows(V3CodecException::class.java) {
+            V3Codec.decodeWifiStatus(V3Codec.decodeResponse(status))
+        }
+
+        val event = goldenCases().getValue("wifi-status-event").clone()
+        event[2] = 1
+        assertThrows(V3CodecException::class.java) { V3Codec.decodeResponse(event) }
+    }
+
+    @Test
     fun fakePeerReturnsBusyWithoutRetiringConnection() = runTest {
         val peer = FakeV3Transport { request ->
             response(request, V3Status.BUSY)

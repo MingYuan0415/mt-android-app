@@ -293,6 +293,12 @@ object V3Codec {
         expectedSequence?.let { if (sequence != it) throw V3CodecException("sequence mismatch") }
         val status = V3Status.fromWire(raw[3].toInt() and 0xff)
         val event = opcode == V3Contract.WIFI_STATUS && sequence == V3Contract.EVENT_SEQUENCE
+        if (opcode == V3Contract.WIFI_STATUS && !event) {
+            throw V3CodecException("Wi-Fi status event sequence must be zero")
+        }
+        if (event && status != V3Status.OK) {
+            throw V3CodecException("Wi-Fi status event must have OK status")
+        }
         return V3Packet(opcode, sequence, status, raw.copyOfRange(4, raw.size), event)
     }
 
@@ -329,14 +335,26 @@ object V3Codec {
 
     fun decodeInfo(packet: V3Packet): V3Info {
         requirePacket(packet, V3Contract.GET_INFO)
+        requireOk(packet)
         val reader = Reader(packet.payload)
-        return V3Info(reader.u8(), reader.u8(), reader.stringU8(V3Contract.MAX_FIRMWARE_VERSION_BYTES), reader.bool())
+        val protocolMajor = reader.u8()
+        val protocolMinor = reader.u8()
+        if (protocolMajor != V3Contract.VERSION) {
+            throw V3CodecException("unsupported payload protocol major $protocolMajor")
+        }
+        return V3Info(protocolMajor, protocolMinor, reader.stringU8(V3Contract.MAX_FIRMWARE_VERSION_BYTES), reader.bool())
             .also { reader.requireEnd() }
     }
 
     fun decodeWifiStatus(packet: V3Packet): V3WifiStatus {
         if (packet.opcode != V3Contract.GET_STATUS && packet.opcode != V3Contract.WIFI_STATUS) {
             throw V3CodecException("not a Wi-Fi status packet")
+        }
+        requireOk(packet)
+        if (packet.opcode == V3Contract.WIFI_STATUS &&
+            (!packet.event || packet.sequence != V3Contract.EVENT_SEQUENCE)
+        ) {
+            throw V3CodecException("invalid Wi-Fi status event identity")
         }
         val reader = Reader(packet.payload)
         val status = V3WifiStatus(
@@ -354,6 +372,7 @@ object V3Codec {
 
     fun decodeScanPage(packet: V3Packet): V3ScanPage {
         requirePacket(packet, V3Contract.GET_SCAN_PAGE)
+        requireOk(packet)
         val reader = Reader(packet.payload)
         val generation = reader.u32()
         val page = reader.u8()
@@ -375,6 +394,10 @@ object V3Codec {
 
     private fun requirePacket(packet: V3Packet, opcode: Int) {
         if (packet.opcode != opcode || packet.event) throw V3CodecException("unexpected packet opcode")
+    }
+
+    private fun requireOk(packet: V3Packet) {
+        if (packet.status != V3Status.OK) throw V3CodecException("payload requires OK status")
     }
 }
 

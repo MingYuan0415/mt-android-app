@@ -126,9 +126,8 @@ abstract class VerifyContractPin @Inject constructor(
             "README missing exact marker line: $readmeDigestMarker"
         }
 
-        /* The App must expose the pinned commit as its build constant
-         * (docs/consumers/contract-pin.md); the generated BuildConfig source
-         * is the authoritative artifact. */
+        /* The generated BuildConfig source is the authoritative App artifact
+         * for the pinned contract commit and schema digest. */
         val buildConfigText = buildConfigFile.get().asFile.readText()
         val buildConstant = Regex(
             """EXPECTED_CONTRACT_COMMIT\s*=\s*"([0-9a-f]{40})"""",

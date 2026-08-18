@@ -13,6 +13,7 @@ import com.microtech.link.v3.V3RemoteException
 import com.microtech.link.v3.V3TransportEvent
 import com.microtech.link.v3.V3WifiStatus
 import com.microtech.link.v3.WifiSecurity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -87,7 +88,6 @@ class DeviceLinkViewModel(
     fun onAppForegrounded(host: DeviceLinkHostState) {
         foreground = true
         onHostStateChanged(host)
-        if (host.bluetoothPermissionGranted && host.bluetoothEnabled) ensureConnected()
     }
 
     fun onAppBackgrounded() {
@@ -98,31 +98,27 @@ class DeviceLinkViewModel(
     fun connect() = ensureConnected()
 
     fun refresh() {
-        ensureConnected {
-            runCommand("GET_STATUS") { client.getStatus() }
-        }
+        runCommand("GET_STATUS") { client.getStatus() }
     }
 
     fun startScan(forceRefresh: Boolean = false) {
-        ensureConnected {
-            runCommand("START_SCAN") { client.startScan(forceRefresh) }
-        }
+        runCommand("START_SCAN") { client.startScan(forceRefresh) }
     }
 
     fun connectWifi() {
-        ensureConnected { runCommand("CONNECT") { client.connectWifi() } }
+        runCommand("CONNECT") { client.connectWifi() }
     }
 
     fun disconnectWifi() {
-        ensureConnected { runCommand("DISCONNECT") { client.disconnectWifi() } }
+        runCommand("DISCONNECT") { client.disconnectWifi() }
     }
 
     fun forget() {
-        ensureConnected { runCommand("FORGET") { client.forget() } }
+        runCommand("FORGET") { client.forget() }
     }
 
     fun setAutoConnect(enabled: Boolean) {
-        ensureConnected { runCommand("SET_AUTO_CONNECT") { client.setAutoConnect(enabled) } }
+        runCommand("SET_AUTO_CONNECT") { client.setAutoConnect(enabled) }
     }
 
     fun setCredentials(
@@ -133,23 +129,19 @@ class DeviceLinkViewModel(
     ) {
         val ssidBytes = ssid.encodeToByteArray()
         val passwordBytes = password.encodeToByteArray()
-        ensureConnected {
-            runCommand("SET_CREDENTIALS") {
-                try {
-                    client.setCredentials(ssidBytes, passwordBytes, security, autoConnect)
-                } finally {
-                    passwordBytes.fill(0)
-                }
-            }
+        runCommand(
+            name = "SET_CREDENTIALS",
+            cleanup = {
+                ssidBytes.fill(0)
+                passwordBytes.fill(0)
+            },
+        ) {
+            client.setCredentials(ssidBytes, passwordBytes, security, autoConnect)
         }
     }
 
     fun getScanPage(generation: Long, page: Int) {
-        ensureConnected {
-            viewModelScope.launch {
-                runCommand("GET_SCAN_PAGE") { client.getScanPage(generation, page) }
-            }
-        }
+        runCommand("GET_SCAN_PAGE") { client.getScanPage(generation, page) }
     }
 
     fun acknowledgePasskey() {
@@ -166,43 +158,59 @@ class DeviceLinkViewModel(
         super.onCleared()
     }
 
-    private fun ensureConnected(afterConnect: (suspend () -> Unit)? = null) {
+    private fun ensureConnected() {
         if (!mutableState.value.hostReady) return
+        val generation = ++commandGeneration
         viewModelScope.launch {
             try {
                 update { copy(busy = true, error = null) }
-                client.connect()
-                val info = if (mutableState.value.info == null) client.getInfo() else null
+                ensureTransportReady()
                 val wifi = client.getStatus()
-                update {
-                    copy(
-                        info = info ?: this.info,
-                        wifi = wifi,
-                    )
-                }
-                afterConnect?.invoke()
+                update { copy(wifi = wifi) }
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: Throwable) {
                 update { copy(error = error.message ?: "Device Link connection failed") }
             } finally {
-                update { copy(busy = false) }
+                if (generation == commandGeneration) update { copy(busy = false) }
             }
         }
     }
 
-    private fun runCommand(name: String, block: suspend () -> Any?) {
+    private fun runCommand(
+        name: String,
+        cleanup: () -> Unit = {},
+        block: suspend () -> Any?,
+    ) {
+        if (!mutableState.value.hostReady) {
+            cleanup()
+            return
+        }
         val generation = ++commandGeneration
         viewModelScope.launch {
             try {
                 update { copy(busy = true, error = null, lastCommand = name) }
+                ensureTransportReady()
                 val result = block()
                 if (result is V3WifiStatus) update { copy(wifi = result) }
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: V3RemoteException) {
                 update { copy(error = "$name: ${error.status}") }
             } catch (error: Throwable) {
                 update { copy(error = "$name: ${error.message ?: "failed"}") }
             } finally {
+                cleanup()
                 if (generation == commandGeneration) update { copy(busy = false) }
             }
+        }
+    }
+
+    private suspend fun ensureTransportReady() {
+        client.connect()
+        if (mutableState.value.info == null) {
+            val info = client.getInfo()
+            update { copy(info = info) }
         }
     }
 

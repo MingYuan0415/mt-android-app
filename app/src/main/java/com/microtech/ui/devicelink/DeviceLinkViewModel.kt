@@ -17,6 +17,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 data class DeviceLinkHostState(
@@ -44,6 +45,7 @@ class DeviceLinkViewModel(
     private val pairing = V3PairingStateMachine()
     private var foreground = false
     private var commandGeneration = 0L
+    private var connectionJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -76,11 +78,14 @@ class DeviceLinkViewModel(
 
     fun onHostStateChanged(host: DeviceLinkHostState) {
         val ready = host.bluetoothPermissionGranted && host.bluetoothEnabled
+        val wasReady = mutableState.value.hostReady
+        val wasConnected = mutableState.value.connected
         update { copy(hostReady = ready) }
         if (!ready) {
             foreground = false
+            connectionJob?.cancel()
             viewModelScope.launch { client.disconnect() }
-        } else if (foreground) {
+        } else if (foreground && (!wasReady || !wasConnected)) {
             ensureConnected()
         }
     }
@@ -92,6 +97,7 @@ class DeviceLinkViewModel(
 
     fun onAppBackgrounded() {
         foreground = false
+        connectionJob?.cancel()
         viewModelScope.launch { client.disconnect() }
     }
 
@@ -159,9 +165,9 @@ class DeviceLinkViewModel(
     }
 
     private fun ensureConnected() {
-        if (!mutableState.value.hostReady) return
+        if (!mutableState.value.hostReady || connectionJob?.isActive == true) return
         val generation = ++commandGeneration
-        viewModelScope.launch {
+        connectionJob = viewModelScope.launch {
             try {
                 update { copy(busy = true, error = null) }
                 ensureTransportReady()
@@ -173,6 +179,7 @@ class DeviceLinkViewModel(
                 update { copy(error = error.message ?: "Device Link connection failed") }
             } finally {
                 if (generation == commandGeneration) update { copy(busy = false) }
+                connectionJob = null
             }
         }
     }

@@ -159,7 +159,7 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-val expectedContractCommit = "ed621bd7094fbb8dee4d97b509736fb3d8d5e1cc"
+val expectedContractCommit = "d22a35e07db23eb1b46f6429119756c6ba74c0b2"
 val expectedContractDigest = "144a477cebadaae09e4eb20346a64d34d27fbe31f72c38503e2f3c47e1b0120e"
 
 val verifyContractPin = tasks.register<VerifyContractPin>("verifyContractPin") {

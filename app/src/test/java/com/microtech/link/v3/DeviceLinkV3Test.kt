@@ -21,6 +21,10 @@ class DeviceLinkV3Test {
         assertArrayEquals(cases.getValue("get-info-request"), V3Codec.encodeGetInfoRequest(1))
         assertArrayEquals(cases.getValue("get-status-request"), V3Codec.encodeGetStatusRequest(2))
         assertArrayEquals(
+            cases.getValue("start-scan-request"),
+            V3Codec.encodeStartScanRequest(sequence = 5, forceRefresh = false),
+        )
+        assertArrayEquals(
             cases.getValue("set-credentials-request"),
             V3Codec.encodeSetCredentialsRequest(
                 sequence = 3,
@@ -37,6 +41,18 @@ class DeviceLinkV3Test {
         assertArrayEquals(
             cases.getValue("set-auto-connect-request"),
             V3Codec.encodeSetAutoConnectRequest(sequence = 9, enabled = true),
+        )
+        assertArrayEquals(
+            cases.getValue("connect-request"),
+            V3Codec.encodeSimpleRequest(sequence = 4, opcode = V3Contract.CONNECT),
+        )
+        assertArrayEquals(
+            cases.getValue("disconnect-request"),
+            V3Codec.encodeSimpleRequest(sequence = 7, opcode = V3Contract.DISCONNECT),
+        )
+        assertArrayEquals(
+            cases.getValue("forget-request"),
+            V3Codec.encodeSimpleRequest(sequence = 8, opcode = V3Contract.FORGET),
         )
     }
 
@@ -77,6 +93,10 @@ class DeviceLinkV3Test {
         }
         assertThrows(V3CodecException::class.java) { requireV3Mtu(246) }
         assertEquals(247, requireV3Mtu(247))
+
+        val unknown = V3Codec.decodeResponse(goldenCases().getValue("unknown-operation"))
+        assertEquals(127, unknown.opcode)
+        assertEquals(V3Status.UNSUPPORTED, unknown.status)
     }
 
     @Test

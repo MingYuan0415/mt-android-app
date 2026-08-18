@@ -10,7 +10,7 @@ protocol, job journal, or operation recovery protocol.
 The canonical wire contract is pinned as the `contracts/device_link` Git
 submodule. The gitlink is authoritative; this revision pins
 
-expectedContractCommit=95ae1bfb14e4f5d7162f5479a7549756474aa281
+expectedContractCommit=ed621bd7094fbb8dee4d97b509736fb3d8d5e1cc
 
 expectedContractSchemaDigest=144a477cebadaae09e4eb20346a64d34d27fbe31f72c38503e2f3c47e1b0120e
 

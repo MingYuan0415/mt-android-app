@@ -54,9 +54,9 @@ class DeviceLinkV3Test {
         assertEquals(WifiState.IDLE, status.state)
         assertEquals(WifiFailure.NONE, status.failure)
         assertTrue(status.ssid.isEmpty())
-        assertTrue(status.hasIpv4)
+        assertFalse(status.hasIpv4)
         assertTrue(status.profilePersisted)
-        assertFalse(status.autoConnect)
+        assertTrue(status.autoConnect)
 
         val page = V3Codec.decodeScanPage(
             V3Codec.decodeResponse(cases.getValue("scan-page-response"), 4, 6),

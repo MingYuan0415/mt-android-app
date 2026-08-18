@@ -1,5 +1,5 @@
 lock_format=1
-contract_commit=88fe72ad45e8133a18e6e97e439e197f31a01d20
-profile=device-link/v2
-schema_format=typed-tlv/1
-schema_digest=7a05f1857f3d86343319eccc488710c1c26d96d828bc71c4e8e26c6a47daf28d
+contract_commit=b8d3baf8fba7a57bb5ecc10d8feea19789d04523
+profile=device-link/v3
+schema_format=compact-binary/1
+schema_digest=144a477cebadaae09e4eb20346a64d34d27fbe31f72c38503e2f3c47e1b0120

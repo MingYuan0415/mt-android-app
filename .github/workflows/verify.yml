@@ -11,11 +11,7 @@ jobs:
       - name: Checkout with contract submodule
         uses: actions/checkout@v4
         with:
-          # The contract submodule is a private repository (SSH URL). Configure
-          # a repository secret CONTRACT_DEPLOY_KEY with a read-only deploy key
-          # that can fetch it; without the secret the checkout fails.
           submodules: true
-          ssh-key: ${{ secrets.CONTRACT_DEPLOY_KEY }}
 
       - name: Set up JDK
         uses: actions/setup-java@v4

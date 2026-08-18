@@ -1,29 +1,25 @@
 # MicroTech Android
 
-Android companion application for MicroTech devices. The current milestone
-implements the Device Link v2 binding flow over the handwritten Typed-TLV
-Core v2 contract: QR and public-discovery bootstrap, BLE discovery with
-service-data correlation, Secure Connections bonding, the frozen Protocomm
-Security 2 adapter boundary, local confirmation with the commit-probe token,
-durable binding journal, snapshot polling, operation recovery through
-`GetOperation`, and authorization recovery through `GetAuthorization`.
-The Wi-Fi v1 domain client (`WifiClient`) is implemented and unit-tested at
-the library level but is not yet surfaced in the application UI.
+Android companion application for MicroTech devices. The active milestone
+uses the small Device Link v3 contract: one write characteristic, one notify
+characteristic, fixed little-endian packets, one outstanding command, and
+event-driven Wi-Fi state. The v3 client deliberately keeps the application
+layer to authenticated BLE plus fixed command payloads; it has no second
+protocol, job journal, or operation recovery protocol.
 
-The canonical wire contract is pinned as the `contracts/provisioning` Git
+The canonical wire contract is pinned as the `contracts/device_link` Git
 submodule. The gitlink is authoritative; this revision pins
 
-expectedContractCommit=88fe72ad45e8133a18e6e97e439e197f31a01d20
+expectedContractCommit=b8d3baf8fba7a57bb5ecc10d8feea19789d04523
+
+expectedContractSchemaDigest=144a477cebadaae09e4eb20346a64d34d27fbe31f72c38503e2f3c47e1b0120e
 
 with the consumer lock recorded in `device-link-contract.lock`. The lock,
 README marker, gitlink, and checkout must agree; `verifyContractPin` enforces
-this. The Security 2 client is a minimal Apache-2.0 fork of Espressif
-`esp-idf-provisioning-android` (`Security2`, `srp6a`) with `byte[]`
-credentials and best-effort zeroization of retained mutable buffers;
-JVM-managed immutable values and library-internal copies cannot be guaranteed
-to be physically erased. Upstream copyright notices are preserved in the
-vendored sources. Device Link v1, Provisioning v1, and all application
-protobuf artifacts are not parsed, advertised, or downgraded.
+this. Pairing is delegated to Android BLE LE Secure Connections with MITM and
+a short physical confirmation window. The preferred v3 mode does not persist
+a Bond; this remains a hardware validation item until the Device build
+environment is available.
 
 ## Build
 
@@ -33,12 +29,13 @@ Use Android Studio's bundled JDK and an installed Android SDK, then run:
 .\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest verifyContractPin
 ```
 
-Initialize the contract after cloning with:
+Initialize the contracts after cloning with:
 
 ```powershell
 git submodule update --init --recursive
 ```
 
-No firmware source is owned or modified by this repository.
+The former v2 contract is archived separately and is not part of this App
+checkout. No firmware source is owned or modified by this repository.
 Real-device interoperability remains pending; see
 [`DEVICE_LINK_HARDWARE_VALIDATION.md`](DEVICE_LINK_HARDWARE_VALIDATION.md).

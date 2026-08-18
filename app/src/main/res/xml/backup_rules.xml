@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Binding credentials must never leave the device; exclude the DataStore from
-   legacy full backup as well.
--->
-<full-backup-content>
-    <exclude domain="file" path="datastore/" />
-</full-backup-content>

@@ -55,19 +55,19 @@ abstract class VerifyContractPin @Inject constructor(
             "ls-files",
             "--stage",
             "--",
-            "contracts/provisioning",
+            "contracts/device_link",
         )
         val gitlink = GITLINK_PATTERN.matchEntire(gitlinkEntry)?.groupValues?.get(1)
-            ?: error("contracts/provisioning is not a single staged gitlink: $gitlinkEntry")
+            ?: error("contracts/device_link is not a single staged gitlink: $gitlinkEntry")
         val headGitlinkEntry = gitOutput(
             repository,
             "ls-tree",
             "HEAD",
             "--",
-            "contracts/provisioning",
+            "contracts/device_link",
         )
         val headGitlink = HEAD_GITLINK_PATTERN.matchEntire(headGitlinkEntry)?.groupValues?.get(1)
-            ?: error("contracts/provisioning is not a single HEAD gitlink: $headGitlinkEntry")
+            ?: error("contracts/device_link is not a single HEAD gitlink: $headGitlinkEntry")
         val checkout = try {
             gitOutput(contract, "rev-parse", "HEAD")
         } catch (error: RuntimeException) {
@@ -75,7 +75,7 @@ abstract class VerifyContractPin @Inject constructor(
              * failure here means the checkout is absent or not a git repo. */
             error(
                 "contract checkout is missing or not a git repository at " +
-                    "$contract; run `git submodule update --init contracts/provisioning`",
+                    "$contract; run `git submodule update --init contracts/device_link`",
             )
         }
         val contractStatus = gitOutput(
@@ -108,8 +108,8 @@ abstract class VerifyContractPin @Inject constructor(
         val expectedLock = linkedMapOf(
             "lock_format" to "1",
             "contract_commit" to gitlink,
-            "profile" to "device-link/v2",
-            "schema_format" to "typed-tlv/1",
+            "profile" to "device-link/v3",
+            "schema_format" to "compact-binary/1",
             "schema_digest" to expectedDigest,
         )
         check(lockValues == expectedLock) {
@@ -120,6 +120,10 @@ abstract class VerifyContractPin @Inject constructor(
         val readmeMarker = "expectedContractCommit=$gitlink"
         check(readmeText.split("\r\n", "\n").any { it.trim() == readmeMarker }) {
             "README missing exact marker line: $readmeMarker"
+        }
+        val readmeDigestMarker = "expectedContractSchemaDigest=$expectedDigest"
+        check(readmeText.split("\r\n", "\n").any { it.trim() == readmeDigestMarker }) {
+            "README missing exact marker line: $readmeDigestMarker"
         }
 
         /* The App must expose the pinned commit as its build constant
@@ -132,14 +136,20 @@ abstract class VerifyContractPin @Inject constructor(
         check(buildConstant == gitlink) {
             "BuildConfig.EXPECTED_CONTRACT_COMMIT is missing or does not match the pinned commit"
         }
+        val digestConstant = Regex(
+            """EXPECTED_CONTRACT_SCHEMA_DIGEST\s*=\s*"([0-9a-f]{64})""",
+        ).find(buildConfigText)?.groupValues?.get(1)
+        check(digestConstant == expectedDigest) {
+            "BuildConfig.EXPECTED_CONTRACT_SCHEMA_DIGEST is missing or does not match the lock"
+        }
     }
 
     private companion object {
         val GITLINK_PATTERN = Regex(
-            """160000 ([0-9a-f]{40}) 0\tcontracts/provisioning""",
+            """160000 ([0-9a-f]{40}) 0\tcontracts/device_link""",
         )
         val HEAD_GITLINK_PATTERN = Regex(
-            """160000 commit ([0-9a-f]{40})\tcontracts/provisioning""",
+            """160000 commit ([0-9a-f]{40})\tcontracts/device_link""",
         )
     }
 }
@@ -149,46 +159,16 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-val protocClassifier = when {
-    System.getProperty("os.name").startsWith("Windows", ignoreCase = true) -> "windows-x86_64"
-    System.getProperty("os.name").startsWith("Mac", ignoreCase = true) &&
-        System.getProperty("os.arch") == "aarch64" -> "osx-aarch_64"
-    System.getProperty("os.name").startsWith("Mac", ignoreCase = true) -> "osx-x86_64"
-    else -> "linux-x86_64"
-}
-val protocCompiler = configurations.create("protocCompiler")
-
-val securityProtoDir = project.layout.projectDirectory.dir("src/main/proto")
-val generatedSecurityProtoDir = layout.buildDirectory.dir("generated/source/securityProto/main/java")
-val securityProtoFiles = fileTree(securityProtoDir) { include("**/*.proto") }
-val generatedSecurityProto = generatedSecurityProtoDir.get().asFile.apply { mkdirs() }
-
-val generateSecurityProto = tasks.register<Exec>("generateSecurityProto") {
-    inputs.files(securityProtoFiles)
-    outputs.dir(generatedSecurityProto)
-    doFirst {
-        val outputDir = outputs.files.singleFile
-        outputDir.deleteRecursively()
-        outputDir.mkdirs()
-    }
-    executable(protocCompiler.singleFile.absolutePath)
-    args(
-        "--proto_path=${securityProtoDir.asFile.absolutePath}",
-        "--java_out=lite:${generatedSecurityProto.absolutePath}",
-        *securityProtoFiles.files.sortedBy { it.absolutePath }.map { it.absolutePath }.toTypedArray(),
-    )
-}
-
-val expectedContractCommit = "88fe72ad45e8133a18e6e97e439e197f31a01d20"
-val expectedContractDigest = "7a05f1857f3d86343319eccc488710c1c26d96d828bc71c4e8e26c6a47daf28d"
+val expectedContractCommit = "b8d3baf8fba7a57bb5ecc10d8feea19789d04523"
+val expectedContractDigest = "144a477cebadaae09e4eb20346a64d34d27fbe31f72c38503e2f3c47e1b0120e"
 
 val verifyContractPin = tasks.register<VerifyContractPin>("verifyContractPin") {
     group = "verification"
-    description = "Verifies the provisioning gitlink, checkout, lock, documented commit, and App build constant agree."
+    description = "Verifies the Device Link v3 gitlink, checkout, lock, documented commit, and App build constant agree."
     expectedCommit.set(expectedContractCommit)
     expectedDigest.set(expectedContractDigest)
     repositoryDirectory.set(rootProject.layout.projectDirectory)
-    contractDirectory.set(rootProject.layout.projectDirectory.dir("contracts/provisioning"))
+    contractDirectory.set(rootProject.layout.projectDirectory.dir("contracts/device_link"))
     readmeFile.set(rootProject.layout.projectDirectory.file("README.md"))
     lockFile.set(rootProject.layout.projectDirectory.file("device-link-contract.lock"))
     buildConfigFile.set(
@@ -213,6 +193,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String", "EXPECTED_CONTRACT_COMMIT", "\"$expectedContractCommit\"")
+        buildConfigField("String", "EXPECTED_CONTRACT_SCHEMA_DIGEST", "\"$expectedContractDigest\"")
     }
 
     buildTypes {
@@ -231,28 +212,21 @@ android {
         compose = true
     }
     sourceSets {
-        getByName("main").java.srcDir(generatedSecurityProto.absolutePath)
-        getByName("test").resources.apply {
-            srcDir("${rootDir}/contracts/provisioning/fixtures")
-            srcDir("${rootDir}/contracts/provisioning/profiles")
-            srcDir("${rootDir}/contracts/provisioning/schemas")
-            srcDir("${rootDir}/contracts/provisioning/registry")
-        }
+    getByName("main").java.setSrcDirs(listOf("${projectDir}/src/main/java"))
+    getByName("test").java.setSrcDirs(
+        listOf("${projectDir}/src/test/java/com/microtech/link/v3"),
+    )
+    getByName("test").resources.apply {
+        srcDir("${rootDir}/contracts/device_link/vectors")
+    }
     }
 }
 
-tasks.named("preBuild").configure { dependsOn(generateSecurityProto) }
 tasks.named("check").configure { dependsOn(verifyContractPin) }
 
 dependencies {
-    protocCompiler("com.google.protobuf:protoc:${libs.versions.protobuf.get()}:$protocClassifier@exe")
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
-    implementation(libs.androidx.camera.camera2)
-    implementation(libs.androidx.camera.core)
-    implementation(libs.androidx.camera.lifecycle)
-    implementation(libs.androidx.camera.view)
-    implementation(libs.androidx.compose.animation)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
@@ -263,16 +237,11 @@ dependencies {
     implementation(libs.androidx.lifecycle.viewmodel.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.core.splashscreen)
-    implementation(libs.androidx.datastore.preferences)
     implementation(libs.androidx.material.icons.extended)
     implementation(libs.kotlinx.coroutines.android)
-    implementation(libs.mlkit.barcode.scanning)
-    implementation(libs.moshi)
-    implementation(libs.protobuf.javalite)
     testImplementation(libs.junit)
     testImplementation(libs.json.jvm)
     testImplementation(libs.kotlinx.coroutines.test)
-    testImplementation(libs.snakeyaml)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.espresso.core)

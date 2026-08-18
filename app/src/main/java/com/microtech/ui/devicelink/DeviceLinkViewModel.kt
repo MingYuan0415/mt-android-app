@@ -4,300 +4,213 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.microtech.DeviceLinkApplication
-import com.microtech.link.DeviceLinkRepository
-import com.microtech.link.LinkErrorDomain
-import com.microtech.link.RepositoryInitializationState
-import com.microtech.link.RepositoryState
-import com.microtech.link.qr.LinkQr
-import com.microtech.link.storage.BindingJournal
-import com.microtech.link.storage.BindingJournalState
-import kotlinx.coroutines.flow.Flow
+import com.microtech.link.v3.V3DeviceLinkClient
+import com.microtech.link.v3.V3Info
+import com.microtech.link.v3.V3PairingPhase
+import com.microtech.link.v3.V3PairingState
+import com.microtech.link.v3.V3PairingStateMachine
+import com.microtech.link.v3.V3RemoteException
+import com.microtech.link.v3.V3TransportEvent
+import com.microtech.link.v3.V3WifiStatus
+import com.microtech.link.v3.WifiSecurity
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
-enum class DeviceLinkRoute {
-    HOME,
-    SCANNER,
-}
-
-data class DeviceLinkUiState(
-    val route: DeviceLinkRoute = DeviceLinkRoute.HOME,
-    val journal: BindingJournal? = null,
-    val repositoryState: RepositoryState = RepositoryState.Idle,
-    val initializing: Boolean = false,
-    val initializationFailed: Boolean = false,
-    val operationBusy: Boolean = false,
+data class DeviceLinkHostState(
+    val bluetoothPermissionGranted: Boolean = true,
+    val bluetoothEnabled: Boolean = true,
+    val shouldOpenPermissionSettings: Boolean = false,
 )
 
-private data class HostAvailability(val ready: Boolean = false, val generation: Long = 0L)
-
-private data class AutomaticRecoveryKey(val journalUpdatedAtMillis: Long, val hostGeneration: Long)
+data class DeviceLinkUiState(
+    val hostReady: Boolean = false,
+    val connected: Boolean = false,
+    val busy: Boolean = false,
+    val info: V3Info? = null,
+    val wifi: V3WifiStatus? = null,
+    val pairing: V3PairingState = V3PairingState(),
+    val error: String? = null,
+    val lastCommand: String? = null,
+)
 
 class DeviceLinkViewModel(
-    private val repository: DeviceLinkRepository,
+    private val client: V3DeviceLinkClient,
 ) : ViewModel() {
-    private val mutableRoute = MutableStateFlow(DeviceLinkRoute.HOME)
-    private val hostAvailability = MutableStateFlow(HostAvailability())
-    private var appInForeground = false
-    private var latestHostState = DeviceLinkHostState(
-        bluetoothPermissionGranted = false,
-        bluetoothEnabled = false,
-    )
-    private var lastAutomaticRecovery: AutomaticRecoveryKey? = null
-    private var cancellationRequested = false
-
-    val state: Flow<DeviceLinkUiState> = combine(
-        mutableRoute,
-        repository.state,
-        repository.journal,
-        repository.initialization,
-        repository.operationBusy,
-    ) { route, repositoryState, repositoryJournal, initialization, operationBusy ->
-        DeviceLinkUiState(
-            route = route,
-            journal = repositoryJournal,
-            repositoryState = repositoryState,
-            initializing = initialization == RepositoryInitializationState.Loading,
-            initializationFailed = initialization == RepositoryInitializationState.Failed,
-            operationBusy = operationBusy,
-        )
-    }
-
-    val hasActiveBinding: Flow<Boolean> = combine(repository.state, repository.journal) {
-            state, journal ->
-        state is RepositoryState.Ready ||
-            (journal != null && journal.state != BindingJournalState.NONE)
-    }
+    private val mutableState = MutableStateFlow(DeviceLinkUiState())
+    val state: StateFlow<DeviceLinkUiState> = mutableState.asStateFlow()
+    private val pairing = V3PairingStateMachine()
+    private var foreground = false
+    private var commandGeneration = 0L
 
     init {
         viewModelScope.launch {
-            combine(
-                hostAvailability,
-                repository.initialization,
-                repository.journal,
-                repository.state,
-                repository.operationBusy,
-                ::automaticRecoveryKey,
-            ).distinctUntilChanged().collect { key ->
-                if (key != null && key == currentAutomaticRecoveryKey() &&
-                    key != lastAutomaticRecovery
-                ) {
-                    lastAutomaticRecovery = key
-                    repository.recover()
+            client.events.collect { event ->
+                when (event) {
+                    V3TransportEvent.Connected -> {
+                        pairing.authenticated()
+                        update { copy(connected = true, pairing = pairing.state.value) }
+                    }
+                    V3TransportEvent.Disconnected -> {
+                        pairing.reset()
+                        update { copy(connected = false, pairing = pairing.state.value) }
+                    }
+                    is V3TransportEvent.PairingRequired -> {
+                        if (event.passkey != null) pairing.passkeyShown(event.passkey)
+                        else pairing.systemPairingStarted()
+                        update { copy(pairing = pairing.state.value) }
+                    }
+                    is V3TransportEvent.PacketReceived -> {
+                        if (event.packet.event) {
+                            runCatching {
+                                com.microtech.link.v3.V3Codec.decodeWifiStatus(event.packet)
+                            }.onSuccess { status -> update { copy(wifi = status) } }
+                        }
+                    }
                 }
             }
         }
-        viewModelScope.launch {
-            repository.state.collect { state ->
-                if (!state.isCancellableOperation()) cancellationRequested = false
-            }
+    }
+
+    fun onHostStateChanged(host: DeviceLinkHostState) {
+        val ready = host.bluetoothPermissionGranted && host.bluetoothEnabled
+        update { copy(hostReady = ready) }
+        if (!ready) {
+            foreground = false
+            viewModelScope.launch { client.disconnect() }
+        } else if (foreground) {
+            ensureConnected()
         }
     }
 
-    fun onHostStateChanged(state: DeviceLinkHostState) {
-        latestHostState = state
-        updateHostAvailability()
-    }
-
-    fun onAppForegrounded(state: DeviceLinkHostState) {
-        latestHostState = state
-        appInForeground = true
-        updateHostAvailability()
+    fun onAppForegrounded(host: DeviceLinkHostState) {
+        foreground = true
+        onHostStateChanged(host)
+        if (host.bluetoothPermissionGranted && host.bluetoothEnabled) ensureConnected()
     }
 
     fun onAppBackgrounded() {
-        appInForeground = false
-        updateHostAvailability()
+        foreground = false
+        viewModelScope.launch { client.disconnect() }
     }
 
-    private fun updateHostAvailability() {
-        val ready = appInForeground && latestHostState.bluetoothPermissionGranted &&
-            latestHostState.bluetoothEnabled
-        val previous = hostAvailability.value
-        hostAvailability.value = HostAvailability(
-            ready = ready,
-            generation = if (ready && !previous.ready) previous.generation + 1L else previous.generation,
-        )
-        if (!ready) mutableRoute.value = DeviceLinkRoute.HOME
-        val repositoryState = repository.state.value
-        val pendingBleOperation = repository.initialization.value ==
-            RepositoryInitializationState.Ready && repository.operationBusy.value &&
-            repositoryState !is RepositoryState.Ready
-        val operationMayOwnBle = repositoryState.isCancellableOperation() || pendingBleOperation
-        if (!ready && previous.ready && operationMayOwnBle) {
-            repository.disconnectForHostLoss()
-        }
-    }
-
-    fun showScanner() {
-        val host = hostAvailability.value
-        val initialization = repository.initialization.value
-        val journal = repository.journal.value
-        val operationBusy = repository.operationBusy.value
-        val repositoryState = repository.state.value
-        if (!canShowScanner(host, initialization, journal, operationBusy, repositoryState)) return
-        mutableRoute.value = DeviceLinkRoute.SCANNER
-    }
-
-    fun backToHome() {
-        mutableRoute.value = DeviceLinkRoute.HOME
-    }
-
-    fun onQrDetected(qr: LinkQr) {
-        val wasScanning = mutableRoute.compareAndSet(DeviceLinkRoute.SCANNER, DeviceLinkRoute.HOME)
-        val canBind = wasScanning && canShowScanner(
-            host = hostAvailability.value,
-            initialization = repository.initialization.value,
-            journal = repository.journal.value,
-            operationBusy = repository.operationBusy.value,
-            repositoryState = repository.state.value,
-        )
-        if (canBind) {
-            cancellationRequested = false
-            repository.startBinding(qr)
-        } else {
-            qr.close()
-        }
-    }
-
-    /** Starts a QR-less public-discovery bootstrap on the first advertised
-     * public device. */
-    fun onBindFirstPublicDevice() {
-        val canBind = canShowScanner(
-            host = hostAvailability.value,
-            initialization = repository.initialization.value,
-            journal = repository.journal.value,
-            operationBusy = repository.operationBusy.value,
-            repositoryState = repository.state.value,
-        )
-        if (canBind) {
-            cancellationRequested = false
-            repository.bindFirstPublicDevice()
-        }
-    }
-
-    fun recover() {
-        val journal = repository.journal.value
-        if (repository.initialization.value == RepositoryInitializationState.Ready &&
-            !repository.operationBusy.value &&
-            (hostAvailability.value.ready || journal?.state == BindingJournalState.PREPARED)
-        ) {
-            lastAutomaticRecovery = journal?.let {
-                AutomaticRecoveryKey(it.updatedAtMillis, hostAvailability.value.generation)
-            }
-            repository.recover()
-        }
-    }
+    fun connect() = ensureConnected()
 
     fun refresh() {
-        if (hostAvailability.value.ready &&
-            repository.initialization.value == RepositoryInitializationState.Ready &&
-            !repository.operationBusy.value
-        ) {
-            repository.refreshSnapshot()
+        ensureConnected {
+            runCommand("GET_STATUS") { client.getStatus() }
         }
     }
 
-    fun cancelBinding() {
-        val repositoryState = repository.state.value
-        if (cancellationRequested || !repositoryState.isCancellableOperation()) return
-        cancellationRequested = true
-        repository.cancelBinding()
-    }
-
-    fun clearBinding(expectedUpdatedAtMillis: Long?) {
-        if (repository.operationBusy.value) return
-        lastAutomaticRecovery = null
-        val forceClearCorruptStorage = repository.initialization.value ==
-            RepositoryInitializationState.Failed ||
-            (repository.state.value as? RepositoryState.Failed)?.domain == LinkErrorDomain.STORAGE
-        repository.clearLocalBinding(
-            expectedUpdatedAtMillis = expectedUpdatedAtMillis.takeUnless {
-                forceClearCorruptStorage
-            },
-        )
-    }
-
-    fun retryInitialization() {
-        if (!repository.operationBusy.value &&
-            repository.initialization.value == RepositoryInitializationState.Failed
-        ) {
-            repository.initialize()
+    fun startScan(forceRefresh: Boolean = false) {
+        ensureConnected {
+            runCommand("START_SCAN") { client.startScan(forceRefresh) }
         }
     }
 
-    private fun canShowScanner(
-        host: HostAvailability,
-        initialization: RepositoryInitializationState,
-        journal: BindingJournal?,
-        operationBusy: Boolean,
-        repositoryState: RepositoryState,
-    ): Boolean {
-        if (!host.ready || initialization != RepositoryInitializationState.Ready || operationBusy ||
-            journal?.state?.let { it != BindingJournalState.NONE } == true
-        ) {
-            return false
-        }
-        return when (repositoryState) {
-            RepositoryState.Idle -> true
-            is RepositoryState.Failed -> repositoryState.domain != LinkErrorDomain.STORAGE
-            else -> false
+    fun connectWifi() {
+        ensureConnected { runCommand("CONNECT") { client.connectWifi() } }
+    }
+
+    fun disconnectWifi() {
+        ensureConnected { runCommand("DISCONNECT") { client.disconnectWifi() } }
+    }
+
+    fun forget() {
+        ensureConnected { runCommand("FORGET") { client.forget() } }
+    }
+
+    fun setAutoConnect(enabled: Boolean) {
+        ensureConnected { runCommand("SET_AUTO_CONNECT") { client.setAutoConnect(enabled) } }
+    }
+
+    fun setCredentials(
+        ssid: String,
+        password: String,
+        autoConnect: Boolean,
+        security: WifiSecurity = WifiSecurity.PERSONAL,
+    ) {
+        val ssidBytes = ssid.encodeToByteArray()
+        val passwordBytes = password.encodeToByteArray()
+        ensureConnected {
+            runCommand("SET_CREDENTIALS") {
+                try {
+                    client.setCredentials(ssidBytes, passwordBytes, security, autoConnect)
+                } finally {
+                    passwordBytes.fill(0)
+                }
+            }
         }
     }
 
-    private fun RepositoryState.isCancellableOperation(): Boolean = when (this) {
-        is RepositoryState.Connecting,
-        RepositoryState.Authenticating,
-        is RepositoryState.AwaitingConfirmation,
-        RepositoryState.Committing,
-        RepositoryState.Restoring,
-        -> true
-        else -> false
-    }
-
-    private fun automaticRecoveryKey(
-        host: HostAvailability,
-        initialization: RepositoryInitializationState,
-        journal: BindingJournal?,
-        state: RepositoryState,
-        operationBusy: Boolean,
-    ): AutomaticRecoveryKey? {
-        val recoverableState = state == RepositoryState.Idle ||
-            state is RepositoryState.Failed && state.domain in setOf(
-                LinkErrorDomain.TRANSPORT,
-                LinkErrorDomain.RECOVERY_PENDING,
-            )
-        if (!host.ready || initialization != RepositoryInitializationState.Ready || operationBusy ||
-            !recoverableState || journal == null || journal.state !in setOf(
-                BindingJournalState.PREPARED,
-                BindingJournalState.COMMIT_UNKNOWN,
-                BindingJournalState.COMMITTED,
-            )
-        ) {
-            return null
+    fun getScanPage(generation: Long, page: Int) {
+        ensureConnected {
+            viewModelScope.launch {
+                runCommand("GET_SCAN_PAGE") { client.getScanPage(generation, page) }
+            }
         }
-        return AutomaticRecoveryKey(journal.updatedAtMillis, host.generation)
     }
 
-    private fun currentAutomaticRecoveryKey(): AutomaticRecoveryKey? = automaticRecoveryKey(
-        host = hostAvailability.value,
-        initialization = repository.initialization.value,
-        journal = repository.journal.value,
-        state = repository.state.value,
-        operationBusy = repository.operationBusy.value,
-    )
+    fun acknowledgePasskey() {
+        if (pairing.state.value.phase == V3PairingPhase.VERIFYING_PASSKEY) {
+            pairing.authenticated()
+            update { copy(pairing = pairing.state.value) }
+        }
+    }
 
-    class Factory(
-        private val application: DeviceLinkApplication,
-    ) : ViewModelProvider.Factory {
+    fun clearError() = update { copy(error = null) }
+
+    override fun onCleared() {
+        client.close()
+        super.onCleared()
+    }
+
+    private fun ensureConnected(afterConnect: (suspend () -> Unit)? = null) {
+        if (!mutableState.value.hostReady) return
+        viewModelScope.launch {
+            try {
+                update { copy(busy = true, error = null) }
+                client.connect()
+                if (mutableState.value.info == null) {
+                    update { copy(info = client.getInfo()) }
+                }
+                update { copy(wifi = client.getStatus()) }
+                afterConnect?.invoke()
+            } catch (error: Throwable) {
+                update { copy(error = error.message ?: "Device Link connection failed") }
+            } finally {
+                update { copy(busy = false) }
+            }
+        }
+    }
+
+    private fun runCommand(name: String, block: suspend () -> Any?) {
+        val generation = ++commandGeneration
+        viewModelScope.launch {
+            try {
+                update { copy(busy = true, error = null, lastCommand = name) }
+                val result = block()
+                if (result is V3WifiStatus) update { copy(wifi = result) }
+            } catch (error: V3RemoteException) {
+                update { copy(error = "$name: ${error.status}") }
+            } catch (error: Throwable) {
+                update { copy(error = "$name: ${error.message ?: "failed"}") }
+            } finally {
+                if (generation == commandGeneration) update { copy(busy = false) }
+            }
+        }
+    }
+
+    private fun update(transform: DeviceLinkUiState.() -> DeviceLinkUiState) {
+        mutableState.value = mutableState.value.transform()
+    }
+
+    class Factory(private val application: DeviceLinkApplication) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             require(modelClass.isAssignableFrom(DeviceLinkViewModel::class.java))
-            return DeviceLinkViewModel(
-                repository = application.deviceLinkRepository,
-            ) as T
+            return DeviceLinkViewModel(application.deviceLinkClient) as T
         }
     }
 }

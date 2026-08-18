@@ -50,16 +50,16 @@ class DeviceLinkViewModel(
                 when (event) {
                     V3TransportEvent.Connected -> {
                         pairing.authenticated()
-                        update { copy(connected = true, pairing = pairing.state.value) }
+                        update { copy(connected = true, pairing = this@DeviceLinkViewModel.pairing.state.value) }
                     }
                     V3TransportEvent.Disconnected -> {
                         pairing.reset()
-                        update { copy(connected = false, pairing = pairing.state.value) }
+                        update { copy(connected = false, pairing = this@DeviceLinkViewModel.pairing.state.value) }
                     }
                     is V3TransportEvent.PairingRequired -> {
                         if (event.passkey != null) pairing.passkeyShown(event.passkey)
                         else pairing.systemPairingStarted()
-                        update { copy(pairing = pairing.state.value) }
+                        update { copy(pairing = this@DeviceLinkViewModel.pairing.state.value) }
                     }
                     is V3TransportEvent.PacketReceived -> {
                         if (event.packet.event) {
@@ -155,7 +155,7 @@ class DeviceLinkViewModel(
     fun acknowledgePasskey() {
         if (pairing.state.value.phase == V3PairingPhase.VERIFYING_PASSKEY) {
             pairing.authenticated()
-            update { copy(pairing = pairing.state.value) }
+            update { copy(pairing = this@DeviceLinkViewModel.pairing.state.value) }
         }
     }
 
@@ -172,10 +172,14 @@ class DeviceLinkViewModel(
             try {
                 update { copy(busy = true, error = null) }
                 client.connect()
-                if (mutableState.value.info == null) {
-                    update { copy(info = client.getInfo()) }
+                val info = if (mutableState.value.info == null) client.getInfo() else null
+                val wifi = client.getStatus()
+                update {
+                    copy(
+                        info = info ?: this.info,
+                        wifi = wifi,
+                    )
                 }
-                update { copy(wifi = client.getStatus()) }
                 afterConnect?.invoke()
             } catch (error: Throwable) {
                 update { copy(error = error.message ?: "Device Link connection failed") }

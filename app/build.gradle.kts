@@ -211,13 +211,17 @@ android {
         compose = true
     }
     sourceSets {
-    getByName("main").java.setSrcDirs(listOf("${projectDir}/src/main/java"))
-    getByName("test").java.setSrcDirs(
-        listOf("${projectDir}/src/test/java/com/microtech/link/v3"),
-    )
-    getByName("test").resources.apply {
-        srcDir("${rootDir}/contracts/device_link/vectors")
-    }
+        getByName("main").java.directories.apply {
+            clear()
+            add("${projectDir}/src/main/java")
+        }
+        getByName("test").java.directories.apply {
+            clear()
+            add("${projectDir}/src/test/java/com/microtech/link/v3")
+        }
+        getByName("test").resources.directories.add(
+            "${rootDir}/contracts/device_link/vectors",
+        )
     }
 }
 

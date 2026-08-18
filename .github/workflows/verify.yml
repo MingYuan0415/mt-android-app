@@ -23,4 +23,4 @@ jobs:
         uses: android-actions/setup-android@v3
 
       - name: Unit tests and contract pin
-        run: ./gradlew --no-daemon testDebugUnitTest verifyContractPin
+        run: ./gradlew --no-daemon testDebugUnitTest lintDebug verifyContractPin

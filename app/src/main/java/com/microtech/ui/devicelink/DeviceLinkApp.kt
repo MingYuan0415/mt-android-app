@@ -25,9 +25,10 @@ fun DeviceLinkApp(
         onConnectWifi = viewModel::connectWifi,
         onDisconnectWifi = viewModel::disconnectWifi,
         onForget = viewModel::forget,
-        onSetAutoConnect = viewModel::setAutoConnect,
-        onSetCredentials = { ssid, password, autoConnect ->
-            viewModel.setCredentials(ssid, password, autoConnect)
+        onGetOperation = viewModel::getOperation,
+        onAckOperation = viewModel::ackOperation,
+        onSetCredentials = { ssid, password, security ->
+            viewModel.setCredentials(ssid, password, security)
         },
         onAcknowledgePasskey = viewModel::acknowledgePasskey,
         onClearError = viewModel::clearError,

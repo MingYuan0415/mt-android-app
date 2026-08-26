@@ -108,8 +108,8 @@ abstract class VerifyContractPin @Inject constructor(
         val expectedLock = linkedMapOf(
             "lock_format" to "1",
             "contract_commit" to gitlink,
-            "profile" to "device-link/v3",
-            "schema_format" to "compact-binary/1",
+            "profile" to "device-link/v1",
+            "schema_format" to "fixed-binary/1",
             "schema_digest" to expectedDigest,
         )
         check(lockValues == expectedLock) {
@@ -158,12 +158,12 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-val expectedContractCommit = "d22a35e07db23eb1b46f6429119756c6ba74c0b2"
-val expectedContractDigest = "144a477cebadaae09e4eb20346a64d34d27fbe31f72c38503e2f3c47e1b0120e"
+val expectedContractCommit = "ec245e4e1bbf85ef73b003132679227d6ef4591b"
+val expectedContractDigest = "2b6a39f2dc2bc9f846ee4ab79dc4fc0f15c0208c43dcfc08117ef1372e4bdda8"
 
 val verifyContractPin = tasks.register<VerifyContractPin>("verifyContractPin") {
     group = "verification"
-    description = "Verifies the Device Link v3 gitlink, checkout, lock, documented commit, and App build constant agree."
+    description = "Verifies the Device Link v1 gitlink, checkout, lock, documented commit, and App build constant agree."
     expectedCommit.set(expectedContractCommit)
     expectedDigest.set(expectedContractDigest)
     repositoryDirectory.set(rootProject.layout.projectDirectory)
@@ -217,7 +217,7 @@ android {
         }
         getByName("test").java.directories.apply {
             clear()
-            add("${projectDir}/src/test/java/com/microtech/link/v3")
+            add("${projectDir}/src/test/java/com/microtech/link/v1")
         }
         getByName("test").resources.directories.add(
             "${rootDir}/contracts/device_link/vectors",

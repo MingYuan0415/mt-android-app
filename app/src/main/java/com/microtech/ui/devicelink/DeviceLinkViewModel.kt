@@ -4,15 +4,18 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.microtech.DeviceLinkApplication
-import com.microtech.link.v3.V3DeviceLinkClient
-import com.microtech.link.v3.V3Info
-import com.microtech.link.v3.V3PairingPhase
-import com.microtech.link.v3.V3PairingState
-import com.microtech.link.v3.V3PairingStateMachine
-import com.microtech.link.v3.V3RemoteException
-import com.microtech.link.v3.V3TransportEvent
-import com.microtech.link.v3.V3WifiStatus
-import com.microtech.link.v3.WifiSecurity
+import com.microtech.link.v1.OperationCompleteResult
+import com.microtech.link.v1.ScanCompleteResult
+import com.microtech.link.v1.V1DeviceLinkClient
+import com.microtech.link.v1.V1Info
+import com.microtech.link.v1.V1OperationRecord
+import com.microtech.link.v1.V1PairingPhase
+import com.microtech.link.v1.V1PairingState
+import com.microtech.link.v1.V1PairingStateMachine
+import com.microtech.link.v1.V1RemoteException
+import com.microtech.link.v1.V1TransportEvent
+import com.microtech.link.v1.V1WifiStatus
+import com.microtech.link.v1.WifiSecurity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,19 +33,23 @@ data class DeviceLinkUiState(
     val hostReady: Boolean = false,
     val connected: Boolean = false,
     val busy: Boolean = false,
-    val info: V3Info? = null,
-    val wifi: V3WifiStatus? = null,
-    val pairing: V3PairingState = V3PairingState(),
+    val info: V1Info? = null,
+    val wifi: V1WifiStatus? = null,
+    val operation: V1OperationRecord? = null,
+    val pendingOperationId: Long? = null,
+    val lastScan: ScanCompleteResult? = null,
+    val lastOperation: OperationCompleteResult? = null,
+    val pairing: V1PairingState = V1PairingState(),
     val error: String? = null,
     val lastCommand: String? = null,
 )
 
 class DeviceLinkViewModel(
-    private val client: V3DeviceLinkClient,
+    private val client: V1DeviceLinkClient,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(DeviceLinkUiState())
     val state: StateFlow<DeviceLinkUiState> = mutableState.asStateFlow()
-    private val pairing = V3PairingStateMachine()
+    private val pairing = V1PairingStateMachine()
     private var foreground = false
     private var commandGeneration = 0L
     private var connectionJob: Job? = null
@@ -51,24 +58,58 @@ class DeviceLinkViewModel(
         viewModelScope.launch {
             client.events.collect { event ->
                 when (event) {
-                    V3TransportEvent.Connected -> {
+                    V1TransportEvent.Connected -> {
                         pairing.authenticated()
                         update { copy(connected = true, pairing = this@DeviceLinkViewModel.pairing.state.value) }
                     }
-                    V3TransportEvent.Disconnected -> {
+                    V1TransportEvent.Disconnected -> {
                         pairing.reset()
                         update { copy(connected = false, pairing = this@DeviceLinkViewModel.pairing.state.value) }
                     }
-                    is V3TransportEvent.PairingRequired -> {
+                    is V1TransportEvent.PairingRequired -> {
                         if (event.passkey != null) pairing.passkeyShown(event.passkey)
                         else pairing.systemPairingStarted()
                         update { copy(pairing = this@DeviceLinkViewModel.pairing.state.value) }
                     }
-                    is V3TransportEvent.PacketReceived -> {
-                        if (event.packet.event) {
+                    is V1TransportEvent.PacketReceived -> {
+                        val packet = event.packet
+                        if (packet.event) {
                             runCatching {
-                                com.microtech.link.v3.V3Codec.decodeWifiStatus(event.packet)
-                            }.onSuccess { status -> update { copy(wifi = status) } }
+                                when (packet.requestId) {
+                                    com.microtech.link.v1.V1Contract.WIFI_STATUS ->
+                                        com.microtech.link.v1.V1Codec.decodeWifiStatus(packet)
+                                    com.microtech.link.v1.V1Contract.SCAN_COMPLETE ->
+                                        com.microtech.link.v1.V1Codec.decodeScanComplete(packet)
+                                    com.microtech.link.v1.V1Contract.OPERATION_COMPLETE ->
+                                        com.microtech.link.v1.V1Codec.decodeOperationComplete(packet)
+                                    else -> null
+                                }
+                            }.onSuccess { result ->
+                                when (result) {
+                                    is V1WifiStatus -> update { copy(wifi = result) }
+                                    is ScanCompleteResult -> {
+                                        update {
+                                            copy(
+                                                lastScan = result,
+                                                pendingOperationId = pendingOperationId?.takeUnless {
+                                                    it == result.operationId
+                                                },
+                                            )
+                                        }
+                                    }
+                                    is OperationCompleteResult -> {
+                                        update {
+                                            copy(
+                                                lastOperation = result,
+                                                pendingOperationId = pendingOperationId?.takeUnless {
+                                                    it == result.operationId
+                                                },
+                                            )
+                                        }
+                                    }
+                                    null -> Unit
+                                }
+                            }
                         }
                     }
                 }
@@ -107,8 +148,8 @@ class DeviceLinkViewModel(
         runCommand("GET_STATUS") { client.getStatus() }
     }
 
-    fun startScan(forceRefresh: Boolean = false) {
-        runCommand("START_SCAN") { client.startScan(forceRefresh) }
+    fun startScan() {
+        runCommand("SCAN") { client.scan() }
     }
 
     fun connectWifi() {
@@ -123,16 +164,7 @@ class DeviceLinkViewModel(
         runCommand("FORGET") { client.forget() }
     }
 
-    fun setAutoConnect(enabled: Boolean) {
-        runCommand("SET_AUTO_CONNECT") { client.setAutoConnect(enabled) }
-    }
-
-    fun setCredentials(
-        ssid: String,
-        password: String,
-        autoConnect: Boolean,
-        security: WifiSecurity = WifiSecurity.PERSONAL,
-    ) {
+    fun setCredentials(ssid: String, password: String, security: WifiSecurity) {
         val ssidBytes = ssid.encodeToByteArray()
         val passwordBytes = password.encodeToByteArray()
         runCommand(
@@ -142,16 +174,20 @@ class DeviceLinkViewModel(
                 passwordBytes.fill(0)
             },
         ) {
-            client.setCredentials(ssidBytes, passwordBytes, security, autoConnect)
+            client.setCredentials(ssidBytes, passwordBytes, security)
         }
     }
 
-    fun getScanPage(generation: Long, page: Int) {
-        runCommand("GET_SCAN_PAGE") { client.getScanPage(generation, page) }
+    fun getOperation() {
+        runCommand("GET_OPERATION") { client.getOperation() }
+    }
+
+    fun ackOperation(operationId: Long) {
+        runCommand("ACK_OPERATION") { client.ackOperation(operationId) }
     }
 
     fun acknowledgePasskey() {
-        if (pairing.state.value.phase == V3PairingPhase.VERIFYING_PASSKEY) {
+        if (pairing.state.value.phase == V1PairingPhase.VERIFYING_PASSKEY) {
             pairing.authenticated()
             update { copy(pairing = this@DeviceLinkViewModel.pairing.state.value) }
         }
@@ -199,10 +235,16 @@ class DeviceLinkViewModel(
                 update { copy(busy = true, error = null, lastCommand = name) }
                 ensureTransportReady()
                 val result = block()
-                if (result is V3WifiStatus) update { copy(wifi = result) }
+                when (result) {
+                    is V1WifiStatus -> update { copy(wifi = result) }
+                    is V1OperationRecord? -> update { copy(operation = result) }
+                    is Long -> update { copy(pendingOperationId = result) }
+                    is Boolean -> if (result) update { copy(operation = null) }
+                    else -> Unit
+                }
             } catch (error: CancellationException) {
                 throw error
-            } catch (error: V3RemoteException) {
+            } catch (error: V1RemoteException) {
                 update { copy(error = "$name: ${error.status}") }
             } catch (error: Throwable) {
                 update { copy(error = "$name: ${error.message ?: "failed"}") }
@@ -218,6 +260,9 @@ class DeviceLinkViewModel(
         if (mutableState.value.info == null) {
             val info = client.getInfo()
             update { copy(info = info) }
+        }
+        client.recover()?.let { record ->
+            update { copy(operation = record) }
         }
     }
 

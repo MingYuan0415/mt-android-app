@@ -1,4 +1,4 @@
-package com.microtech.link.v3
+package com.microtech.link.v1
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
@@ -6,7 +6,6 @@ import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
-import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
@@ -21,7 +20,6 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -30,28 +28,30 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 
-class V3BleException(message: String, cause: Throwable? = null) : Exception(message, cause)
+class V1BleException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 /**
- * Minimal Android GATT adapter for Device Link v3. It deliberately exposes
- * complete value writes/notifications and has no frame reassembly or crypto.
- * Android's system pairing UI owns the passkey exchange; the state machine in
- * V3PairingStateMachine keeps that UI state independent of the wire client.
+ * Minimal Android GATT adapter for Device Link v1. It deliberately exposes
+ * complete value writes/indications and has no frame reassembly or crypto.
+ * Android's system pairing UI owns the Numeric Comparison exchange; the state
+ * machine in V1PairingStateMachine keeps that UI state independent of the
+ * wire client. `server_tx` is an indicate characteristic, so the CCCD is
+ * enabled with the indication value.
  */
-class V3BleTransport(
+class V1BleTransport(
     context: Context,
     private val targetAddress: String? = null,
     private val connectTimeoutMillis: Long = 20_000L,
     private val commandTimeoutMillis: Long = 12_000L,
-) : V3Transport {
+) : V1Transport {
     private val appContext = context.applicationContext
     private val bluetoothManager = appContext.getSystemService(BluetoothManager::class.java)
-        ?: throw V3BleException("Bluetooth manager is unavailable")
+        ?: throw V1BleException("Bluetooth manager is unavailable")
     private val adapter = bluetoothManager.adapter
-        ?: throw V3BleException("Bluetooth adapter is unavailable")
+        ?: throw V1BleException("Bluetooth adapter is unavailable")
     private val operationMutex = Mutex()
-    private val mutableEvents = MutableSharedFlow<V3TransportEvent>(extraBufferCapacity = 32)
-    override val events: Flow<V3TransportEvent> = mutableEvents.asSharedFlow()
+    private val mutableEvents = MutableSharedFlow<V1TransportEvent>(extraBufferCapacity = 32)
+    override val events: Flow<V1TransportEvent> = mutableEvents.asSharedFlow()
 
     private val closed = AtomicBoolean(false)
     private var gatt: BluetoothGatt? = null
@@ -64,17 +64,17 @@ class V3BleTransport(
     private var scanCallback: ScanCallback? = null
 
     override suspend fun connect() = operationMutex.withLock {
-        check(!closed.get()) { "v3 BLE transport is closed" }
+        check(!closed.get()) { "v1 BLE transport is closed" }
         if (gatt != null && ready == null) return@withLock
         if (gatt != null && ready?.isCompleted == true) return@withLock
 
         val device = targetAddress?.let {
             runCatching { adapter.getRemoteDevice(it) }
-                .getOrElse { throw V3BleException("invalid BLE address", it) }
+                .getOrElse { throw V1BleException("invalid BLE address", it) }
         } ?: scanForDevice()
         val connected = CompletableDeferred<Unit>()
         ready = connected
-        mutableEvents.tryEmit(V3TransportEvent.PairingRequired(null))
+        mutableEvents.tryEmit(V1TransportEvent.PairingRequired(null))
         @SuppressLint("MissingPermission")
         val created = device.connectGatt(
             appContext,
@@ -82,26 +82,26 @@ class V3BleTransport(
             callback,
             BluetoothDevice.TRANSPORT_LE,
         )
-        gatt = created ?: throw V3BleException("connectGatt returned null")
+        gatt = created ?: throw V1BleException("connectGatt returned null")
         try {
             withTimeout(connectTimeoutMillis) { connected.await() }
-            mutableEvents.tryEmit(V3TransportEvent.Connected)
+            mutableEvents.tryEmit(V1TransportEvent.Connected)
         } catch (error: Throwable) {
             closeGatt()
-            throw if (error is CancellationException) error else V3BleException(
-                "v3 BLE connection failed",
+            throw if (error is CancellationException) error else V1BleException(
+                "v1 BLE connection failed",
                 error,
             )
         }
     }
 
     override suspend fun exchange(request: ByteArray): ByteArray = operationMutex.withLock {
-        require(request.size in V3Contract.REQUEST_HEADER_BYTES..V3Contract.MAX_VALUE_BYTES) {
-            "request length outside v3 value budget"
+        require(request.size in V1Contract.REQUEST_HEADER_BYTES..V1Contract.MAX_ATT_VALUE_BYTES) {
+            "request length outside v1 value budget"
         }
-        val activeGatt = gatt ?: throw V3BleException("v3 BLE is not connected")
+        val activeGatt = gatt ?: throw V1BleException("v1 BLE is not connected")
         val characteristic = commandCharacteristic
-            ?: throw V3BleException("v3 command characteristic is unavailable")
+            ?: throw V1BleException("v1 command characteristic is unavailable")
         val response = CompletableDeferred<ByteArray>()
         val write = CompletableDeferred<Unit>()
         pendingResponse = response
@@ -109,15 +109,15 @@ class V3BleTransport(
         try {
             @SuppressLint("MissingPermission")
             val accepted = activeGatt.setCharacteristicValueAndWrite(characteristic, request)
-            if (!accepted) throw V3BleException("command write was rejected by Android")
+            if (!accepted) throw V1BleException("command write was rejected by Android")
             withTimeout(commandTimeoutMillis) {
                 write.await()
                 response.await()
             }
         } catch (error: Throwable) {
             if (!response.isCompleted) response.completeExceptionally(error)
-            throw if (error is CancellationException) error else V3BleException(
-                "v3 BLE command exchange failed",
+            throw if (error is CancellationException) error else V1BleException(
+                "v1 BLE command exchange failed",
                 error,
             )
         } finally {
@@ -141,7 +141,7 @@ class V3BleTransport(
         suspendCancellableCoroutine { continuation ->
             val scanner = adapter.bluetoothLeScanner
                 ?: run {
-                    continuation.resumeWithException(V3BleException("BLE scanner unavailable"))
+                    continuation.resumeWithException(V1BleException("BLE scanner unavailable"))
                     return@suspendCancellableCoroutine
                 }
             val callback = object : ScanCallback() {
@@ -158,12 +158,12 @@ class V3BleTransport(
                 override fun onScanFailed(errorCode: Int) {
                     stopScan(scanner, this)
                     if (continuation.isActive) continuation.resumeWithException(
-                        V3BleException("BLE scan failed: $errorCode"),
+                        V1BleException("BLE scan failed: $errorCode"),
                     )
                 }
             }
-            this@V3BleTransport.scanner = scanner
-            this@V3BleTransport.scanCallback = callback
+            this@V1BleTransport.scanner = scanner
+            this@V1BleTransport.scanCallback = callback
             val settings = ScanSettings.Builder()
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .build()
@@ -209,73 +209,73 @@ class V3BleTransport(
             runCatching { current.disconnect() }
             runCatching { current.close() }
         }
-        mutableEvents.tryEmit(V3TransportEvent.Disconnected)
+        mutableEvents.tryEmit(V1TransportEvent.Disconnected)
     }
 
     private val callback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (this@V3BleTransport.gatt !== gatt) return
+            if (this@V1BleTransport.gatt !== gatt) return
             if (status != BluetoothGatt.GATT_SUCCESS ||
                 newState != android.bluetooth.BluetoothProfile.STATE_CONNECTED
             ) {
-                val error = V3BleException("BLE connection state status=$status state=$newState")
+                val error = V1BleException("BLE connection state status=$status state=$newState")
                 ready?.completeExceptionally(error)
                 pendingResponse?.completeExceptionally(error)
                 closeGatt()
                 return
             }
             if (!gatt.discoverServices()) {
-                ready?.completeExceptionally(V3BleException("service discovery was rejected"))
+                ready?.completeExceptionally(V1BleException("service discovery was rejected"))
             }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (this@V3BleTransport.gatt !== gatt) return
+            if (this@V1BleTransport.gatt !== gatt) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                ready?.completeExceptionally(V3BleException("service discovery failed: $status"))
+                ready?.completeExceptionally(V1BleException("service discovery failed: $status"))
                 return
             }
             val service = gatt.getService(SERVICE_UUID)
             val command = service?.getCharacteristic(COMMAND_RX_UUID)
-            val event = service?.getCharacteristic(EVENT_TX_UUID)
+            val event = service?.getCharacteristic(SERVER_TX_UUID)
             val requiredCommand = BluetoothGattCharacteristic.PROPERTY_WRITE
-            val requiredEvent = BluetoothGattCharacteristic.PROPERTY_NOTIFY
+            val requiredEvent = BluetoothGattCharacteristic.PROPERTY_INDICATE
             if (service == null || command == null || event == null ||
-                command.properties and requiredCommand == 0 ||
-                event.properties and requiredEvent == 0
+                (command.properties and requiredCommand) == 0 ||
+                (event.properties and requiredEvent) == 0
             ) {
-                ready?.completeExceptionally(V3BleException("v3 GATT profile is incomplete"))
+                ready?.completeExceptionally(V1BleException("v1 GATT profile is incomplete"))
                 return
             }
             commandCharacteristic = command
             eventCharacteristic = event
             @SuppressLint("MissingPermission")
-            if (!gatt.requestMtu(V3Contract.MIN_ATT_MTU)) {
-                ready?.completeExceptionally(V3BleException("MTU request was rejected"))
+            if (!gatt.requestMtu(V1Contract.REQUIRED_ATT_MTU)) {
+                ready?.completeExceptionally(V1BleException("MTU request was rejected"))
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            if (this@V3BleTransport.gatt !== gatt) return
+            if (this@V1BleTransport.gatt !== gatt) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                ready?.completeExceptionally(V3BleException("MTU negotiation failed: $status"))
+                ready?.completeExceptionally(V1BleException("MTU negotiation failed: $status"))
                 return
             }
             try {
-                requireV3Mtu(mtu)
+                requireV1Mtu(mtu, V1Contract.GET_STATUS)
                 val event = eventCharacteristic
-                    ?: throw V3BleException("event characteristic is unavailable")
+                    ?: throw V1BleException("event characteristic is unavailable")
                 @SuppressLint("MissingPermission")
                 if (!gatt.setCharacteristicNotification(event, true)) {
-                    throw V3BleException("notification registration was rejected")
+                    throw V1BleException("indication registration was rejected")
                 }
                 val cccd = event.getDescriptor(CCCD_UUID)
-                    ?: throw V3BleException("event CCCD is unavailable")
-                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    ?: throw V1BleException("event CCCD is unavailable")
+                cccd.value = BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
                 @SuppressLint("MissingPermission")
                 if (!gatt.writeDescriptor(cccd)) {
-                    throw V3BleException("CCCD write was rejected")
+                    throw V1BleException("CCCD write was rejected")
                 }
             } catch (error: Throwable) {
                 ready?.completeExceptionally(error)
@@ -287,9 +287,9 @@ class V3BleTransport(
             descriptor: BluetoothGattDescriptor,
             status: Int,
         ) {
-            if (this@V3BleTransport.gatt !== gatt || descriptor.uuid != CCCD_UUID) return
+            if (this@V1BleTransport.gatt !== gatt || descriptor.uuid != CCCD_UUID) return
             if (status == BluetoothGatt.GATT_SUCCESS) ready?.complete(Unit)
-            else ready?.completeExceptionally(V3BleException("CCCD write failed: $status"))
+            else ready?.completeExceptionally(V1BleException("CCCD write failed: $status"))
         }
 
         override fun onCharacteristicWrite(
@@ -297,9 +297,9 @@ class V3BleTransport(
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            if (this@V3BleTransport.gatt !== gatt || characteristic !== commandCharacteristic) return
+            if (this@V1BleTransport.gatt !== gatt || characteristic !== commandCharacteristic) return
             if (status == BluetoothGatt.GATT_SUCCESS) pendingWrite?.complete(Unit)
-            else pendingWrite?.completeExceptionally(V3BleException("command write failed: $status"))
+            else pendingWrite?.completeExceptionally(V1BleException("command write failed: $status"))
         }
 
         @Suppress("DEPRECATION")
@@ -324,14 +324,14 @@ class V3BleTransport(
         characteristic: BluetoothGattCharacteristic,
         value: ByteArray,
     ) {
-        if (this@V3BleTransport.gatt !== gatt || characteristic !== eventCharacteristic) return
+        if (this@V1BleTransport.gatt !== gatt || characteristic !== eventCharacteristic) return
         val packet = try {
-            V3Codec.decodeResponse(value)
+            V1Codec.decodeResponse(value)
         } catch (error: Throwable) {
             pendingResponse?.completeExceptionally(error)
             return
         }
-        mutableEvents.tryEmit(V3TransportEvent.PacketReceived(packet))
+        mutableEvents.tryEmit(V1TransportEvent.PacketReceived(packet))
         if (packet.event) return
         pendingResponse?.complete(value.copyOf())
     }
@@ -347,9 +347,9 @@ class V3BleTransport(
     }
 
     private companion object {
-        val SERVICE_UUID: UUID = UUID.fromString(V3Contract.SERVICE_UUID)
-        val COMMAND_RX_UUID: UUID = UUID.fromString(V3Contract.COMMAND_RX_UUID)
-        val EVENT_TX_UUID: UUID = UUID.fromString(V3Contract.EVENT_TX_UUID)
+        val SERVICE_UUID: UUID = UUID.fromString(V1Contract.SERVICE_UUID)
+        val COMMAND_RX_UUID: UUID = UUID.fromString(V1Contract.COMMAND_RX_UUID)
+        val SERVER_TX_UUID: UUID = UUID.fromString(V1Contract.SERVER_TX_UUID)
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     }
 }

@@ -993,17 +993,25 @@ class V1DeviceLinkClient(
      * Does not ACK; the caller must persist a terminal record first.
      */
     suspend fun syncAfterConnect(): V1SyncResult {
-        val info = getInfo()
-        if (transport.attMtu < V1Contract.REQUIRED_ATT_MTU) {
-            return V1SyncResult.MtuTooSmall(info, transport.attMtu)
+        return try {
+            val info = getInfo()
+            if (transport.attMtu < V1Contract.REQUIRED_ATT_MTU) {
+                V1SyncResult.MtuTooSmall(info, transport.attMtu)
+            } else {
+                V1SyncResult.Ready(
+                    V1ReconnectSnapshot(
+                        info = info,
+                        operation = getOperation(),
+                        wifi = getStatus(),
+                    ),
+                )
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            retireConnection()
+            throw error
         }
-        return V1SyncResult.Ready(
-            V1ReconnectSnapshot(
-                info = info,
-                operation = getOperation(),
-                wifi = getStatus(),
-            ),
-        )
     }
 
     /** ACKs a retained terminal record. ACTIVE and missing records are left untouched. */
@@ -1024,6 +1032,8 @@ class V1DeviceLinkClient(
         activeConnection = null
         try {
             transport.disconnect()
+        } catch (error: CancellationException) {
+            throw error
         } catch (_: Throwable) {
             // A disconnect is best effort; the next command creates a fresh link.
         }
@@ -1078,6 +1088,11 @@ class V1DeviceLinkClient(
                 retireConnection()
                 throw error
             }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            retireConnection()
+            throw error
         } finally {
             request.fill(0)
         }
@@ -1085,8 +1100,11 @@ class V1DeviceLinkClient(
 
     private suspend fun retireConnection() {
         connected.set(false)
+        activeConnection = null
         try {
             transport.disconnect()
+        } catch (error: CancellationException) {
+            throw error
         } catch (_: Throwable) {
             // The failed link is already unusable; the next call will retry connect.
         }

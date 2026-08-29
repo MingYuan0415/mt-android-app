@@ -26,6 +26,7 @@ import com.microtech.link.v1.V1WifiStatus
 import com.microtech.link.v1.WifiSecurity
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -87,9 +88,11 @@ class DeviceLinkViewModel(
     val state: StateFlow<DeviceLinkUiState> = mutableState.asStateFlow()
     private val pairing = V1PairingStateMachine()
     private val connectionMutex = Mutex()
+    private val sessionWorkMutex = Mutex()
     private val sessionJobs = LinkedHashSet<Job>()
     private val deviceStates = mutableMapOf<String, DeviceProcessState>()
     private val reconcilingOperations = mutableSetOf<TerminalKey>()
+    private val reconciliationWaiters = mutableMapOf<TerminalKey, CompletableDeferred<Unit>>()
     private val terminalObservations = mutableMapOf<TerminalKey, Long>()
     private val retiredConnections = mutableSetOf<V1ConnectionIdentity>()
     private var connectionJob: Job? = null
@@ -339,13 +342,15 @@ class DeviceLinkViewModel(
         connectionJob = launchSession {
             beginWork()
             try {
-                teardownJob?.join()
-                val address = if (!forceDiscovery && sessionSynced) {
-                    mutableState.value.selectedDeviceAddress
-                } else {
-                    discoverTarget()
+                sessionWorkMutex.withLock {
+                    teardownJob?.join()
+                    val address = if (!forceDiscovery && sessionSynced) {
+                        mutableState.value.selectedDeviceAddress
+                    } else {
+                        discoverTarget()
+                    }
+                    if (address != null) connectAndSynchronize(address)
                 }
-                if (address != null) connectAndSynchronize(address)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
@@ -381,8 +386,10 @@ class DeviceLinkViewModel(
         connectionJob = launchSession {
             beginWork()
             try {
-                teardownJob?.join()
-                connectAndSynchronize(address)
+                sessionWorkMutex.withLock {
+                    teardownJob?.join()
+                    connectAndSynchronize(address)
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
@@ -404,26 +411,57 @@ class DeviceLinkViewModel(
         val identity = client.connect(address)
         retiredConnections -= identity
         activeConnection = identity
-        when (val result = client.syncAfterConnect()) {
-            is V1SyncResult.MtuTooSmall -> {
-                sessionSynced = false
-                update {
-                    copy(
-                        info = result.info,
-                        wifi = null,
-                        operation = null,
-                        error = "Device negotiated ATT MTU ${result.negotiatedMtu}; v1 requires 498",
-                    )
+        try {
+            when (val result = client.syncAfterConnect()) {
+                is V1SyncResult.MtuTooSmall -> {
+                    retiredConnections += identity
+                    sessionSynced = false
+                    update {
+                        copy(
+                            connected = false,
+                            info = result.info,
+                            wifi = null,
+                            operation = null,
+                            error = "Device negotiated ATT MTU ${result.negotiatedMtu}; v1 requires 498",
+                        )
+                    }
+                    activeConnection = null
+                    client.disconnect()
                 }
-                activeConnection = null
-                client.disconnect()
+                is V1SyncResult.Ready -> {
+                    applyReconnectSnapshot(identity, result)
+                    sessionSynced = true
+                    preferredDeviceStore.address = address
+                    update { copy(connected = true, error = error?.takeIf { it.startsWith("Terminal ") }) }
+                }
             }
-            is V1SyncResult.Ready -> {
-                applyReconnectSnapshot(identity, result)
-                sessionSynced = true
-                preferredDeviceStore.address = address
-                update { copy(connected = true, error = error?.takeIf { it.startsWith("Terminal ") }) }
-            }
+        } catch (cancelled: CancellationException) {
+            clearFailedConnection(identity)
+            throw cancelled
+        } catch (failure: Throwable) {
+            clearFailedConnection(identity)
+            throw failure
+        }
+    }
+
+    private suspend fun clearFailedConnection(identity: V1ConnectionIdentity) {
+        retiredConnections += identity
+        if (activeConnection == identity) activeConnection = null
+        sessionSynced = false
+        update {
+            copy(
+                connected = false,
+                info = null,
+                wifi = null,
+                operation = null,
+            )
+        }
+        try {
+            client.disconnect()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            // Client failure already retired the link; cleanup is best effort.
         }
     }
 
@@ -470,18 +508,23 @@ class DeviceLinkViewModel(
             beginWork(name)
             try {
                 teardownJob?.join()
-                val outcome = connectionMutex.withLock {
+                val selectedAddress = mutableState.value.selectedDeviceAddress
+                    ?: throw IllegalStateException("Select a Device Link v1 device")
+                awaitPendingReconciliations(selectedAddress)
+                val outcome = sessionWorkMutex.withLock {
                     val address = mutableState.value.selectedDeviceAddress
                         ?: throw IllegalStateException("Select a Device Link v1 device")
-                    if (!sessionSynced) connectAndSynchronizeWithoutLock(address)
-                    val identity = activeConnection
-                        ?: throw IllegalStateException("Device Link connection is not ready")
-                    val token = ++nextCommandToken
-                    activeCommandToken = token
-                    try {
-                        CommandOutcome(identity, token, block())
-                    } finally {
-                        activeCommandToken = null
+                    connectionMutex.withLock {
+                        if (!sessionSynced) connectAndSynchronizeWithoutLock(address)
+                        val identity = activeConnection
+                            ?: throw IllegalStateException("Device Link connection is not ready")
+                        val token = ++nextCommandToken
+                        activeCommandToken = token
+                        try {
+                            CommandOutcome(identity, token, block())
+                        } finally {
+                            activeCommandToken = null
+                        }
                     }
                 }
                 reduceCommandResult(name, operationId, outcome)
@@ -580,14 +623,19 @@ class DeviceLinkViewModel(
     private fun reconcileTerminal(connection: V1ConnectionIdentity, operationId: Long) {
         val key = TerminalKey(connection, operationId)
         if (!foreground || !mutableState.value.hostReady || !reconcilingOperations.add(key)) return
+        val completion = CompletableDeferred<Unit>()
+        reconciliationWaiters[key] = completion
         launchSession {
+            beginWork("GET_STATUS")
             try {
-                connectionMutex.withLock {
-                    if (activeConnection != connection) return@withLock
-                    val status = client.getStatus()
-                    if (activeConnection != connection) return@withLock
-                    update { copy(wifi = status) }
-                    acknowledgeTerminal(connection, operationId)
+                sessionWorkMutex.withLock {
+                    connectionMutex.withLock {
+                        if (activeConnection != connection) return@withLock
+                        val status = client.getStatus()
+                        if (activeConnection != connection) return@withLock
+                        update { copy(wifi = status, lastCommand = "ACK_OPERATION") }
+                        acknowledgeTerminal(connection, operationId)
+                    }
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -596,8 +644,22 @@ class DeviceLinkViewModel(
                     copy(error = "Terminal operation $operationId reconciliation failed: ${error.message ?: "failed"}")
                 }
             } finally {
+                endWork()
                 reconcilingOperations -= key
+                reconciliationWaiters.remove(key)
+                completion.complete(Unit)
             }
+        }
+    }
+
+    private suspend fun awaitPendingReconciliations(address: String) {
+        while (true) {
+            val pending = reconciliationWaiters
+                .filterKeys { it.connection.address.equals(address, ignoreCase = true) }
+                .values
+                .firstOrNull()
+                ?: return
+            pending.await()
         }
     }
 
@@ -632,8 +694,10 @@ class DeviceLinkViewModel(
                 ) return@launchSession
                 beginWork("RECONNECT ${attempt + 1}")
                 try {
-                    teardownJob?.join()
-                    connectionMutex.withLock { connectAndSynchronizeWithoutLock(address) }
+                    sessionWorkMutex.withLock {
+                        teardownJob?.join()
+                        connectionMutex.withLock { connectAndSynchronizeWithoutLock(address) }
+                    }
                     return@launchSession
                 } catch (error: CancellationException) {
                     throw error
@@ -680,6 +744,8 @@ class DeviceLinkViewModel(
         connectionJob = null
         reconnectJob = null
         reconcilingOperations.clear()
+        reconciliationWaiters.values.forEach { it.complete(Unit) }
+        reconciliationWaiters.clear()
         terminalObservations.clear()
         activeCommandToken = null
         activeWork = 0

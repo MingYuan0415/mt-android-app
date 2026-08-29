@@ -167,6 +167,17 @@ class DeviceLinkV1Test {
     }
 
     @Test
+    fun eventQueueOverflowIsReportedWithoutSilentDrop() = runTest {
+        var overflows = 0
+        val hub = TransportEventHub { overflows += 1 }
+
+        repeat(257) { hub.emit(V1TransportEvent.Authenticated(connection)) }
+
+        assertEquals(1, overflows)
+        hub.close()
+    }
+
+    @Test
     fun pairingSignalSwitchesAwayFromInitialConnectionDeadline() = runTest {
         val ready = CompletableDeferred<Unit>()
         val pairingStarted = CompletableDeferred<Unit>()
@@ -215,6 +226,49 @@ class DeviceLinkV1Test {
         assertNotSame(first, second)
         first.close()
         second.close()
+    }
+
+    @Test
+    fun mtuFailureRetiresConnectionBeforeNextCommand() = runTest {
+        val peer = FakeV1Transport(attMtu = 497) { request ->
+            response(request, V1Status.OK, getStatusPayload())
+        }
+        val client = V1DeviceLinkClient(peer)
+
+        assertThrows(V1CodecException::class.java) { kotlinx.coroutines.runBlocking { client.getStatus() } }
+        assertEquals(1, peer.disconnectCount)
+
+        peer.attMtu = V1Contract.REQUIRED_ATT_MTU
+        client.getStatus()
+        assertEquals(2, peer.connectCount)
+        client.close()
+    }
+
+    @Test
+    fun syncFailureRetiresConnection() = runTest {
+        val peer = FakeV1Transport { request ->
+            if ((request[0].toInt() and 0xff) == V1Contract.GET_STATUS) {
+                throw V1BleException("status unavailable")
+            }
+            if ((request[0].toInt() and 0xff) == V1Contract.GET_OPERATION) {
+                return@FakeV1Transport response(request, V1Status.NOT_FOUND)
+            }
+            response(request, V1Status.OK, when (request[0].toInt() and 0xff) {
+                V1Contract.GET_INFO -> hex("010002030401f201")
+                else -> ByteArray(0)
+            })
+        }
+        val client = V1DeviceLinkClient(peer)
+
+        val failure = try {
+            client.syncAfterConnect()
+            null
+        } catch (error: Throwable) {
+            error
+        }
+        assertTrue(failure is V1BleException)
+        assertTrue(peer.disconnectCount >= 1)
+        client.close()
     }
 
     @Test

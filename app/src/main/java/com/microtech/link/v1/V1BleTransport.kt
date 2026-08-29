@@ -124,7 +124,13 @@ internal fun validateV1GattProfile(profile: V1GattProfileSnapshot): String? {
 }
 
 /** Reliable broadcast hub with latest-only coalescing for WIFI_STATUS events. */
-internal class TransportEventHub {
+internal class TransportEventHub(
+    private val onOverflow: () -> Unit = {},
+) {
+    private companion object {
+        const val MAX_QUEUED_EVENTS = 256
+    }
+
     private class Subscriber {
         val signal = Channel<Unit>(Channel.CONFLATED)
         val queue = ArrayDeque<V1TransportEvent>()
@@ -135,6 +141,7 @@ internal class TransportEventHub {
     private val pending = ArrayDeque<V1TransportEvent>()
     private var pendingWifi: V1TransportEvent? = null
     private var closed = false
+    private var overflowReported = false
 
     val events: Flow<V1TransportEvent> = flow {
         val subscriber = Subscriber()
@@ -162,20 +169,30 @@ internal class TransportEventHub {
     }
 
     fun emit(event: V1TransportEvent) {
+        var overflow = false
         val targets = synchronized(lock) {
-            if (closed) return
+            if (closed) return@synchronized emptyList<Subscriber>()
             if (event is V1TransportEvent.Disconnected) {
                 if (pendingWifi?.connection == event.connection) pendingWifi = null
             }
             if (subscribers.isEmpty()) {
                 if (event.isWifiStatusEvent()) {
                     pendingWifi = event
-                } else {
+                } else if (pending.size < MAX_QUEUED_EVENTS) {
                     pending.addLast(event)
+                } else {
+                    overflow = !overflowReported
+                    overflowReported = true
                 }
-                return
+                return@synchronized emptyList<Subscriber>()
             }
-            subscribers.toList().onEach { subscriber ->
+            val targets = subscribers.toList()
+            if (!event.isWifiStatusEvent() && targets.any { it.queue.size >= MAX_QUEUED_EVENTS }) {
+                overflow = !overflowReported
+                overflowReported = true
+                return@synchronized emptyList<Subscriber>()
+            }
+            targets.onEach { subscriber ->
                 if (event.isWifiStatusEvent()) {
                     subscriber.queue.removeAll {
                         it.isWifiStatusEvent() && it.connection == event.connection
@@ -187,6 +204,10 @@ internal class TransportEventHub {
                 }
                 subscriber.queue.addLast(event)
             }
+        }
+        if (overflow) {
+            onOverflow()
+            return
         }
         targets.forEach { it.signal.trySend(Unit) }
     }
@@ -300,7 +321,7 @@ class V1BleTransport(
         ?: throw V1BleException("Bluetooth adapter is unavailable")
     private val operationMutex = Mutex()
     private val gattLock = Any()
-    private val eventHub = TransportEventHub()
+    private val eventHub = TransportEventHub(::handleEventQueueOverflow)
     override val events: Flow<V1TransportEvent> = eventHub.events
     override val attMtu: Int get() = synchronized(gattLock) { negotiatedMtu }
 
@@ -312,6 +333,7 @@ class V1BleTransport(
     private var pendingExchange: PendingExchange? = null
     private var scanner: BluetoothLeScanner? = null
     private var scanCallback: ScanCallback? = null
+    private var abortActiveScan: (() -> Unit)? = null
     private var negotiatedMtu = V1Contract.MIN_ATT_MTU
     private var mtuRequestSent = false
     private var cccdStarted = false
@@ -554,6 +576,7 @@ class V1BleTransport(
     }
 
     override suspend fun disconnect() = operationMutex.withLock {
+        stopScan()
         closeGatt(V1DisconnectReason.REQUESTED)
     }
 
@@ -569,6 +592,17 @@ class V1BleTransport(
         eventHub.emit(event)
     }
 
+    private fun handleEventQueueOverflow() {
+        Log.e(TAG, "event queue overflow; closing transport")
+        closed.set(true)
+        stopScan()
+        closeGatt(
+            V1DisconnectReason.TRANSPORT_FAILURE,
+            V1BleException("v1 event queue overflow"),
+        )
+        eventHub.close()
+    }
+
     @SuppressLint("MissingPermission")
     private suspend fun scanForDevices(): List<V1DeviceCandidate> =
         suspendCancellableCoroutine { continuation ->
@@ -578,17 +612,26 @@ class V1BleTransport(
                     return@suspendCancellableCoroutine
                 }
             val candidates = LinkedHashMap<String, V1DeviceCandidate>()
+            val completed = AtomicBoolean(false)
             lateinit var callback: ScanCallback
+            lateinit var completeFailure: (Throwable) -> Unit
             val finish = Runnable {
+                if (!completed.compareAndSet(false, true)) return@Runnable
+                abortActiveScan = null
                 stopScan(scanner, callback)
-                if (continuation.isActive) {
-                    continuation.resume(
-                        candidates.values.sortedWith(
-                            compareByDescending<V1DeviceCandidate> { it.bonded }
-                                .thenByDescending { it.rssiDbm },
-                        ),
-                    )
-                }
+                if (continuation.isActive) continuation.resume(
+                    candidates.values.sortedWith(
+                        compareByDescending<V1DeviceCandidate> { it.bonded }
+                            .thenByDescending { it.rssiDbm },
+                    ),
+                )
+            }
+            completeFailure = failure@{ error ->
+                if (!completed.compareAndSet(false, true)) return@failure
+                abortActiveScan = null
+                handler.removeCallbacks(finish)
+                stopScan(scanner, callback)
+                if (continuation.isActive) continuation.resumeWithException(error)
             }
             fun record(result: ScanResult) {
                 val scanRecord = result.scanRecord ?: return
@@ -597,9 +640,7 @@ class V1BleTransport(
                 val bonded = try {
                     isDeviceBonded(result.device)
                 } catch (error: V1BleException) {
-                    handler.removeCallbacks(finish)
-                    stopScan(scanner, callback)
-                    if (continuation.isActive) continuation.resumeWithException(error)
+                    completeFailure(error)
                     return
                 }
                 val candidate = V1DeviceCandidate(
@@ -621,15 +662,14 @@ class V1BleTransport(
                 }
 
                 override fun onScanFailed(errorCode: Int) {
-                    handler.removeCallbacks(finish)
-                    stopScan(scanner, this)
-                    if (continuation.isActive) continuation.resumeWithException(
-                        V1BleException("BLE scan failed: $errorCode"),
-                    )
+                    completeFailure(V1BleException("BLE scan failed: $errorCode"))
                 }
             }
             this@V1BleTransport.scanner = scanner
             this@V1BleTransport.scanCallback = callback
+            abortActiveScan = {
+                completeFailure(V1BleException("BLE scan cancelled"))
+            }
             val settings = ScanSettings.Builder()
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .build()
@@ -640,18 +680,21 @@ class V1BleTransport(
             )
             runCatching { scanner.startScan(filters, settings, callback) }
                 .onFailure {
-                    stopScan(scanner, callback)
-                    continuation.resumeWithException(V1BleException("BLE scan could not start", it))
+                    completeFailure(V1BleException("BLE scan could not start", it))
                     return@suspendCancellableCoroutine
                 }
             handler.postDelayed(finish, discoveryMillis)
             continuation.invokeOnCancellation {
+                completed.set(true)
+                abortActiveScan = null
                 handler.removeCallbacks(finish)
                 stopScan(scanner, callback)
             }
         }
 
     private fun stopScan() {
+        abortActiveScan?.invoke()
+        abortActiveScan = null
         val activeScanner = scanner
         val callback = scanCallback
         if (activeScanner != null && callback != null) stopScan(activeScanner, callback)
@@ -727,6 +770,8 @@ class V1BleTransport(
             appContext,
             bondReceiver,
             IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED),
+            android.Manifest.permission.BLUETOOTH_CONNECT,
+            null,
             ContextCompat.RECEIVER_EXPORTED,
         )
         bondReceiverRegistered = true

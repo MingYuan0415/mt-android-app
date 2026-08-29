@@ -12,6 +12,7 @@ import com.microtech.link.v1.V1PairingPhase
 import com.microtech.link.v1.V1TransportEvent
 import com.microtech.link.v1.v1EchoResponse
 import com.microtech.link.v1.v1Hex
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -220,7 +221,6 @@ class DeviceLinkViewModelTest {
         runCurrent()
 
         assertNull(viewModel.state.value.info)
-        assertNull(viewModel.state.value.lastScan)
         assertNull(viewModel.state.value.lastOperation)
         assertTrue(!viewModel.state.value.connected)
         advanceUntilIdle()
@@ -388,6 +388,80 @@ class DeviceLinkViewModelTest {
 
         assertEquals(7L, viewModel.state.value.lastScan?.operationId)
         assertTrue(viewModel.state.value.error?.contains("ack failed") == true)
+    }
+
+    @Test
+    fun terminalReconciliationOwnsBusyAndRunsBeforeLaterCommand() = runTest(dispatcher) {
+        var statusQueries = 0
+        val releaseStatus = CompletableDeferred<Unit>()
+        val peer = FakeV1Transport { request ->
+            when (request[0].toInt() and 0xff) {
+                V1Contract.GET_STATUS -> {
+                    statusQueries += 1
+                    if (statusQueries > 1) releaseStatus.await()
+                    v1EchoResponse(request, v1Hex("820200020000"))
+                }
+                V1Contract.ACK_OPERATION -> v1EchoResponse(request, v1Hex("890900"))
+                else -> readyResponse(request)
+            }
+        }
+        val viewModel = DeviceLinkViewModel(V1DeviceLinkClient(peer))
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        advanceUntilIdle()
+        peer.requests.clear()
+
+        peer.emit(
+            V1TransportEvent.PacketReceived(
+                peer.requireConnection(),
+                com.microtech.link.v1.V1Codec.decodeResponse(v1Hex("f002070000000000")),
+            ),
+        )
+        runCurrent()
+        assertTrue(viewModel.state.value.busy)
+        assertEquals(V1Contract.GET_STATUS, peer.requests.single()[0].toInt() and 0xff)
+
+        viewModel.refresh()
+        runCurrent()
+        assertEquals(1, peer.requests.size)
+
+        releaseStatus.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(
+            listOf(V1Contract.GET_STATUS, V1Contract.ACK_OPERATION, V1Contract.GET_STATUS),
+            peer.requests.map { it[0].toInt() and 0xff },
+        )
+        viewModel.onAppBackgrounded()
+    }
+
+    @Test
+    fun failedInitialSyncRetiresGenerationAndIgnoresDelayedEvent() = runTest(dispatcher) {
+        val address = "00:11:22:33:44:55"
+        val peer = FakeV1Transport(
+            candidates = listOf(V1DeviceCandidate(address, "Test", -40, false)),
+        ) { request ->
+            if ((request[0].toInt() and 0xff) == V1Contract.GET_STATUS) {
+                throw V1BleException("status unavailable")
+            }
+            readyResponse(request)
+        }
+        val viewModel = DeviceLinkViewModel(V1DeviceLinkClient(peer))
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        advanceUntilIdle()
+
+        assertTrue(!viewModel.state.value.connected)
+        assertNull(viewModel.state.value.info)
+        peer.emit(
+            V1TransportEvent.PacketReceived(
+                V1ConnectionIdentity(address, 1L),
+                com.microtech.link.v1.V1Codec.decodeResponse(v1Hex("f002070000000000")),
+            ),
+        )
+        advanceUntilIdle()
+
+        assertEquals(7L, viewModel.state.value.lastScan?.operationId)
+        assertTrue(peer.requests.none { it[0].toInt() and 0xff == V1Contract.ACK_OPERATION })
+        assertTrue(viewModel.state.value.error?.contains("status unavailable") == true)
+        viewModel.onAppBackgrounded()
     }
 
     @Test

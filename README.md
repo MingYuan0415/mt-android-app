@@ -22,6 +22,9 @@ When the device requests bonding, the app may start Android's public
 Comparison request as a notification instead of a foreground dialog; a normal
 third-party app cannot force that system UI or confirm pairing on the user's
 behalf.
+While system confirmation is pending, the App keeps the GATT session alive
+when Android backgrounds the Activity. This is the only background exception
+and remains bounded by the 120-second pairing deadline.
 The v1 profile keeps one persistent Bond; on-air security and interoperability
 remain hardware validation items until the Device build environment is available.
 

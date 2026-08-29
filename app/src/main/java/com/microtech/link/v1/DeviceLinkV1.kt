@@ -811,7 +811,16 @@ enum class V1DisconnectReason {
     PROTOCOL_ERROR,
     PAIRING_FAILED,
     TRANSPORT_FAILURE,
+    EVENT_OVERFLOW,
     CLOSED,
+}
+
+enum class V1PairingFailureReason {
+    SYSTEM_REJECTED,
+    TIMEOUT,
+    BOND_START_FAILED,
+    STALE_BOND,
+    LINK_LOSS,
 }
 
 sealed interface V1TransportEvent {
@@ -831,6 +840,7 @@ sealed interface V1TransportEvent {
     ) : V1TransportEvent
     data class PairingFailed(
         override val connection: V1ConnectionIdentity,
+        val reason: V1PairingFailureReason,
         val message: String,
     ) : V1TransportEvent
     data class ProtocolError(
@@ -847,6 +857,7 @@ sealed interface V1TransportEvent {
 interface V1Transport : AutoCloseable {
     val events: Flow<V1TransportEvent>
     val attMtu: Int get() = V1Contract.REQUIRED_ATT_MTU
+    val pairingInProgress: Boolean get() = false
     suspend fun discoverDevices(): List<V1DeviceCandidate>
     suspend fun connect(address: String): V1ConnectionIdentity
     suspend fun exchange(request: ByteArray): ByteArray
@@ -906,6 +917,7 @@ class V1DeviceLinkClient(
     private var activeConnection: V1ConnectionIdentity? = null
 
     val attMtu: Int get() = transport.attMtu
+    val pairingInProgress: Boolean get() = transport.pairingInProgress
 
     suspend fun discoverDevices(): List<V1DeviceCandidate> = transport.discoverDevices()
 
@@ -997,7 +1009,9 @@ class V1DeviceLinkClient(
         return try {
             val info = getInfo()
             if (transport.attMtu < V1Contract.REQUIRED_ATT_MTU) {
-                V1SyncResult.MtuTooSmall(info, transport.attMtu)
+                val negotiatedMtu = transport.attMtu
+                retireConnection()
+                V1SyncResult.MtuTooSmall(info, negotiatedMtu)
             } else {
                 V1SyncResult.Ready(
                     V1ReconnectSnapshot(
@@ -1008,6 +1022,7 @@ class V1DeviceLinkClient(
                 )
             }
         } catch (error: CancellationException) {
+            retireConnectionAfterCancellation()
             throw error
         } catch (error: Throwable) {
             retireConnection()
@@ -1034,6 +1049,7 @@ class V1DeviceLinkClient(
         try {
             transport.disconnect()
         } catch (error: CancellationException) {
+            retireConnectionAfterCancellation(force = true)
             throw error
         } catch (_: Throwable) {
             // A disconnect is best effort; the next command creates a fresh link.
@@ -1090,6 +1106,7 @@ class V1DeviceLinkClient(
                 throw error
             }
         } catch (error: CancellationException) {
+            retireConnectionAfterCancellation()
             throw error
         } catch (error: Throwable) {
             retireConnection()
@@ -1100,14 +1117,28 @@ class V1DeviceLinkClient(
     }
 
     private suspend fun retireConnection() {
-        connected.set(false)
+        val shouldDisconnect = connected.getAndSet(false) || activeConnection != null
         activeConnection = null
+        if (!shouldDisconnect) return
         try {
             transport.disconnect()
         } catch (error: CancellationException) {
             throw error
         } catch (_: Throwable) {
             // The failed link is already unusable; the next call will retry connect.
+        }
+    }
+
+    private suspend fun retireConnectionAfterCancellation(force: Boolean = false) {
+        val shouldDisconnect = connected.getAndSet(false) || activeConnection != null
+        activeConnection = null
+        if (!force && !shouldDisconnect) return
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            try {
+                transport.disconnect()
+            } catch (_: Throwable) {
+                // Preserve the caller's original cancellation.
+            }
         }
     }
 }

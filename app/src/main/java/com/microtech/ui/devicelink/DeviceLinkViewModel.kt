@@ -32,6 +32,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -100,13 +102,35 @@ class DeviceLinkViewModel(
     private var teardownJob: Job? = null
     private var activeConnection: V1ConnectionIdentity? = null
     private var foreground = false
+    private var backgroundDisconnectPending = false
     private var sessionSynced = false
     private var activeWork = 0
     private var nextCommandToken = 0L
     private var activeCommandToken: Long? = null
 
     init {
-        viewModelScope.launch { client.events.collect(::handleTransportEvent) }
+        viewModelScope.launch {
+            try {
+                client.events.collect { event ->
+                    try {
+                        handleTransportEvent(event)
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Throwable) {
+                        handleTransportEventFailure(event, error)
+                    }
+                }
+                if (currentCoroutineContext().isActive) {
+                    handleTransportStreamFailure("Device Link transport event stream ended unexpectedly")
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                handleTransportStreamFailure(
+                    "Device Link transport event stream failed: ${error.message ?: "unknown error"}",
+                )
+            }
+        }
     }
 
     fun onHostStateChanged(host: DeviceLinkHostState) {
@@ -114,6 +138,7 @@ class DeviceLinkViewModel(
         val wasReady = mutableState.value.hostReady
         update { copy(hostReady = ready) }
         if (!ready) {
+            backgroundDisconnectPending = false
             stopForegroundSession()
         } else if (foreground && !mutableState.value.bondReplacementInProgress && !wasReady) {
             ensureConnected()
@@ -122,6 +147,7 @@ class DeviceLinkViewModel(
 
     fun onAppForegrounded(host: DeviceLinkHostState) {
         foreground = true
+        backgroundDisconnectPending = false
         val ready = host.bluetoothPermissionGranted && host.bluetoothEnabled
         update { copy(hostReady = ready) }
         if (ready && !mutableState.value.bondReplacementInProgress) ensureConnected()
@@ -129,7 +155,16 @@ class DeviceLinkViewModel(
 
     fun onAppBackgrounded() {
         foreground = false
-        stopForegroundSession()
+        if (client.pairingInProgress ||
+            pairing.state.value.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
+        ) {
+            backgroundDisconnectPending = true
+            reconnectJob?.cancel()
+            reconnectJob = null
+        } else {
+            backgroundDisconnectPending = false
+            stopForegroundSession()
+        }
     }
 
     fun connect() {
@@ -152,6 +187,7 @@ class DeviceLinkViewModel(
     }
 
     fun beginBondReplacement() {
+        backgroundDisconnectPending = false
         preferredDeviceStore.address = null
         mutableState.value.selectedDeviceAddress?.let(::persistVisibleDeviceState)
         update {
@@ -219,6 +255,10 @@ class DeviceLinkViewModel(
                 if (isCurrentOrSelected(event.connection)) {
                     pairing.authenticated()
                     update { copy(pairing = this@DeviceLinkViewModel.pairing.state.value) }
+                    if (backgroundDisconnectPending && !foreground) {
+                        backgroundDisconnectPending = false
+                        stopForegroundSession()
+                    }
                 }
             }
             is V1TransportEvent.PairingRequired -> {
@@ -238,6 +278,10 @@ class DeviceLinkViewModel(
                             error = event.message,
                         )
                     }
+                    if (backgroundDisconnectPending && !foreground) {
+                        backgroundDisconnectPending = false
+                        stopForegroundSession()
+                    }
                 }
             }
             is V1TransportEvent.ProtocolError -> {
@@ -256,6 +300,8 @@ class DeviceLinkViewModel(
                 (connectionJob?.isActive == true || reconnectJob?.isActive == true))
         if (!relevant) return
         val address = event.connection.address
+        val pairingHadFailed = pairing.state.value.phase == V1PairingPhase.FAILED
+        backgroundDisconnectPending = false
         retiredConnections += event.connection
         activeConnection = null
         sessionSynced = false
@@ -270,7 +316,9 @@ class DeviceLinkViewModel(
                 operation = null,
             )
         }
-        if (event.reason in AUTO_RECONNECT_REASONS && foreground && mutableState.value.hostReady) {
+        if (!pairingHadFailed && event.reason in AUTO_RECONNECT_REASONS &&
+            foreground && mutableState.value.hostReady
+        ) {
             update { copy(error = "BLE connection lost (${event.reason})") }
             scheduleAutomaticReconnect(address, event.reason.name)
         }
@@ -412,6 +460,24 @@ class DeviceLinkViewModel(
         retiredConnections -= identity
         activeConnection = identity
         try {
+            if (backgroundDisconnectPending && !foreground) {
+                pairing.authenticated()
+                retiredConnections += identity
+                sessionSynced = false
+                activeConnection = null
+                client.disconnect()
+                update {
+                    copy(
+                        connected = false,
+                        pairing = this@DeviceLinkViewModel.pairing.state.value,
+                        info = null,
+                        wifi = null,
+                        operation = null,
+                    )
+                }
+                backgroundDisconnectPending = false
+                return
+            }
             when (val result = client.syncAfterConnect()) {
                 is V1SyncResult.MtuTooSmall -> {
                     retiredConnections += identity
@@ -731,6 +797,34 @@ class DeviceLinkViewModel(
         update { copy(connected = false, info = null, wifi = null, operation = null) }
     }
 
+    private fun handleTransportStreamFailure(message: String) {
+        backgroundDisconnectPending = false
+        stopForegroundSession()
+        client.close()
+        update {
+            copy(
+                connected = false,
+                busy = false,
+                info = null,
+                wifi = null,
+                operation = null,
+                error = message,
+            )
+        }
+    }
+
+    private fun handleTransportEventFailure(event: V1TransportEvent, error: Throwable) {
+        backgroundDisconnectPending = false
+        stopForegroundSession()
+        update {
+            copy(
+                busy = false,
+                error = "Device Link event ${event::class.java.simpleName} failed: " +
+                    (error.message ?: "unknown error"),
+            )
+        }
+    }
+
     private fun launchSession(block: suspend () -> Unit): Job {
         val job = viewModelScope.launch { block() }
         sessionJobs += job
@@ -836,6 +930,7 @@ class DeviceLinkViewModel(
             V1DisconnectReason.LINK_LOSS,
             V1DisconnectReason.PROTOCOL_ERROR,
             V1DisconnectReason.TRANSPORT_FAILURE,
+            V1DisconnectReason.EVENT_OVERFLOW,
         )
         val RECONNECT_BACKOFF_MILLIS = longArrayOf(500L, 1_000L, 2_000L)
     }

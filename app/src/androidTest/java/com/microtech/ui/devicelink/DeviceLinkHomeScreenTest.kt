@@ -2,6 +2,7 @@ package com.microtech.ui.devicelink
 
 import android.content.pm.ApplicationInfo
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -13,6 +14,8 @@ import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.microtech.R
 import com.microtech.link.v1.V1DeviceCandidate
+import com.microtech.link.v1.V1PairingPhase
+import com.microtech.link.v1.V1PairingState
 import com.microtech.link.v1.WifiSecurity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -118,6 +121,39 @@ class DeviceLinkHomeScreenTest {
         composeRule.onNodeWithText("Office").assertIsDisplayed()
         composeRule.onAllNodesWithText("Connect")[1].performClick()
         assertEquals("00:00:00:00:00:02", selected)
+    }
+
+    @Test
+    fun pairingPanelDelegatesToSystemSettingsWithoutAppConfirmation() {
+        var opened = false
+        composeRule.setContent {
+            DeviceLinkHomeScreen(
+                state = DeviceLinkUiState(
+                    pairing = V1PairingState(V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION),
+                ),
+                hostState = DeviceLinkHostState(true, true),
+                onOpenHostSettings = {},
+                onOpenBondSettings = {},
+                onOpenPairingSettings = { opened = true },
+                onConnect = {},
+                onSelectDevice = {},
+                onRefresh = {},
+                onStartScan = {},
+                onConnectWifi = {},
+                onDisconnectWifi = {},
+                onForget = {},
+                onGetOperation = {},
+                onAckOperation = {},
+                onSetCredentials = { _, _, _ -> },
+                onClearError = {},
+            )
+        }
+
+        composeRule.onNodeWithText("Open Bluetooth settings").performClick()
+
+        assertTrue(opened)
+        composeRule.onAllNodesWithText("Confirm").assertCountEquals(0)
+        composeRule.onAllNodesWithText("Reject").assertCountEquals(0)
     }
 
     @Test

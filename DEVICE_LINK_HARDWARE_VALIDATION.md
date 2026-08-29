@@ -29,6 +29,10 @@ on-air pass against firmware.
 - The normal connection deadline is 20 seconds. Either ATT `0x05`/`0x0f` or
   `BOND_BONDING` switches the connection to the independent 120-second pairing
   deadline, so Android-managed pairing is not cut off by the connection timer.
+- During that pairing deadline, opening MIUI's notification request, Bluetooth
+  settings, or another system surface does not make `onStop` cancel GATT.
+  Success, failure, link loss, or the 120-second deadline ends this exception;
+  all non-pairing background sessions still disconnect immediately.
 - ATT `0x05`/`0x0f` request pairing instead of tearing the link down.
   `0xfe` retries at 50/100 ms; `0xfd` re-enables CCCD and retries once.
 - Android discovery metadata does not prove remote encrypted/authenticated
@@ -42,8 +46,14 @@ on-air pass against firmware.
   query or ACK the currently selected peer. Foreground link loss retries the
   selected address after 500/1000/2000 ms and then requires manual retry.
 - Backgrounding, Bluetooth shutdown, or permission loss cancels the active
-  connection and commands immediately. Terminal history remains in memory
-  only and is cleared when the App process exits.
+  connection and commands immediately, except for the bounded pairing session
+  above. Terminal history remains in memory only and is cleared when the App
+  process exits. A stale Android Bond that still fails authenticated CCCD is
+  not auto-retried and instead directs the user to clear the system Bond.
+- Critical event queues fail closed at their fixed bound. Overflow closes the
+  current generation with an explicit `EVENT_OVERFLOW`, then reconnect recovery
+  uses `GET_INFO`, `GET_OPERATION`, and `GET_STATUS`; it never silently drops a
+  terminal event while leaving the connection usable.
 - JVM tests consume `contracts/device_link/vectors/golden.json` message
   vectors plus App-side Unicode SSID, snapshot, recover, and ATT-retry cases.
 
@@ -60,6 +70,10 @@ on-air pass against firmware.
 - Delay either side's Numeric Comparison confirmation beyond 20 seconds but
   complete it before 120 seconds; pairing and the subsequent CCCD enable must
   still succeed, with `Authenticated` emitted only after both bond and CCCD.
+- Enter the pairing screen from both MIUI's notification shade and the App's
+  Bluetooth-settings action. Confirm neither path produces a local-host GATT
+  disconnect, and confirm the session closes once the 120-second deadline is
+  exceeded.
 - Confirm the device retains one persistent bond and accepts the bonded peer
   outside the pairing window. Record the local bond-clear + re-pair path.
 - Exercise every v1 command, the single-operation-slot `BUSY` rule, event

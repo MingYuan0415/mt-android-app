@@ -51,6 +51,26 @@ class DeviceLinkV1Test {
     }
 
     @Test
+    fun authenticatedCccdSecurityFailureIsClassifiedAsStaleBond() {
+        assertEquals(
+            V1PairingFailureReason.STALE_BOND,
+            pairingFailureAfterAuthenticatedCccd(
+                bonded = true,
+                attStatus = V1Contract.ATT_INSUFFICIENT_AUTHENTICATION,
+            ),
+        )
+        assertEquals(
+            V1PairingFailureReason.STALE_BOND,
+            pairingFailureAfterAuthenticatedCccd(
+                bonded = true,
+                attStatus = V1Contract.ATT_INSUFFICIENT_ENCRYPTION,
+            ),
+        )
+        assertNull(pairingFailureAfterAuthenticatedCccd(bonded = false, attStatus = 0x05))
+        assertNull(pairingFailureAfterAuthenticatedCccd(bonded = true, attStatus = 0x85))
+    }
+
+    @Test
     fun invalidGattProfileIsRejectedWithSpecificReason() {
         val cases = listOf(
             validGattProfile().copy(targetServiceCount = 0),
@@ -177,11 +197,77 @@ class DeviceLinkV1Test {
     @Test
     fun eventQueueOverflowIsReportedWithoutSilentDrop() = runTest {
         var overflows = 0
-        val hub = TransportEventHub { overflows += 1 }
+        lateinit var hub: TransportEventHub
+        hub = TransportEventHub { rejected ->
+            overflows += 1
+            hub.emit(
+                V1TransportEvent.Disconnected(
+                    rejected.connection,
+                    V1DisconnectReason.EVENT_OVERFLOW,
+                ),
+            )
+        }
+        val first = async { hub.events.take(257).toList() }
+        val second = async { hub.events.take(257).toList() }
+        runCurrent()
 
         repeat(257) { hub.emit(V1TransportEvent.Authenticated(connection)) }
 
         assertEquals(1, overflows)
+        runCurrent()
+        assertEquals(
+            V1TransportEvent.Disconnected(connection, V1DisconnectReason.EVENT_OVERFLOW),
+            first.await().last(),
+        )
+        assertEquals(
+            V1TransportEvent.Disconnected(connection, V1DisconnectReason.EVENT_OVERFLOW),
+            second.await().last(),
+        )
+
+        val nextConnection = connection.copy(generation = 2L)
+        val afterRecovery = async { hub.events.first() }
+        runCurrent()
+        hub.emit(V1TransportEvent.Connected(nextConnection))
+        assertEquals(V1TransportEvent.Connected(nextConnection), afterRecovery.await())
+        hub.close()
+    }
+
+    @Test
+    fun closeDrainsQueuedEventsBeforeCollectorCompletes() = runTest {
+        val hub = TransportEventHub()
+        val received = mutableListOf<V1TransportEvent>()
+        val collector = launch { hub.events.toList(received) }
+        runCurrent()
+
+        repeat(3) { hub.emit(V1TransportEvent.Authenticated(connection)) }
+        hub.close()
+        collector.join()
+
+        assertEquals(3, received.size)
+    }
+
+    @Test
+    fun disconnectedEventAtQueueLimitIsReplacedByEmergencyDisconnect() = runTest {
+        lateinit var hub: TransportEventHub
+        hub = TransportEventHub { rejected ->
+            hub.emit(
+                V1TransportEvent.Disconnected(
+                    rejected.connection,
+                    V1DisconnectReason.EVENT_OVERFLOW,
+                ),
+            )
+        }
+        val received = async { hub.events.take(257).toList() }
+        runCurrent()
+
+        repeat(256) { hub.emit(V1TransportEvent.Authenticated(connection)) }
+        hub.emit(V1TransportEvent.Disconnected(connection, V1DisconnectReason.LINK_LOSS))
+        runCurrent()
+
+        assertEquals(
+            V1TransportEvent.Disconnected(connection, V1DisconnectReason.EVENT_OVERFLOW),
+            received.await().last(),
+        )
         hub.close()
     }
 
@@ -648,7 +734,11 @@ class DeviceLinkV1Test {
     @Test
     fun syncWithSmallMtuStopsAfterGetInfo() = runTest {
         val peer = FakeV1Transport(attMtu = 497) { request ->
-            echoResponse(request, hex("810100010002030401f201"))
+            when (request[0].toInt() and 0xff) {
+                V1Contract.GET_INFO -> echoResponse(request, hex("810100010002030401f201"))
+                V1Contract.GET_STATUS -> response(request, V1Status.OK, getStatusPayload())
+                else -> error("unexpected opcode ${request[0].toInt() and 0xff}")
+            }
         }
         val client = V1DeviceLinkClient(peer)
 
@@ -656,6 +746,39 @@ class DeviceLinkV1Test {
 
         assertTrue(result is V1SyncResult.MtuTooSmall)
         assertEquals(listOf(V1Contract.GET_INFO), peer.requests.map { it[0].toInt() and 0xff })
+        assertEquals(1, peer.disconnectCount)
+
+        peer.attMtu = V1Contract.REQUIRED_ATT_MTU
+        client.getStatus()
+        assertEquals(2, peer.connectCount)
+        client.close()
+    }
+
+    @Test
+    fun cancelledSyncRetiresConnectionBeforeNextCommand() = runTest {
+        var blockFirstInfo = true
+        val peer = FakeV1Transport { request ->
+            when (request[0].toInt() and 0xff) {
+                V1Contract.GET_INFO -> {
+                    if (blockFirstInfo) {
+                        blockFirstInfo = false
+                        kotlinx.coroutines.awaitCancellation()
+                    }
+                    echoResponse(request, hex("810100010002030401f201"))
+                }
+                else -> error("unexpected opcode ${request[0].toInt() and 0xff}")
+            }
+        }
+        val client = V1DeviceLinkClient(peer)
+        val syncing = async { client.syncAfterConnect() }
+        runCurrent()
+
+        syncing.cancel()
+        syncing.join()
+
+        assertEquals(1, peer.disconnectCount)
+        client.getInfo()
+        assertEquals(2, peer.connectCount)
         client.close()
     }
 
@@ -941,10 +1064,12 @@ internal class FakeV1Transport(
     var candidates: List<V1DeviceCandidate> = listOf(
         V1DeviceCandidate("00:11:22:33:44:55", "Test device", -45, false),
     ),
+    private val eventsOverride: Flow<V1TransportEvent>? = null,
     private val handler: suspend (ByteArray) -> ByteArray,
 ) : V1Transport {
     private val mutableEvents = MutableSharedFlow<V1TransportEvent>(replay = 1)
-    override val events: Flow<V1TransportEvent> = mutableEvents
+    override val events: Flow<V1TransportEvent> = eventsOverride ?: mutableEvents
+    override var pairingInProgress: Boolean = false
     val requests = mutableListOf<ByteArray>()
     var connectCount = 0
     var disconnectCount = 0

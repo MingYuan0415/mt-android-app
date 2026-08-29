@@ -63,6 +63,7 @@ fun DeviceLinkHomeScreen(
     hostState: DeviceLinkHostState,
     onOpenHostSettings: () -> Unit,
     onOpenBondSettings: () -> Unit,
+    onOpenPairingSettings: () -> Unit = {},
     onConnect: () -> Unit,
     onSelectDevice: (String) -> Unit,
     onRefresh: () -> Unit,
@@ -153,7 +154,7 @@ fun DeviceLinkHomeScreen(
             }
 
             state.pairing.takeIf { it.phase != V1PairingPhase.IDLE }?.let { pairing ->
-                PairingPanel(pairing.phase)
+                PairingPanel(pairing.phase, onOpenPairingSettings)
             }
 
             state.info?.let { info ->
@@ -319,6 +320,7 @@ private fun ConnectionDot(connected: Boolean, ready: Boolean) {
 @Composable
 private fun PairingPanel(
     phase: V1PairingPhase,
+    onOpenPairingSettings: () -> Unit,
 ) {
     OutlinedCard(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -327,7 +329,7 @@ private fun PairingPanel(
             Text(
                 when (phase) {
                     V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION ->
-                        "Confirm the matching number in the Android system dialog, then confirm the same number on the device."
+                        "Android may show the pairing request only in the notification shade. Confirm the matching number there, then confirm the same number on the device."
                     V1PairingPhase.AUTHENTICATED -> "Secure pairing completed."
                     V1PairingPhase.FAILED -> "Pairing failed. Clear the old bond and retry."
                     V1PairingPhase.OPENING_WINDOW -> "Open the device pairing window."
@@ -335,6 +337,16 @@ private fun PairingPanel(
                 },
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION) {
+                OutlinedButton(
+                    onClick = onOpenPairingSettings,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.Bluetooth, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Open Bluetooth settings")
+                }
+            }
         }
     }
 }

@@ -826,6 +826,7 @@ sealed interface V1TransportEvent {
     /** System pairing UI is required; passkey is intentionally never supplied by the app. */
     data class PairingRequired(
         override val connection: V1ConnectionIdentity,
+        @Deprecated("Pairing passkeys must remain in the Android system UI")
         val passkey: Int? = null,
     ) : V1TransportEvent
     data class PairingFailed(

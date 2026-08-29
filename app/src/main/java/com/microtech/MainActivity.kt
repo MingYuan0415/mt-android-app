@@ -33,6 +33,7 @@ class MainActivity : ComponentActivity() {
     private var bluetoothEnableRequestInFlight = false
     private var bluetoothPermissionPrompted = false
     private var bluetoothEnablePrompted = false
+    private var preserveSessionForPairingSettings = false
 
     private val deviceLinkViewModel by viewModels<DeviceLinkViewModel> {
         DeviceLinkViewModel.Factory(application as DeviceLinkApplication)
@@ -82,6 +83,7 @@ class MainActivity : ComponentActivity() {
                     hostState = hostState,
                     onOpenHostSettings = ::openHostSettings,
                     onOpenBondSettings = ::openBondSettings,
+                    onOpenPairingSettings = ::openPairingSettings,
                 )
             }
         }
@@ -89,6 +91,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        preserveSessionForPairingSettings = false
         updateHostEnvironment()
         deviceLinkViewModel.onAppForegrounded(hostState)
     }
@@ -110,7 +113,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        deviceLinkViewModel.onAppBackgrounded()
+        if (!preserveSessionForPairingSettings) {
+            deviceLinkViewModel.onAppBackgrounded()
+        }
         unregisterReceiver(bluetoothStateReceiver)
         super.onStop()
     }
@@ -170,6 +175,13 @@ class MainActivity : ComponentActivity() {
 
     private fun openBondSettings() {
         deviceLinkViewModel.onAppBackgrounded()
+        startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+    }
+
+    private fun openPairingSettings() {
+        // Keep the GATT and 120-second pairing waiter alive while the user
+        // reaches the system pairing request from MIUI's notification shade.
+        preserveSessionForPairingSettings = true
         startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
     }
 

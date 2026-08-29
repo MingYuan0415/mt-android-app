@@ -11,6 +11,7 @@ fun DeviceLinkApp(
     hostState: DeviceLinkHostState = DeviceLinkHostState(),
     onOpenHostSettings: () -> Unit = {},
     onOpenBondSettings: () -> Unit = {},
+    onOpenPairingSettings: () -> Unit = {},
 ) {
     LaunchedEffect(hostState.bluetoothPermissionGranted, hostState.bluetoothEnabled) {
         viewModel.onHostStateChanged(hostState)
@@ -24,6 +25,7 @@ fun DeviceLinkApp(
             viewModel.beginBondReplacement()
             onOpenBondSettings()
         },
+        onOpenPairingSettings = onOpenPairingSettings,
         onConnect = viewModel::connect,
         onSelectDevice = viewModel::selectDevice,
         onRefresh = viewModel::refresh,

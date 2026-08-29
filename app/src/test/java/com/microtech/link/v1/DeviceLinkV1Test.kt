@@ -43,6 +43,14 @@ class DeviceLinkV1Test {
     }
 
     @Test
+    fun bondStartIsLimitedToUnbondedGeneration() {
+        assertTrue(shouldStartBond(android.bluetooth.BluetoothDevice.BOND_NONE, false))
+        assertTrue(!shouldStartBond(android.bluetooth.BluetoothDevice.BOND_NONE, true))
+        assertTrue(!shouldStartBond(android.bluetooth.BluetoothDevice.BOND_BONDING, false))
+        assertTrue(!shouldStartBond(android.bluetooth.BluetoothDevice.BOND_BONDED, false))
+    }
+
+    @Test
     fun invalidGattProfileIsRejectedWithSpecificReason() {
         val cases = listOf(
             validGattProfile().copy(targetServiceCount = 0),

@@ -19,9 +19,13 @@ on-air pass against firmware.
 - ATT MTU 498 is requested; intermediate MTU 23 is ignored until the value
   settles. `GET_INFO` is the only command the client sends below 498.
 - Android system LE Secure Connections Numeric Comparison UI plus the device's
-  local physical confirmation. The app observes bond state and never intercepts
-  `ACTION_PAIRING_REQUEST` or calls `setPairingConfirmation`. Bonded reconnect
-  does not require a new window.
+  local physical confirmation. On the first ATT authentication failure the app
+  invokes public `createBond()` at most once per connection generation, then
+  observes bond state. It never intercepts `ACTION_PAIRING_REQUEST`, calls
+  `setPairingConfirmation`, or requests `BLUETOOTH_PRIVILEGED`. MIUI may show
+  the system request only in the notification shade; a foreground dialog is
+  not controllable by a normal third-party app. Bonded reconnect does not
+  require a new window.
 - The normal connection deadline is 20 seconds. Either ATT `0x05`/`0x0f` or
   `BOND_BONDING` switches the connection to the independent 120-second pairing
   deadline, so Android-managed pairing is not cut off by the connection timer.

@@ -41,6 +41,18 @@ import kotlinx.coroutines.selects.select
 
 class V1BleException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
+/** Starts Android's public bonding flow. Never performs pairing confirmation. */
+fun interface BondStarter {
+    @SuppressLint("MissingPermission")
+    fun startBond(device: BluetoothDevice): Boolean
+}
+
+@SuppressLint("MissingPermission")
+private fun startAndroidBond(device: BluetoothDevice): Boolean = device.createBond()
+
+internal fun shouldStartBond(bondState: Int, alreadyAttempted: Boolean): Boolean =
+    !alreadyAttempted && bondState == BluetoothDevice.BOND_NONE
+
 private val V1_SERVICE_UUID_LE = "316a7b2f4c9c049c444ff665108c2a8f"
     .chunked(2)
     .map { it.toInt(16).toByte() }
@@ -304,8 +316,9 @@ internal fun canReuseV1Connection(
  * Minimal Android GATT adapter for Device Link v1. It deliberately exposes
  * complete value writes/indications and has no frame reassembly or crypto.
  * Numeric Comparison is completed by the Android system pairing UI and the
- * device's local confirmation control. This app only observes bond state;
- * it does not intercept pairing broadcasts or call privileged confirmation APIs.
+ * device's local confirmation control. This app may start the public bonding
+ * flow once, then only observes bond state; it does not intercept pairing
+ * broadcasts or call privileged confirmation APIs.
  */
 class V1BleTransport(
     context: Context,
@@ -313,6 +326,7 @@ class V1BleTransport(
     private val connectTimeoutMillis: Long = 20_000L,
     private val pairingTimeoutMillis: Long = 120_000L,
     private val commandTimeoutMillis: Long = 12_000L,
+    private val bondStarter: BondStarter = BondStarter(::startAndroidBond),
 ) : V1Transport {
     private val appContext = context.applicationContext
     private val bluetoothManager = appContext.getSystemService(BluetoothManager::class.java)
@@ -346,6 +360,7 @@ class V1BleTransport(
     private var authenticatedGeneration = -1L
     private var connectedGeneration = -1L
     private var currentIdentity: V1ConnectionIdentity? = null
+    private var bondStartAttemptedGeneration = -1L
     private val handler = Handler(Looper.getMainLooper())
     private val mtuSettleRunnable = Runnable {
         val start = synchronized(gattLock) { !cccdStarted && mtuRequestSent }
@@ -386,6 +401,7 @@ class V1BleTransport(
             connectionGeneration += 1
             identity = V1ConnectionIdentity(device.address, connectionGeneration)
             currentIdentity = identity
+            bondStartAttemptedGeneration = -1L
             pairingStartedWaiter = pairingStarted
             bondWaiter = bonded
             if (initiallyBonded) bonded.complete(Unit)
@@ -728,6 +744,7 @@ class V1BleTransport(
             gatt = null
             identity = currentIdentity
             currentIdentity = null
+            bondStartAttemptedGeneration = -1L
             commandCharacteristic = null
             eventCharacteristic = null
             negotiatedMtu = V1Contract.MIN_ATT_MTU
@@ -766,6 +783,10 @@ class V1BleTransport(
 
     private fun ensureBondReceiver() {
         if (bondReceiverRegistered) return
+        // Bond state is emitted by the privileged Bluetooth process on some
+        // Android builds, so a non-exported receiver would miss the callback.
+        // The exported registration is constrained by BLUETOOTH_CONNECT and
+        // the action itself is a protected system broadcast.
         ContextCompat.registerReceiver(
             appContext,
             bondReceiver,
@@ -789,21 +810,41 @@ class V1BleTransport(
             gatt?.device ?: throw V1BleException("v1 BLE is not connected")
         }
         if (isDeviceBonded(current)) return
-        val waiter = synchronized(gattLock) {
+        val waiterAndStart = synchronized(gattLock) {
             val bonded = gatt?.device?.let(::isDeviceBonded) == true
             if (bonded) {
-                null
+                null to false
             } else {
                 val pending = bondWaiter?.takeUnless { it.isCompleted } ?: CompletableDeferred<Unit>().also {
                     bondWaiter = it
                 }
                 pairingStartedWaiter?.complete(Unit)
-                pending
+                val bondState = readBondState(current)
+                val start = shouldStartBond(
+                    bondState = bondState,
+                    alreadyAttempted = bondStartAttemptedGeneration == identity.generation,
+                )
+                if (start) bondStartAttemptedGeneration = identity.generation
+                pending to start
             }
         }
+        val waiter = waiterAndStart.first
         if (waiter == null) return
         Log.i(TAG, "pairing phase=WAITING_FOR_SYSTEM_CONFIRMATION timeoutMs=$pairingTimeoutMillis")
         emitEvent(V1TransportEvent.PairingRequired(identity))
+        if (waiterAndStart.second) {
+            val started = try {
+                @SuppressLint("MissingPermission")
+                bondStarter.startBond(current)
+            } catch (error: SecurityException) {
+                Log.w(TAG, "pairing phase=BOND_START_FAILED reason=permission")
+                false
+            } catch (error: Throwable) {
+                Log.w(TAG, "pairing phase=BOND_START_FAILED reason=${error::class.java.simpleName}")
+                false
+            }
+            Log.i(TAG, "pairing phase=BOND_START_RESULT started=$started")
+        }
         try {
             waiter.await()
         } finally {
@@ -902,6 +943,9 @@ class V1BleTransport(
             }
         }
     }
+
+    @SuppressLint("MissingPermission")
+    private fun readBondState(device: BluetoothDevice): Int = device.bondState
 
     private fun isCurrentGatt(gatt: BluetoothGatt): Boolean =
         synchronized(gattLock) { this.gatt === gatt }

@@ -17,6 +17,11 @@ with the consumer lock recorded in `device-link-contract.lock`. The lock,
 README marker, gitlink, and checkout must agree; `verifyContractPin` enforces
 this. Pairing is delegated to Android BLE LE Secure Connections Numeric
 Comparison with MITM and a device-controlled physical confirmation window.
+When the device requests bonding, the app may start Android's public
+`createBond()` flow once per connection. MIUI may present the Numeric
+Comparison request as a notification instead of a foreground dialog; a normal
+third-party app cannot force that system UI or confirm pairing on the user's
+behalf.
 The v1 profile keeps one persistent Bond; on-air security and interoperability
 remain hardware validation items until the Device build environment is available.
 

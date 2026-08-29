@@ -1,6 +1,10 @@
 package com.microtech.link.v1
 
+import com.microtech.DeviceLinkClientFactory
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
@@ -9,16 +13,20 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.yield
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.advanceTimeBy
 import org.json.JSONObject
+import java.util.UUID
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 @kotlinx.coroutines.ExperimentalCoroutinesApi
 class DeviceLinkV1Test {
+    private val connection = V1ConnectionIdentity("00:11:22:33:44:55", 1L)
     private data class GoldenMessage(
         val id: String,
         val kind: String,
@@ -28,16 +36,233 @@ class DeviceLinkV1Test {
     )
 
     @Test
+    fun validGattProfileDoesNotRequireRemotePermissionBits() {
+        val profile = validGattProfile()
+
+        assertNull(validateV1GattProfile(profile))
+    }
+
+    @Test
+    fun invalidGattProfileIsRejectedWithSpecificReason() {
+        val cases = listOf(
+            validGattProfile().copy(targetServiceCount = 0),
+            validGattProfile().copy(serviceUuid = UUID.randomUUID()),
+            validGattProfile().copy(characteristicUuids = listOf(UUID.randomUUID())),
+            validGattProfile().copy(commandProperties = 0),
+            validGattProfile().copy(eventProperties = 0),
+            validGattProfile().copy(cccdUuid = UUID.randomUUID()),
+        )
+
+        cases.forEach { profile ->
+            val error = validateV1GattProfile(profile)
+            assertTrue("expected profile to be rejected", !error.isNullOrBlank())
+        }
+    }
+
+    private fun validGattProfile() = V1GattProfileSnapshot(
+        targetServiceCount = 1,
+        serviceUuid = UUID.fromString(V1Contract.SERVICE_UUID),
+        characteristicUuids = listOf(
+            UUID.fromString(V1Contract.COMMAND_RX_UUID),
+            UUID.fromString(V1Contract.SERVER_TX_UUID),
+        ),
+        commandUuid = UUID.fromString(V1Contract.COMMAND_RX_UUID),
+        commandProperties = android.bluetooth.BluetoothGattCharacteristic.PROPERTY_WRITE,
+        eventUuid = UUID.fromString(V1Contract.SERVER_TX_UUID),
+        eventProperties = android.bluetooth.BluetoothGattCharacteristic.PROPERTY_INDICATE,
+        cccdUuid = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"),
+    )
+
+    @Test
     fun transportEventHubBroadcastsReliableEventsToAllCollectors() = runTest {
         val hub = TransportEventHub()
         val first = async { hub.events.take(40).toList() }
         val second = async { hub.events.take(40).toList() }
         runCurrent()
-        repeat(40) { hub.emit(V1TransportEvent.Authenticated) }
+        repeat(40) { hub.emit(V1TransportEvent.Authenticated(connection)) }
         runCurrent()
         assertEquals(40, first.await().size)
         assertEquals(40, second.await().size)
         hub.close()
+    }
+
+    @Test
+    fun transportEventHubRetainsMoreThan128TerminalEventsAcrossDisconnect() = runTest {
+        val hub = TransportEventHub()
+        repeat(130) { hub.emit(V1TransportEvent.Authenticated(connection)) }
+        hub.emit(V1TransportEvent.Disconnected(connection, V1DisconnectReason.LINK_LOSS))
+
+        val received = async { hub.events.take(131).toList() }
+        runCurrent()
+
+        assertEquals(130, received.await().count { it == V1TransportEvent.Authenticated(connection) })
+        hub.close()
+    }
+
+    @Test
+    fun disconnectedDropsOnlyPendingWifiStatus() = runTest {
+        val hub = TransportEventHub()
+        hub.emit(
+            V1TransportEvent.PacketReceived(
+                connection,
+                V1Packet(0xf0, V1Contract.WIFI_STATUS, V1Status.OK, ByteArray(0), event = true),
+            ),
+        )
+        hub.emit(V1TransportEvent.Authenticated(connection))
+        hub.emit(V1TransportEvent.Disconnected(connection, V1DisconnectReason.LINK_LOSS))
+
+        val received = async { hub.events.take(2).toList() }
+        runCurrent()
+
+        assertEquals(
+            listOf(
+                V1TransportEvent.Authenticated(connection),
+                V1TransportEvent.Disconnected(connection, V1DisconnectReason.LINK_LOSS),
+            ),
+            received.await(),
+        )
+        hub.close()
+    }
+
+    @Test
+    fun slowCollectorReceivesOnlyCurrentAndLatestPendingWifiStatus() = runTest {
+        val hub = TransportEventHub()
+        val received = mutableListOf<V1TransportEvent>()
+        val firstWifi = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val collector = launch {
+            hub.events.take(3).collect { event ->
+                received += event
+                if (received.size == 1) {
+                    firstWifi.complete(Unit)
+                    release.await()
+                }
+            }
+        }
+        runCurrent()
+        fun wifi(sequence: Int) = V1TransportEvent.PacketReceived(
+            connection,
+            V1Packet(
+                0xf0,
+                V1Contract.WIFI_STATUS,
+                V1Status.OK,
+                byteArrayOf(sequence.toByte()),
+                event = true,
+            ),
+        )
+        hub.emit(wifi(0))
+        firstWifi.await()
+        repeat(130) { hub.emit(wifi(it + 1)) }
+        hub.emit(V1TransportEvent.Authenticated(connection))
+        release.complete(Unit)
+        collector.join()
+
+        assertArrayEquals(byteArrayOf(0), (received[0] as V1TransportEvent.PacketReceived).packet.payload)
+        assertArrayEquals(
+            byteArrayOf(130.toByte()),
+            (received[1] as V1TransportEvent.PacketReceived).packet.payload,
+        )
+        assertEquals(V1TransportEvent.Authenticated(connection), received[2])
+        hub.close()
+    }
+
+    @Test
+    fun pairingSignalSwitchesAwayFromInitialConnectionDeadline() = runTest {
+        val ready = CompletableDeferred<Unit>()
+        val pairingStarted = CompletableDeferred<Unit>()
+        val waiting = async { awaitReadyOrPairing(ready, pairingStarted, 20_000L) }
+
+        advanceTimeBy(19_000L)
+        pairingStarted.complete(Unit)
+
+        assertTrue(waiting.await())
+    }
+
+    @Test
+    fun ownedGattWriteBufferIsClearedWithoutMutatingSource() {
+        val source = "password".encodeToByteArray()
+        val owned = V1OwnedWriteValue(source)
+
+        owned.clear()
+
+        assertTrue(owned.bytes.all { it == 0.toByte() })
+        assertEquals("password", source.decodeToString())
+        source.fill(0)
+    }
+
+    @Test
+    fun abnormalTransportCloseDoesNotMasqueradeAsCoroutineCancellation() = runTest {
+        val waiter = CompletableDeferred<Unit>()
+        completeWaiterForClose(waiter, V1BleException("link lost"))
+
+        val failure = try {
+            waiter.await()
+            error("expected waiter failure")
+        } catch (error: Throwable) {
+            error
+        }
+
+        assertTrue(failure is V1BleException)
+        assertTrue(failure !is CancellationException)
+    }
+
+    @Test
+    fun clientFactoryCreatesIndependentClients() {
+        val factory = DeviceLinkClientFactory { V1DeviceLinkClient(FakeV1Transport { ByteArray(0) }) }
+        val first = factory.create()
+        val second = factory.create()
+
+        assertNotSame(first, second)
+        first.close()
+        second.close()
+    }
+
+    @Test
+    fun selectingDifferentAddressDisconnectsBeforeSwitching() = runTest {
+        val peer = FakeV1Transport { ByteArray(0) }
+        val client = V1DeviceLinkClient(peer)
+
+        client.connect("00:00:00:00:00:01")
+        client.connect("00:00:00:00:00:02")
+
+        assertEquals(1, peer.disconnectCount)
+        assertEquals(
+            listOf("00:00:00:00:00:01", "00:00:00:00:00:02"),
+            peer.connectedAddresses,
+        )
+        client.close()
+    }
+
+    @Test
+    fun transportConnectionCanOnlyBeReusedForRequestedAddress() {
+        val current = V1ConnectionIdentity("00:00:00:00:00:01", 4L)
+
+        assertTrue(canReuseV1Connection(current, "00:00:00:00:00:01", hasGatt = true, ready = true))
+        assertTrue(!canReuseV1Connection(current, "00:00:00:00:00:02", hasGatt = true, ready = true))
+        assertTrue(!canReuseV1Connection(current, current.address, hasGatt = false, ready = true))
+        assertTrue(!canReuseV1Connection(current, current.address, hasGatt = true, ready = false))
+    }
+
+    @Test
+    fun advertisingRequiresComplete128BitUuidList() {
+        val complete = byteArrayOf(17, 0x07) +
+            "316a7b2f4c9c049c444ff665108c2a8f".chunked(2)
+                .map { it.toInt(16).toByte() }
+                .toByteArray()
+        val incomplete = complete.copyOf().also { it[1] = 0x06 }
+        val truncated = complete.copyOf(complete.size - 1)
+
+        assertTrue(advertisesCompleteV1Service(complete))
+        assertTrue(!advertisesCompleteV1Service(incomplete))
+        assertTrue(!advertisesCompleteV1Service(truncated))
+    }
+
+    @Test
+    fun responseCorrelationRejectsOpcodeAndRequestIdMismatch() {
+        val valid = V1Codec.decodeResponse(hex("820100020000"))
+        assertNull(responseCorrelationError(valid, V1Contract.GET_STATUS, 1))
+        assertTrue(responseCorrelationError(valid, V1Contract.GET_INFO, 1)?.contains("opcode") == true)
+        assertTrue(responseCorrelationError(valid, V1Contract.GET_STATUS, 2)?.contains("request ID") == true)
     }
 
     @Test
@@ -259,6 +484,7 @@ class DeviceLinkV1Test {
         assertEquals(1L, client.scan())
 
         val event = V1TransportEvent.PacketReceived(
+            peer.currentConnection ?: error("missing test connection"),
             V1Codec.decodeResponse(hex("f003020000000400")),
         )
         peer.emit(event)
@@ -310,7 +536,7 @@ class DeviceLinkV1Test {
         }
         val client = V1DeviceLinkClient(peer)
 
-        val snapshot = client.syncAfterConnect()
+        val snapshot = (client.syncAfterConnect() as V1SyncResult.Ready).snapshot
         assertEquals(V1Info(1, 0, 2, 3, 4, true, 498), snapshot.info)
         assertEquals(7L, snapshot.operation?.operationId)
         assertEquals(Operation.SCAN, snapshot.operation?.operation)
@@ -347,13 +573,27 @@ class DeviceLinkV1Test {
         }
         val client = V1DeviceLinkClient(peer)
 
-        val snapshot = client.syncAfterConnect()
+        val snapshot = (client.syncAfterConnect() as V1SyncResult.Ready).snapshot
         assertEquals(Operation.SCAN, snapshot.operation?.operation)
         assertEquals(OperationPhase.ACTIVE, snapshot.operation?.phase)
         assertEquals(WifiState.IDLE, snapshot.wifi.state)
         assertTrue(peer.requests.none { it[0].toInt() == V1Contract.ACK_OPERATION })
         assertTrue(!client.ackTerminalIfNeeded(snapshot.operation))
         assertTrue(peer.requests.none { it[0].toInt() == V1Contract.ACK_OPERATION })
+        client.close()
+    }
+
+    @Test
+    fun syncWithSmallMtuStopsAfterGetInfo() = runTest {
+        val peer = FakeV1Transport(attMtu = 497) { request ->
+            echoResponse(request, hex("810100010002030401f201"))
+        }
+        val client = V1DeviceLinkClient(peer)
+
+        val result = client.syncAfterConnect()
+
+        assertTrue(result is V1SyncResult.MtuTooSmall)
+        assertEquals(listOf(V1Contract.GET_INFO), peer.requests.map { it[0].toInt() and 0xff })
         client.close()
     }
 
@@ -398,23 +638,26 @@ class DeviceLinkV1Test {
     }
 
     @Test
-    fun indicationPendingRetriesWithoutDisconnect() = runTest {
+    fun clientDelegatesAttRetryToTransportAndRetiresFailedLink() = runTest {
         var writes = 0
-        val peer = FakeV1Transport { request ->
+        val peer = FakeV1Transport {
             writes += 1
-            if (writes == 1) throw V1AttException(V1Contract.ATT_TX_INDICATION_PENDING)
-            response(request, V1Status.OK, getStatusPayload())
+            throw V1AttException(V1Contract.ATT_TX_INDICATION_PENDING)
         }
         val client = V1DeviceLinkClient(peer)
 
-        assertEquals(WifiState.CONNECTED, client.getStatus().state)
-        assertEquals(2, writes)
-        assertEquals(1, peer.connectCount)
+        assertThrows(V1AttException::class.java) { kotlinx.coroutines.runBlocking { client.getStatus() } }
+        assertEquals(1, writes)
+        try {
+            client.getStatus()
+        } catch (_: V1AttException) {
+        }
+        assertEquals(2, peer.connectCount)
         client.close()
     }
 
     @Test
-    fun pairingAttErrorDoesNotRetireConnection() = runTest {
+    fun unhandledPairingAttErrorRetiresConnection() = runTest {
         val peer = FakeV1Transport {
             throw V1AttException(V1Contract.ATT_INSUFFICIENT_AUTHENTICATION)
         }
@@ -431,7 +674,7 @@ class DeviceLinkV1Test {
             client.getStatus()
         } catch (_: V1AttException) {
         }
-        assertEquals(1, peer.connectCount)
+        assertEquals(2, peer.connectCount)
         client.close()
     }
 
@@ -489,9 +732,7 @@ class DeviceLinkV1Test {
         val pairing = V1PairingStateMachine()
         pairing.begin()
         pairing.systemPairingStarted()
-        pairing.passkeyShown(42)
-        assertEquals(42, pairing.state.value.passkey)
-        assertEquals(V1PairingPhase.VERIFYING_PASSKEY, pairing.state.value.phase)
+        assertEquals(V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION, pairing.state.value.phase)
         pairing.authenticated()
         assertEquals(V1PairingPhase.AUTHENTICATED, pairing.state.value.phase)
         pairing.failed("mismatch")
@@ -634,17 +875,38 @@ class DeviceLinkV1Test {
 }
 
 internal class FakeV1Transport(
+    override var attMtu: Int = V1Contract.REQUIRED_ATT_MTU,
+    var candidates: List<V1DeviceCandidate> = listOf(
+        V1DeviceCandidate("00:11:22:33:44:55", "Test device", -45, false),
+    ),
     private val handler: suspend (ByteArray) -> ByteArray,
 ) : V1Transport {
     private val mutableEvents = MutableSharedFlow<V1TransportEvent>(replay = 1)
     override val events: Flow<V1TransportEvent> = mutableEvents
     val requests = mutableListOf<ByteArray>()
     var connectCount = 0
-    var lastPairingConfirmation: Boolean? = null
+    var disconnectCount = 0
+    var connectFailuresRemaining = 0
+    var closed = false
+    val connectedAddresses = mutableListOf<String>()
+    var currentConnection: V1ConnectionIdentity? = null
+        private set
+    private var generation = 0L
 
-    override suspend fun connect() {
+    override suspend fun discoverDevices(): List<V1DeviceCandidate> = candidates
+
+    override suspend fun connect(address: String): V1ConnectionIdentity {
         connectCount += 1
-        mutableEvents.emit(V1TransportEvent.Connected)
+        connectedAddresses += address
+        if (connectFailuresRemaining > 0) {
+            connectFailuresRemaining -= 1
+            throw V1BleException("scripted connect failure")
+        }
+        generation += 1
+        val identity = V1ConnectionIdentity(address, generation)
+        currentConnection = identity
+        mutableEvents.emit(V1TransportEvent.Connected(identity))
+        return identity
     }
 
     override suspend fun exchange(request: ByteArray): ByteArray {
@@ -653,11 +915,15 @@ internal class FakeV1Transport(
     }
 
     override suspend fun disconnect() {
-        mutableEvents.emit(V1TransportEvent.Disconnected)
+        disconnectCount += 1
+        currentConnection?.let {
+            mutableEvents.emit(V1TransportEvent.Disconnected(it, V1DisconnectReason.REQUESTED))
+        }
+        currentConnection = null
     }
 
-    override fun confirmPairing(accepted: Boolean) {
-        lastPairingConfirmation = accepted
+    override fun close() {
+        closed = true
     }
 
     suspend fun emit(event: V1TransportEvent) {

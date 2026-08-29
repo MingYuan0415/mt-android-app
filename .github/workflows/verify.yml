@@ -22,5 +22,11 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Unit tests and contract pin
-        run: ./gradlew --no-daemon testDebugUnitTest lintDebug verifyContractPin
+      - name: Build, test, lint, and verify contract pin
+        run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest verifyContractPin
+
+      - name: Verify contract schema
+        run: python contracts/device_link/tooling/check.py
+
+      - name: Verify clean generated diff
+        run: git diff --check

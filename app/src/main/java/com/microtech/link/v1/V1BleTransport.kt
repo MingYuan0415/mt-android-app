@@ -20,6 +20,7 @@ import android.content.IntentFilter
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.util.Log
 import androidx.core.content.ContextCompat
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -35,11 +36,92 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.flow.channelFlow
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.selects.select
 
 class V1BleException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+private val V1_SERVICE_UUID_LE = "316a7b2f4c9c049c444ff665108c2a8f"
+    .chunked(2)
+    .map { it.toInt(16).toByte() }
+    .toByteArray()
+
+internal fun advertisesCompleteV1Service(raw: ByteArray): Boolean {
+    var offset = 0
+    var found = false
+    while (offset < raw.size) {
+        val length = raw[offset].toInt() and 0xff
+        if (length == 0) break
+        val end = offset + 1 + length
+        if (length < 1 || end > raw.size) return false
+        val type = raw[offset + 1].toInt() and 0xff
+        if (type == 0x07) {
+            val dataStart = offset + 2
+            val dataLength = length - 1
+            if (dataLength % 16 != 0) return false
+            var uuidOffset = dataStart
+            while (uuidOffset < end) {
+                if (raw.copyOfRange(uuidOffset, uuidOffset + 16).contentEquals(V1_SERVICE_UUID_LE)) {
+                    found = true
+                }
+                uuidOffset += 16
+            }
+        }
+        offset = end
+    }
+    return found
+}
+
+/**
+ * Snapshot of the discoverable parts of the v1 GATT profile.
+ *
+ * Android does not expose the server's characteristic/descriptor security
+ * permissions in a way that can be used as a reliable remote-profile check.
+ * Security is therefore validated by the protected ATT operations below.
+ */
+internal data class V1GattProfileSnapshot(
+    val targetServiceCount: Int,
+    val serviceUuid: UUID?,
+    val characteristicUuids: List<UUID>,
+    val commandUuid: UUID?,
+    val commandProperties: Int?,
+    val eventUuid: UUID?,
+    val eventProperties: Int?,
+    val cccdUuid: UUID?,
+)
+
+internal fun validateV1GattProfile(profile: V1GattProfileSnapshot): String? {
+    if (profile.targetServiceCount != 1) {
+        return "expected exactly one v1 service, found ${profile.targetServiceCount}"
+    }
+    if (profile.serviceUuid != UUID.fromString(V1Contract.SERVICE_UUID)) {
+        return "service UUID mismatch"
+    }
+    if (profile.characteristicUuids.size != 2 ||
+        profile.characteristicUuids.toSet() != setOf(
+            UUID.fromString(V1Contract.COMMAND_RX_UUID),
+            UUID.fromString(V1Contract.SERVER_TX_UUID),
+        )
+    ) {
+        return "v1 characteristic UUID/count mismatch"
+    }
+    if (profile.commandUuid != UUID.fromString(V1Contract.COMMAND_RX_UUID) ||
+        profile.commandProperties?.and(BluetoothGattCharacteristic.PROPERTY_WRITE) !=
+            BluetoothGattCharacteristic.PROPERTY_WRITE
+    ) {
+        return "command characteristic does not support Write Request"
+    }
+    if (profile.eventUuid != UUID.fromString(V1Contract.SERVER_TX_UUID) ||
+        profile.eventProperties?.and(BluetoothGattCharacteristic.PROPERTY_INDICATE) !=
+            BluetoothGattCharacteristic.PROPERTY_INDICATE
+    ) {
+        return "server_tx characteristic does not support Indicate"
+    }
+    if (profile.cccdUuid != UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")) {
+        return "authenticated indication CCCD is missing or has the wrong UUID"
+    }
+    return null
+}
 
 /** Reliable broadcast hub with latest-only coalescing for WIFI_STATUS events. */
 internal class TransportEventHub {
@@ -54,7 +136,7 @@ internal class TransportEventHub {
     private var pendingWifi: V1TransportEvent? = null
     private var closed = false
 
-    val events: Flow<V1TransportEvent> = channelFlow {
+    val events: Flow<V1TransportEvent> = flow {
         val subscriber = Subscriber()
         synchronized(lock) {
             if (closed) {
@@ -67,20 +149,15 @@ internal class TransportEventHub {
                 pendingWifi = null
             }
         }
-        val reader = launch {
-            for (ignored in subscriber.signal) {
-                while (true) {
-                    val event = synchronized(lock) {
-                        if (subscriber.queue.isEmpty()) null else subscriber.queue.removeFirst()
-                    } ?: break
-                    send(event)
-                }
+        if (subscriber.queue.isNotEmpty()) subscriber.signal.trySend(Unit)
+        try {
+            while (true) {
+                val event = receiveNext(subscriber) ?: break
+                emit(event)
             }
-        }
-        awaitClose {
+        } finally {
             synchronized(lock) { subscribers -= subscriber }
             subscriber.signal.close()
-            reader.cancel()
         }
     }
 
@@ -88,21 +165,25 @@ internal class TransportEventHub {
         val targets = synchronized(lock) {
             if (closed) return
             if (event is V1TransportEvent.Disconnected) {
-                pending.clear()
-                pendingWifi = null
+                if (pendingWifi?.connection == event.connection) pendingWifi = null
             }
             if (subscribers.isEmpty()) {
                 if (event.isWifiStatusEvent()) {
                     pendingWifi = event
                 } else {
                     pending.addLast(event)
-                    while (pending.size > 128) pending.removeFirst()
                 }
                 return
             }
             subscribers.toList().onEach { subscriber ->
                 if (event.isWifiStatusEvent()) {
-                    subscriber.queue.removeAll { it.isWifiStatusEvent() }
+                    subscriber.queue.removeAll {
+                        it.isWifiStatusEvent() && it.connection == event.connection
+                    }
+                } else if (event is V1TransportEvent.Disconnected) {
+                    subscriber.queue.removeAll {
+                        it.isWifiStatusEvent() && it.connection == event.connection
+                    }
                 }
                 subscriber.queue.addLast(event)
             }
@@ -122,18 +203,94 @@ internal class TransportEventHub {
     private fun V1TransportEvent.isWifiStatusEvent(): Boolean =
         this is V1TransportEvent.PacketReceived && packet.event &&
             packet.requestId == V1Contract.WIFI_STATUS
+
+    private suspend fun receiveNext(subscriber: Subscriber): V1TransportEvent? {
+        while (true) {
+            synchronized(lock) {
+                if (subscriber.queue.isNotEmpty()) return subscriber.queue.removeFirst()
+                if (closed) return null
+            }
+            if (subscriber.signal.receiveCatching().isClosed) return null
+        }
+    }
 }
+
+internal class V1OwnedWriteValue(source: ByteArray) {
+    val bytes: ByteArray = source.copyOf()
+
+    fun clear() {
+        bytes.fill(0)
+    }
+}
+
+internal fun <T> completeWaiterForClose(
+    waiter: CompletableDeferred<T>?,
+    failure: Throwable,
+) {
+    // TimeoutCancellationException is an internal deadline signal. Expose it
+    // as a domain failure to waiters; only caller-driven cancellation should
+    // cancel their coroutine.
+    if (failure is CancellationException && failure !is TimeoutCancellationException) {
+        waiter?.cancel(failure)
+    }
+    else waiter?.completeExceptionally(failure)
+}
+
+private data class PendingExchange(
+    val opcode: Int,
+    val requestId: Int,
+    val writeWaiter: CompletableDeferred<Unit>,
+    val responseWaiter: CompletableDeferred<ByteArray>,
+) {
+    var writeValue: V1OwnedWriteValue? = null
+
+    fun clearWriteValue() {
+        writeValue?.clear()
+        writeValue = null
+    }
+}
+
+internal fun responseCorrelationError(packet: V1Packet, opcode: Int, requestId: Int): String? = when {
+    packet.event -> "event packet cannot complete a command exchange"
+    packet.opcode != (opcode or V1Contract.RESPONSE_OPCODE_MASK) ->
+        "response opcode mismatch: expected 0x${(opcode or V1Contract.RESPONSE_OPCODE_MASK).toString(16)}, " +
+            "received 0x${packet.opcode.toString(16)}"
+    packet.requestId != requestId ->
+        "response request ID mismatch: expected $requestId, received ${packet.requestId}"
+    else -> null
+}
+
+internal suspend fun awaitReadyOrPairing(
+    ready: CompletableDeferred<Unit>,
+    pairingStarted: CompletableDeferred<Unit>,
+    timeoutMillis: Long,
+): Boolean = withTimeout(timeoutMillis) {
+    select {
+        ready.onAwait { false }
+        pairingStarted.onAwait { true }
+    }
+}
+
+internal fun canReuseV1Connection(
+    current: V1ConnectionIdentity?,
+    requestedAddress: String,
+    hasGatt: Boolean,
+    ready: Boolean,
+): Boolean = current != null && hasGatt && ready &&
+    current.address.equals(requestedAddress, ignoreCase = true)
 
 /**
  * Minimal Android GATT adapter for Device Link v1. It deliberately exposes
  * complete value writes/indications and has no frame reassembly or crypto.
- * Numeric Comparison is confirmed in-app via ACTION_PAIRING_REQUEST;
- * Android stores the resulting bond.
+ * Numeric Comparison is completed by the Android system pairing UI and the
+ * device's local confirmation control. This app only observes bond state;
+ * it does not intercept pairing broadcasts or call privileged confirmation APIs.
  */
 class V1BleTransport(
     context: Context,
-    private val targetAddress: String? = null,
+    private val discoveryMillis: Long = 3_000L,
     private val connectTimeoutMillis: Long = 20_000L,
+    private val pairingTimeoutMillis: Long = 120_000L,
     private val commandTimeoutMillis: Long = 12_000L,
 ) : V1Transport {
     private val appContext = context.applicationContext
@@ -152,50 +309,66 @@ class V1BleTransport(
     private var commandCharacteristic: BluetoothGattCharacteristic? = null
     private var eventCharacteristic: BluetoothGattCharacteristic? = null
     private var ready: CompletableDeferred<Unit>? = null
-    private var pendingWrite: CompletableDeferred<Unit>? = null
-    private var pendingResponse: CompletableDeferred<ByteArray>? = null
+    private var pendingExchange: PendingExchange? = null
     private var scanner: BluetoothLeScanner? = null
     private var scanCallback: ScanCallback? = null
     private var negotiatedMtu = V1Contract.MIN_ATT_MTU
     private var mtuRequestSent = false
     private var cccdStarted = false
     private var bondReceiverRegistered = false
-    private var pairingReceiverRegistered = false
+    private var pairingStartedWaiter: CompletableDeferred<Unit>? = null
     private var bondWaiter: CompletableDeferred<Unit>? = null
     private var cccdWaiter: CompletableDeferred<Unit>? = null
-    private var pendingPairingDevice: BluetoothDevice? = null
-    private var connectingDevice: BluetoothDevice? = null
     private var connectionGeneration = 0L
     private var disconnectedGeneration = -1L
+    private var authenticatedGeneration = -1L
+    private var connectedGeneration = -1L
+    private var currentIdentity: V1ConnectionIdentity? = null
     private val handler = Handler(Looper.getMainLooper())
     private val mtuSettleRunnable = Runnable {
         val start = synchronized(gattLock) { !cccdStarted && mtuRequestSent }
         if (start) startCccdWrite()
     }
 
-    override suspend fun connect() = operationMutex.withLock {
+    override suspend fun discoverDevices(): List<V1DeviceCandidate> = operationMutex.withLock {
         check(!closed.get()) { "v1 BLE transport is closed" }
-        val alreadyConnected = synchronized(gattLock) {
-            gatt != null && (ready == null || ready?.isCompleted == true)
-        }
-        if (alreadyConnected) return@withLock
+        scanForDevices()
+    }
 
-        val device = try {
-            targetAddress?.let {
-                runCatching { adapter.getRemoteDevice(it) }
-                    .getOrElse { throw V1BleException("invalid BLE address", it) }
-            } ?: scanForDevice()
-        } catch (error: TimeoutCancellationException) {
-            throw V1TimeoutException("v1 BLE scan timed out", error)
+    override suspend fun connect(address: String): V1ConnectionIdentity = operationMutex.withLock {
+        check(!closed.get()) { "v1 BLE transport is closed" }
+        val reusable = synchronized(gattLock) {
+            currentIdentity?.takeIf {
+                canReuseV1Connection(
+                    current = it,
+                    requestedAddress = address,
+                    hasGatt = gatt != null,
+                    ready = ready == null || ready?.isCompleted == true,
+                )
+            }
         }
+        if (reusable != null) return@withLock reusable
+        if (synchronized(gattLock) { gatt != null }) {
+            closeGatt(V1DisconnectReason.REQUESTED)
+        }
+
+        val device = runCatching { adapter.getRemoteDevice(address) }
+            .getOrElse { throw V1BleException("invalid BLE address", it) }
         val connected = CompletableDeferred<Unit>()
+        val pairingStarted = CompletableDeferred<Unit>()
+        val bonded = CompletableDeferred<Unit>()
+        val initiallyBonded = isDeviceBonded(device)
+        val identity: V1ConnectionIdentity
         synchronized(gattLock) {
-            connectingDevice = device
             ready = connected
             connectionGeneration += 1
+            identity = V1ConnectionIdentity(device.address, connectionGeneration)
+            currentIdentity = identity
+            pairingStartedWaiter = pairingStarted
+            bondWaiter = bonded
+            if (initiallyBonded) bonded.complete(Unit)
         }
         ensureBondReceiver()
-        ensurePairingReceiver()
         @SuppressLint("MissingPermission")
         val created = device.connectGatt(
             appContext,
@@ -204,144 +377,190 @@ class V1BleTransport(
             BluetoothDevice.TRANSPORT_LE,
         )
         if (created == null) {
-            synchronized(gattLock) {
-                connectingDevice = null
-                ready = null
-            }
-            throw V1BleException("connectGatt returned null")
+            val error = V1BleException("connectGatt returned null")
+            closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
+            throw error
         }
         synchronized(gattLock) { gatt = created }
+        var pairingDetected = false
+        var attAuthenticationFailure: Throwable? = null
         try {
-            withTimeout(connectTimeoutMillis) { connected.await() }
+            pairingDetected = awaitReadyOrPairing(connected, pairingStarted, connectTimeoutMillis)
         } catch (error: TimeoutCancellationException) {
-            closeGatt()
+            closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
             throw V1TimeoutException("v1 BLE connection timed out", error)
         } catch (error: CancellationException) {
-            closeGatt()
+            closeGatt(V1DisconnectReason.REQUESTED, error)
             throw error
         } catch (error: Throwable) {
             val att = attStatusOf(error)
             if (att != V1Contract.ATT_INSUFFICIENT_AUTHENTICATION &&
                 att != V1Contract.ATT_INSUFFICIENT_ENCRYPTION
             ) {
-                closeGatt()
+                closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
                 throw V1BleException("v1 BLE connection failed", error)
             }
+            pairingDetected = true
+            attAuthenticationFailure = error
+        }
+        if (pairingDetected) {
             try {
-                withTimeout(connectTimeoutMillis) { awaitBonded() }
-                enableIndicationsLocked()
+                withTimeout(pairingTimeoutMillis) {
+                    awaitBonded(identity)
+                    if (attAuthenticationFailure != null) {
+                        enableIndicationsLocked()
+                    } else {
+                        try {
+                            connected.await()
+                        } catch (error: Throwable) {
+                            val att = attStatusOf(error)
+                            if (att == V1Contract.ATT_INSUFFICIENT_AUTHENTICATION ||
+                                att == V1Contract.ATT_INSUFFICIENT_ENCRYPTION
+                            ) {
+                                enableIndicationsLocked()
+                            } else {
+                                throw error
+                            }
+                        }
+                    }
+                }
             } catch (retryError: TimeoutCancellationException) {
-                closeGatt()
-                throw V1TimeoutException("v1 BLE connection timed out", retryError)
+                emitEvent(V1TransportEvent.PairingFailed(identity, "System pairing confirmation timed out"))
+                closeGatt(V1DisconnectReason.PAIRING_FAILED, retryError)
+                Log.w(TAG, "pairing phase=TIMEOUT timeoutMs=$pairingTimeoutMillis")
+                throw V1TimeoutException("system pairing confirmation timed out", retryError)
             } catch (retryError: CancellationException) {
-                closeGatt()
+                closeGatt(V1DisconnectReason.REQUESTED, retryError)
                 throw retryError
             } catch (retryError: Throwable) {
-                closeGatt()
+                closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, retryError)
                 throw V1BleException("v1 BLE connection failed", retryError)
             }
         }
-        @SuppressLint("MissingPermission")
-        val bonded = synchronized(gattLock) { gatt?.device?.bondState == BluetoothDevice.BOND_BONDED }
-        if (bonded) {
-            emitEvent(V1TransportEvent.Authenticated)
+        val connectedDevice = synchronized(gattLock) { gatt?.device }
+        val isBonded = try {
+            connectedDevice?.let(::isDeviceBonded) == true
+        } catch (error: V1BleException) {
+            closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
+            throw error
         }
-        emitEvent(V1TransportEvent.Connected)
+        if (!isBonded) {
+            val error = V1BleException("v1 security gate allowed an unbonded connection")
+            closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
+            throw error
+        }
+        emitAuthenticatedOnce(identity)
+        emitConnectedOnce(identity)
+        identity
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun isDeviceBonded(device: BluetoothDevice): Boolean = try {
+        device.bondState == BluetoothDevice.BOND_BONDED
+    } catch (error: SecurityException) {
+        throw V1BleException("Bluetooth connect permission is unavailable", error)
     }
 
     override suspend fun exchange(request: ByteArray): ByteArray = operationMutex.withLock {
         require(request.size in V1Contract.REQUEST_HEADER_BYTES..V1Contract.MAX_ATT_VALUE_BYTES) {
             "request length outside v1 value budget"
         }
-        var attempt = 0
+        var indicationPendingRetries = 0
+        var cccdRetries = 0
+        var authenticationRetries = 0
         while (true) {
             val response = CompletableDeferred<ByteArray>()
             val write = CompletableDeferred<Unit>()
+            val opcode = request[0].toInt() and 0xff
+            val requestId = request[1].toInt() and 0xff
+            val exchange = PendingExchange(opcode, requestId, write, response)
             val activeGatt: BluetoothGatt
             val characteristic: BluetoothGattCharacteristic
+            val identity: V1ConnectionIdentity
             synchronized(gattLock) {
                 activeGatt = gatt ?: throw V1BleException("v1 BLE is not connected")
+                identity = currentIdentity ?: throw V1BleException("v1 connection identity is unavailable")
                 characteristic = commandCharacteristic
                     ?: throw V1BleException("v1 command characteristic is unavailable")
-                pendingResponse = response
-                pendingWrite = write
+                check(pendingExchange == null) { "another v1 exchange is already pending" }
+                pendingExchange = exchange
             }
             try {
-                val accepted = activeGatt.writeCommand(characteristic, request)
+                val writeValue = V1OwnedWriteValue(request)
+                exchange.writeValue = writeValue
+                val accepted = activeGatt.writeCommand(characteristic, writeValue.bytes)
                 if (!accepted) throw V1BleException("command write was rejected by Android")
                 return@withLock withTimeout(commandTimeoutMillis) {
                     write.await()
                     response.await()
                 }
             } catch (error: TimeoutCancellationException) {
+                closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
                 throw V1TimeoutException("v1 BLE command timed out", error)
             } catch (error: CancellationException) {
+                closeGatt(V1DisconnectReason.REQUESTED, error)
                 throw error
             } catch (error: V1AttException) {
                 when {
-                    error.attStatus == V1Contract.ATT_TX_INDICATION_PENDING && attempt < 2 -> {
-                        attempt += 1
-                        delay(50L * attempt)
+                    error.attStatus == V1Contract.ATT_TX_INDICATION_PENDING &&
+                        indicationPendingRetries < 2 -> {
+                        indicationPendingRetries += 1
+                        delay(50L * indicationPendingRetries)
                         continue
                     }
-                    error.attStatus == V1Contract.ATT_CCCD_NOT_ENABLED && attempt < 2 -> {
-                        attempt += 1
+                    error.attStatus == V1Contract.ATT_CCCD_NOT_ENABLED && cccdRetries < 1 -> {
+                        cccdRetries += 1
                         enableIndicationsLocked()
                         continue
                     }
                     (error.attStatus == V1Contract.ATT_INSUFFICIENT_AUTHENTICATION ||
                         error.attStatus == V1Contract.ATT_INSUFFICIENT_ENCRYPTION) &&
-                        attempt < 1 -> {
-                        attempt += 1
-                        emitEvent(V1TransportEvent.PairingRequired(null))
-                        withTimeout(connectTimeoutMillis) { awaitBonded() }
+                        authenticationRetries < 1 -> {
+                        authenticationRetries += 1
+                        try {
+                            withTimeout(pairingTimeoutMillis) { awaitBonded(identity) }
+                        } catch (timeout: TimeoutCancellationException) {
+                            emitEvent(
+                                V1TransportEvent.PairingFailed(
+                                    identity,
+                                    "System pairing confirmation timed out",
+                                ),
+                            )
+                            Log.w(TAG, "pairing phase=TIMEOUT timeoutMs=$pairingTimeoutMillis")
+                            closeGatt(V1DisconnectReason.PAIRING_FAILED, timeout)
+                            throw V1TimeoutException("system pairing confirmation timed out", timeout)
+                        }
                         continue
                     }
-                    else -> throw error
+                    else -> {
+                        closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
+                        throw error
+                    }
                 }
             } catch (error: Throwable) {
+                closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
                 throw if (error is V1BleException || error is V1TimeoutException) error else V1BleException(
                     "v1 BLE command exchange failed",
                     error,
                 )
             } finally {
                 synchronized(gattLock) {
-                    if (pendingResponse === response) pendingResponse = null
-                    if (pendingWrite === write) pendingWrite = null
+                    if (pendingExchange === exchange) pendingExchange = null
                 }
+                exchange.clearWriteValue()
             }
         }
         error("unreachable")
     }
 
     override suspend fun disconnect() = operationMutex.withLock {
-        closeGatt()
-    }
-
-    @SuppressLint("MissingPermission")
-    override fun confirmPairing(accepted: Boolean) {
-        val device = synchronized(gattLock) {
-            val current = pendingPairingDevice
-            pendingPairingDevice = null
-            current
-        } ?: return
-        val confirmed = runCatching { device.setPairingConfirmation(accepted) }.isSuccess
-        if (!confirmed) {
-            emitEvent(V1TransportEvent.PairingFailed("Pairing confirmation was rejected"))
-            synchronized(gattLock) { bondWaiter }?.completeExceptionally(
-                V1BleException("Pairing confirmation failed"),
-            )
-            return
-        }
-        if (!accepted) {
-            emitEvent(V1TransportEvent.PairingFailed("Pairing rejected"))
-        }
+        closeGatt(V1DisconnectReason.REQUESTED)
     }
 
     override fun close() {
         if (closed.compareAndSet(false, true)) {
             stopScan()
-            closeGatt()
+            closeGatt(V1DisconnectReason.CLOSED)
             eventHub.close()
         }
     }
@@ -350,22 +569,59 @@ class V1BleTransport(
         eventHub.emit(event)
     }
 
-    private suspend fun scanForDevice(): BluetoothDevice = withTimeout(connectTimeoutMillis) {
+    @SuppressLint("MissingPermission")
+    private suspend fun scanForDevices(): List<V1DeviceCandidate> =
         suspendCancellableCoroutine { continuation ->
             val scanner = adapter.bluetoothLeScanner
                 ?: run {
                     continuation.resumeWithException(V1BleException("BLE scanner unavailable"))
                     return@suspendCancellableCoroutine
                 }
-            val callback = object : ScanCallback() {
-                override fun onScanResult(callbackType: Int, result: ScanResult) {
-                    if (result.scanRecord?.serviceUuids?.any { it.uuid == SERVICE_UUID } == true) {
-                        stopScan(scanner, this)
-                        if (continuation.isActive) continuation.resume(result.device)
-                    }
+            val candidates = LinkedHashMap<String, V1DeviceCandidate>()
+            lateinit var callback: ScanCallback
+            val finish = Runnable {
+                stopScan(scanner, callback)
+                if (continuation.isActive) {
+                    continuation.resume(
+                        candidates.values.sortedWith(
+                            compareByDescending<V1DeviceCandidate> { it.bonded }
+                                .thenByDescending { it.rssiDbm },
+                        ),
+                    )
+                }
+            }
+            fun record(result: ScanResult) {
+                val scanRecord = result.scanRecord ?: return
+                if (!advertisesCompleteV1Service(scanRecord.bytes)) return
+                val address = result.device.address
+                val bonded = try {
+                    isDeviceBonded(result.device)
+                } catch (error: V1BleException) {
+                    handler.removeCallbacks(finish)
+                    stopScan(scanner, callback)
+                    if (continuation.isActive) continuation.resumeWithException(error)
+                    return
+                }
+                val candidate = V1DeviceCandidate(
+                    address = address,
+                    name = scanRecord.deviceName ?: runCatching { result.device.name }.getOrNull(),
+                    rssiDbm = result.rssi.coerceIn(-127, 127),
+                    bonded = bonded,
+                )
+                val previous = candidates[address]
+                if (previous == null || candidate.rssiDbm > previous.rssiDbm) {
+                    candidates[address] = candidate
+                }
+            }
+            callback = object : ScanCallback() {
+                override fun onScanResult(callbackType: Int, result: ScanResult) = record(result)
+
+                override fun onBatchScanResults(results: MutableList<ScanResult>) {
+                    results.forEach(::record)
                 }
 
                 override fun onScanFailed(errorCode: Int) {
+                    handler.removeCallbacks(finish)
                     stopScan(scanner, this)
                     if (continuation.isActive) continuation.resumeWithException(
                         V1BleException("BLE scan failed: $errorCode"),
@@ -382,11 +638,18 @@ class V1BleTransport(
                     .setServiceUuid(ParcelUuid(SERVICE_UUID))
                     .build(),
             )
-            @SuppressLint("MissingPermission")
-            scanner.startScan(filters, settings, callback)
-            continuation.invokeOnCancellation { stopScan(scanner, callback) }
+            runCatching { scanner.startScan(filters, settings, callback) }
+                .onFailure {
+                    stopScan(scanner, callback)
+                    continuation.resumeWithException(V1BleException("BLE scan could not start", it))
+                    return@suspendCancellableCoroutine
+                }
+            handler.postDelayed(finish, discoveryMillis)
+            continuation.invokeOnCancellation {
+                handler.removeCallbacks(finish)
+                stopScan(scanner, callback)
+            }
         }
-    }
 
     private fun stopScan() {
         val activeScanner = scanner
@@ -404,11 +667,15 @@ class V1BleTransport(
     }
 
     @SuppressLint("MissingPermission")
-    private fun closeGatt() {
+    private fun closeGatt(
+        reason: V1DisconnectReason,
+        cause: Throwable? = null,
+    ) {
         val current: BluetoothGatt?
+        val identity: V1ConnectionIdentity?
         val readyWaiter: CompletableDeferred<Unit>?
-        val writeWaiter: CompletableDeferred<Unit>?
-        val responseWaiter: CompletableDeferred<ByteArray>?
+        val exchange: PendingExchange?
+        val pairingStarted: CompletableDeferred<Unit>?
         val bond: CompletableDeferred<Unit>?
         val cccd: CompletableDeferred<Unit>?
         val shouldEmitDisconnected: Boolean
@@ -416,38 +683,42 @@ class V1BleTransport(
             handler.removeCallbacks(mtuSettleRunnable)
             current = gatt
             gatt = null
+            identity = currentIdentity
+            currentIdentity = null
             commandCharacteristic = null
             eventCharacteristic = null
             negotiatedMtu = V1Contract.MIN_ATT_MTU
             mtuRequestSent = false
             cccdStarted = false
-            pendingPairingDevice = null
-            connectingDevice = null
+            pairingStarted = pairingStartedWaiter
+            pairingStartedWaiter = null
             bond = bondWaiter
             bondWaiter = null
             cccd = cccdWaiter
             cccdWaiter = null
             readyWaiter = ready
             ready = null
-            writeWaiter = pendingWrite
-            pendingWrite = null
-            responseWaiter = pendingResponse
-            pendingResponse = null
-            shouldEmitDisconnected = current != null && disconnectedGeneration != connectionGeneration
-            if (shouldEmitDisconnected) disconnectedGeneration = connectionGeneration
+            exchange = pendingExchange
+            pendingExchange = null
+            shouldEmitDisconnected = identity != null && disconnectedGeneration != identity.generation
+            if (shouldEmitDisconnected) disconnectedGeneration = checkNotNull(identity).generation
         }
         unregisterBondReceiver()
-        unregisterPairingReceiver()
-        readyWaiter?.cancel()
-        writeWaiter?.cancel()
-        responseWaiter?.cancel()
-        bond?.cancel()
-        cccd?.cancel()
+        val failure = cause ?: V1BleException("v1 BLE connection closed: $reason")
+        completeWaiterForClose(readyWaiter, failure)
+        completeWaiterForClose(exchange?.writeWaiter, failure)
+        completeWaiterForClose(exchange?.responseWaiter, failure)
+        completeWaiterForClose(pairingStarted, failure)
+        completeWaiterForClose(bond, failure)
+        completeWaiterForClose(cccd, failure)
+        exchange?.clearWriteValue()
         if (current != null) {
             runCatching { current.disconnect() }
             runCatching { current.close() }
         }
-        if (shouldEmitDisconnected) emitEvent(V1TransportEvent.Disconnected)
+        if (shouldEmitDisconnected && identity != null) {
+            emitEvent(V1TransportEvent.Disconnected(identity, reason))
+        }
     }
 
     private fun ensureBondReceiver() {
@@ -467,54 +738,35 @@ class V1BleTransport(
         bondReceiverRegistered = false
     }
 
-    private fun ensurePairingReceiver() {
-        if (pairingReceiverRegistered) return
-        val filter = IntentFilter(BluetoothDevice.ACTION_PAIRING_REQUEST).apply {
-            priority = 1000
+    private suspend fun awaitBonded(identity: V1ConnectionIdentity) {
+        val current = synchronized(gattLock) {
+            if (currentIdentity != identity) throw V1BleException("v1 connection changed during pairing")
+            gatt?.device ?: throw V1BleException("v1 BLE is not connected")
         }
-        ContextCompat.registerReceiver(
-            appContext,
-            pairingReceiver,
-            filter,
-            ContextCompat.RECEIVER_EXPORTED,
-        )
-        pairingReceiverRegistered = true
-    }
-
-    private fun unregisterPairingReceiver() {
-        if (!pairingReceiverRegistered) return
-        runCatching { appContext.unregisterReceiver(pairingReceiver) }
-        pairingReceiverRegistered = false
-    }
-
-    @SuppressLint("MissingPermission")
-    private suspend fun awaitBonded() {
-        val emitPairing = synchronized(gattLock) {
-            val current = gatt?.device ?: throw V1BleException("v1 BLE is not connected")
-            if (current.bondState == BluetoothDevice.BOND_BONDED) {
-                return
+        if (isDeviceBonded(current)) return
+        val waiter = synchronized(gattLock) {
+            val bonded = gatt?.device?.let(::isDeviceBonded) == true
+            if (bonded) {
+                null
+            } else {
+                val pending = bondWaiter?.takeUnless { it.isCompleted } ?: CompletableDeferred<Unit>().also {
+                    bondWaiter = it
+                }
+                pairingStartedWaiter?.complete(Unit)
+                pending
             }
-            pendingPairingDevice == null
         }
-        val waiter = CompletableDeferred<Unit>()
-        synchronized(gattLock) { bondWaiter = waiter }
-        if (emitPairing) {
-            emitEvent(V1TransportEvent.PairingRequired(null))
-        }
+        if (waiter == null) return
+        Log.i(TAG, "pairing phase=WAITING_FOR_SYSTEM_CONFIRMATION timeoutMs=$pairingTimeoutMillis")
+        emitEvent(V1TransportEvent.PairingRequired(identity))
         try {
             waiter.await()
         } finally {
             synchronized(gattLock) {
-                if (bondWaiter === waiter) bondWaiter = null
-                if (pendingPairingDevice != null && currentBondDeviceMatches(pendingPairingDevice)) {
-                    pendingPairingDevice = null
-                }
+                if (bondWaiter === waiter && waiter.isCancelled) bondWaiter = null
             }
         }
     }
-
-    private fun currentBondDeviceMatches(device: BluetoothDevice?): Boolean =
-        device != null && gatt?.device?.address.equals(device.address, ignoreCase = true)
 
     private suspend fun enableIndicationsLocked() {
         val waiter = CompletableDeferred<Unit>()
@@ -566,72 +818,41 @@ class V1BleTransport(
     }
 
     private val bondReceiver = object : BroadcastReceiver() {
-        @SuppressLint("MissingPermission")
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
             val device = intent.getParcelableExtra(
                 BluetoothDevice.EXTRA_DEVICE,
                 BluetoothDevice::class.java,
             ) ?: return
-            val (current, pendingPairing, waiter) = synchronized(gattLock) {
-                Triple(gatt?.device, pendingPairingDevice, bondWaiter)
+            val (current, identity) = synchronized(gattLock) {
+                gatt?.device to currentIdentity
             }
-            if (current == null) return
+            if (current == null || identity == null) return
             if (!device.address.equals(current.address, ignoreCase = true)) return
-            when (device.bondState) {
-                BluetoothDevice.BOND_BONDING -> if (pendingPairing == null) {
-                    emitEvent(V1TransportEvent.PairingRequired(null))
+            val bondState = try {
+                device.bondState
+            } catch (error: SecurityException) {
+                failConnection(
+                    V1BleException("Bluetooth connect permission is unavailable", error),
+                )
+                return
+            }
+            when (bondState) {
+                BluetoothDevice.BOND_BONDING -> {
+                    Log.i(TAG, "pairing phase=BONDING")
+                    synchronized(gattLock) { pairingStartedWaiter?.complete(Unit) }
+                    emitEvent(V1TransportEvent.PairingRequired(identity))
                 }
                 BluetoothDevice.BOND_BONDED -> {
-                    waiter?.complete(Unit)
-                    emitEvent(V1TransportEvent.Authenticated)
+                    Log.i(TAG, "pairing phase=BONDED")
+                    synchronized(gattLock) { bondWaiter?.complete(Unit) }
                 }
                 BluetoothDevice.BOND_NONE -> {
-                    waiter?.completeExceptionally(V1BleException("LE Secure Connections pairing failed"))
-                    emitEvent(V1TransportEvent.PairingFailed("Pairing failed"))
-                }
-            }
-        }
-    }
-
-    private val pairingReceiver = object : BroadcastReceiver() {
-        @SuppressLint("MissingPermission")
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != BluetoothDevice.ACTION_PAIRING_REQUEST) return
-            val device = intent.getParcelableExtra(
-                BluetoothDevice.EXTRA_DEVICE,
-                BluetoothDevice::class.java,
-            ) ?: return
-            val current = synchronized(gattLock) { gatt?.device ?: connectingDevice } ?: return
-            if (!device.address.equals(current.address, ignoreCase = true)) return
-            abortBroadcast()
-            val variant = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT, BluetoothDevice.ERROR)
-            when (variant) {
-                BluetoothDevice.PAIRING_VARIANT_PASSKEY_CONFIRMATION -> {
-                    val passkey = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_KEY, -1)
-                        .takeIf { it in 0..999_999 }
-                    if (passkey == null) {
-                        runCatching { device.setPairingConfirmation(false) }
-                        synchronized(gattLock) {
-                            pendingPairingDevice = null
-                            bondWaiter?.completeExceptionally(
-                                V1BleException("Numeric Comparison passkey is missing"),
-                            )
-                        }
-                        emitEvent(V1TransportEvent.PairingFailed("Numeric Comparison passkey is missing"))
-                        return
-                    }
-                    synchronized(gattLock) { pendingPairingDevice = device }
-                    emitEvent(V1TransportEvent.PairingRequired(passkey))
-                }
-                else -> {
-                    runCatching { device.setPairingConfirmation(false) }
-                    synchronized(gattLock) { bondWaiter }?.completeExceptionally(
-                        V1BleException("Unsupported pairing variant $variant"),
-                    )
-                    emitEvent(
-                        V1TransportEvent.PairingFailed("Unsupported pairing variant $variant"),
-                    )
+                    Log.w(TAG, "pairing phase=FAILED bondState=BOND_NONE")
+                    val error = V1BleException("LE Secure Connections pairing failed")
+                    synchronized(gattLock) { bondWaiter?.completeExceptionally(error) }
+                    emitEvent(V1TransportEvent.PairingFailed(identity, "Pairing failed"))
+                    closeGatt(V1DisconnectReason.PAIRING_FAILED, error)
                 }
             }
         }
@@ -640,58 +861,61 @@ class V1BleTransport(
     private fun isCurrentGatt(gatt: BluetoothGatt): Boolean =
         synchronized(gattLock) { this.gatt === gatt }
 
+    private fun failConnection(
+        error: Throwable,
+        reason: V1DisconnectReason = V1DisconnectReason.TRANSPORT_FAILURE,
+    ) {
+        synchronized(gattLock) {
+            ready?.completeExceptionally(error)
+            pendingExchange?.responseWaiter?.completeExceptionally(error)
+            pendingExchange?.writeWaiter?.completeExceptionally(error)
+            cccdWaiter?.completeExceptionally(error)
+            bondWaiter?.completeExceptionally(error)
+        }
+        closeGatt(reason, error)
+    }
+
     private val callback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            val (current, readyWaiter, responseWaiter) = synchronized(gattLock) {
-                Triple(this@V1BleTransport.gatt, ready, pendingResponse)
-            }
+            val current = synchronized(gattLock) { this@V1BleTransport.gatt }
             if (current !== gatt) return
             if (status != BluetoothGatt.GATT_SUCCESS ||
                 newState != android.bluetooth.BluetoothProfile.STATE_CONNECTED
             ) {
                 val error = V1BleException("BLE connection state status=$status state=$newState")
-                readyWaiter?.completeExceptionally(error)
-                responseWaiter?.completeExceptionally(error)
-                closeGatt()
+                failConnection(error, V1DisconnectReason.LINK_LOSS)
                 return
             }
             if (!gatt.discoverServices()) {
-                readyWaiter?.completeExceptionally(V1BleException("service discovery was rejected"))
+                failConnection(V1BleException("service discovery was rejected"))
             }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (!isCurrentGatt(gatt)) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                synchronized(gattLock) { ready }?.completeExceptionally(
-                    V1BleException("service discovery failed: $status"),
-                )
+                failConnection(V1BleException("service discovery failed: $status"))
                 return
             }
             val service = gatt.getService(SERVICE_UUID)
             val command = service?.getCharacteristic(COMMAND_RX_UUID)
             val event = service?.getCharacteristic(SERVER_TX_UUID)
-            val requiredCommand = BluetoothGattCharacteristic.PROPERTY_WRITE
-            val requiredEvent = BluetoothGattCharacteristic.PROPERTY_INDICATE
-            val commandSecure = BluetoothGattCharacteristic.PERMISSION_WRITE_ENCRYPTED_MITM
-            val eventSecure = BluetoothGattCharacteristic.PERMISSION_READ_ENCRYPTED_MITM
-            val characteristicUuids = service?.characteristics?.map { it.uuid }?.toSet().orEmpty()
             val cccd = event?.getDescriptor(CCCD_UUID)
-            if (service == null || command == null || event == null ||
-                cccd == null ||
-                service.characteristics.size != 2 ||
-                COMMAND_RX_UUID !in characteristicUuids ||
-                SERVER_TX_UUID !in characteristicUuids ||
-                (command.properties and requiredCommand) == 0 ||
-                (event.properties and requiredEvent) == 0 ||
-                (command.permissions and commandSecure) == 0 ||
-                (event.permissions and eventSecure) == 0 ||
-                (cccd.permissions and BluetoothGattDescriptor.PERMISSION_WRITE_ENCRYPTED_MITM) == 0
-            ) {
-                synchronized(gattLock) { ready }?.completeExceptionally(
-                    V1BleException("v1 GATT profile is incomplete"),
-                )
+            val profile = V1GattProfileSnapshot(
+                targetServiceCount = gatt.services.count { it.uuid == SERVICE_UUID },
+                serviceUuid = service?.uuid,
+                characteristicUuids = service?.characteristics?.map { it.uuid }.orEmpty(),
+                commandUuid = command?.uuid,
+                commandProperties = command?.properties,
+                eventUuid = event?.uuid,
+                eventProperties = event?.properties,
+                cccdUuid = cccd?.uuid,
+            )
+            val profileError = validateV1GattProfile(profile)
+            if (profileError != null) {
+                Log.w(TAG, "v1 GATT profile rejected: $profileError")
+                failConnection(V1BleException("v1 GATT profile rejected: $profileError"))
                 return
             }
             synchronized(gattLock) {
@@ -702,9 +926,7 @@ class V1BleTransport(
             }
             @SuppressLint("MissingPermission")
             if (!gatt.requestMtu(V1Contract.REQUIRED_ATT_MTU)) {
-                synchronized(gattLock) { ready }?.completeExceptionally(
-                    V1BleException("MTU request was rejected"),
-                )
+                failConnection(V1BleException("MTU request was rejected"))
             }
         }
 
@@ -726,7 +948,7 @@ class V1BleTransport(
                 }
             }
             if (failure != null) {
-                synchronized(gattLock) { ready }?.completeExceptionally(failure)
+                failConnection(checkNotNull(failure))
                 return
             }
             if (startCccd) startCccdWrite()
@@ -749,8 +971,8 @@ class V1BleTransport(
                 V1Contract.ATT_INSUFFICIENT_AUTHENTICATION,
                 V1Contract.ATT_INSUFFICIENT_ENCRYPTION,
                 -> {
-                    emitEvent(V1TransportEvent.PairingRequired(null))
                     val error = V1AttException(status, "pairing required (ATT 0x${status.toString(16)})")
+                    synchronized(gattLock) { pairingStartedWaiter?.complete(Unit) }
                     cccd?.completeExceptionally(error)
                     readyWaiter?.completeExceptionally(error)
                 }
@@ -767,20 +989,16 @@ class V1BleTransport(
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            val (current, command, write) = synchronized(gattLock) {
-                Triple(this@V1BleTransport.gatt, commandCharacteristic, pendingWrite)
+            val (current, command, exchange) = synchronized(gattLock) {
+                Triple(this@V1BleTransport.gatt, commandCharacteristic, pendingExchange)
             }
             if (current !== gatt || characteristic !== command) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                write?.complete(Unit)
+                exchange?.writeWaiter?.complete(Unit)
             } else {
-                if (status == V1Contract.ATT_INSUFFICIENT_AUTHENTICATION ||
-                    status == V1Contract.ATT_INSUFFICIENT_ENCRYPTION
-                ) {
-                    emitEvent(V1TransportEvent.PairingRequired(null))
-                }
-                write?.completeExceptionally(attException("command write failed", status))
+                exchange?.writeWaiter?.completeExceptionally(attException("command write failed", status))
             }
+            exchange?.clearWriteValue()
         }
 
         @Suppress("DEPRECATION")
@@ -805,25 +1023,64 @@ class V1BleTransport(
         characteristic: BluetoothGattCharacteristic,
         value: ByteArray,
     ) {
-        val response = synchronized(gattLock) {
+        val (identity, exchange) = synchronized(gattLock) {
             if (this.gatt !== gatt || characteristic !== eventCharacteristic) return
-            pendingResponse
+            (currentIdentity ?: return) to pendingExchange
         }
         val packet = try {
             V1Codec.decodeResponse(value)
         } catch (error: Throwable) {
-            response?.completeExceptionally(error)
-            emitEvent(V1TransportEvent.ProtocolError(error.message ?: "invalid Device Link packet"))
+            exchange?.responseWaiter?.completeExceptionally(error)
+            emitEvent(
+                V1TransportEvent.ProtocolError(
+                    identity,
+                    error.message ?: "invalid Device Link packet",
+                ),
+            )
             retireForProtocolError()
             return
         }
-        emitEvent(V1TransportEvent.PacketReceived(packet))
-        if (packet.event) return
-        response?.complete(value.copyOf())
+        if (packet.event) {
+            emitEvent(V1TransportEvent.PacketReceived(identity, packet))
+            return
+        }
+        val protocolError = if (exchange == null) {
+            "unsolicited v1 response"
+        } else {
+            responseCorrelationError(packet, exchange.opcode, exchange.requestId)
+        }
+        if (protocolError != null) {
+            val error = V1BleException(protocolError)
+            exchange?.responseWaiter?.completeExceptionally(error)
+            emitEvent(V1TransportEvent.ProtocolError(identity, protocolError))
+            retireForProtocolError()
+            return
+        }
+        checkNotNull(exchange).responseWaiter.complete(value.copyOf())
+    }
+
+    private fun emitAuthenticatedOnce(identity: V1ConnectionIdentity) {
+        val shouldEmit = synchronized(gattLock) {
+            if (currentIdentity != identity || authenticatedGeneration == identity.generation) false else {
+                authenticatedGeneration = identity.generation
+                true
+            }
+        }
+        if (shouldEmit) emitEvent(V1TransportEvent.Authenticated(identity))
+    }
+
+    private fun emitConnectedOnce(identity: V1ConnectionIdentity) {
+        val shouldEmit = synchronized(gattLock) {
+            if (currentIdentity != identity || connectedGeneration == identity.generation) false else {
+                connectedGeneration = identity.generation
+                true
+            }
+        }
+        if (shouldEmit) emitEvent(V1TransportEvent.Connected(identity))
     }
 
     private fun retireForProtocolError() {
-        if (!closed.get()) closeGatt()
+        if (!closed.get()) closeGatt(V1DisconnectReason.PROTOCOL_ERROR)
     }
 
     @SuppressLint("MissingPermission")
@@ -832,11 +1089,13 @@ class V1BleTransport(
         value: ByteArray,
     ): Boolean = writeCharacteristic(
         characteristic,
-        value.copyOf(),
+        value,
         BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
     ) == BluetoothStatusCodes.SUCCESS
 
     private companion object {
+        const val TAG = "V1BleTransport"
+
         fun attStatusOf(error: Throwable): Int? {
             var current: Throwable? = error
             while (current != null) {

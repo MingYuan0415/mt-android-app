@@ -6,8 +6,6 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.text.CharCategory
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -802,24 +800,56 @@ private fun Reader.u16(): Int {
     return low or (high shl 8)
 }
 
+data class V1ConnectionIdentity(
+    val address: String,
+    val generation: Long,
+)
+
+enum class V1DisconnectReason {
+    REQUESTED,
+    LINK_LOSS,
+    PROTOCOL_ERROR,
+    PAIRING_FAILED,
+    TRANSPORT_FAILURE,
+    CLOSED,
+}
+
 sealed interface V1TransportEvent {
-    data object Connected : V1TransportEvent
-    data object Disconnected : V1TransportEvent
-    data object Authenticated : V1TransportEvent
-    data class PairingRequired(val passkey: Int?) : V1TransportEvent
-    data class PairingFailed(val message: String) : V1TransportEvent
-    data class ProtocolError(val message: String) : V1TransportEvent
-    data class PacketReceived(val packet: V1Packet) : V1TransportEvent
+    val connection: V1ConnectionIdentity
+
+    data class Connected(override val connection: V1ConnectionIdentity) : V1TransportEvent
+    data class Disconnected(
+        override val connection: V1ConnectionIdentity,
+        val reason: V1DisconnectReason,
+    ) : V1TransportEvent
+    data class Authenticated(override val connection: V1ConnectionIdentity) : V1TransportEvent
+    /** System pairing UI is required; passkey is intentionally never supplied by the app. */
+    data class PairingRequired(
+        override val connection: V1ConnectionIdentity,
+        val passkey: Int? = null,
+    ) : V1TransportEvent
+    data class PairingFailed(
+        override val connection: V1ConnectionIdentity,
+        val message: String,
+    ) : V1TransportEvent
+    data class ProtocolError(
+        override val connection: V1ConnectionIdentity,
+        val message: String,
+    ) : V1TransportEvent
+    data class PacketReceived(
+        override val connection: V1ConnectionIdentity,
+        val packet: V1Packet,
+    ) : V1TransportEvent
 }
 
 /** BLE adapter boundary. Implementations move complete ATT values only. */
 interface V1Transport : AutoCloseable {
     val events: Flow<V1TransportEvent>
     val attMtu: Int get() = V1Contract.REQUIRED_ATT_MTU
-    suspend fun connect()
+    suspend fun discoverDevices(): List<V1DeviceCandidate>
+    suspend fun connect(address: String): V1ConnectionIdentity
     suspend fun exchange(request: ByteArray): ByteArray
     suspend fun disconnect()
-    fun confirmPairing(accepted: Boolean) {}
     override fun close() {}
 }
 
@@ -848,6 +878,18 @@ data class V1ReconnectSnapshot(
     val wifi: V1WifiStatus,
 )
 
+data class V1DeviceCandidate(
+    val address: String,
+    val name: String?,
+    val rssiDbm: Int,
+    val bonded: Boolean,
+)
+
+sealed interface V1SyncResult {
+    data class Ready(val snapshot: V1ReconnectSnapshot) : V1SyncResult
+    data class MtuTooSmall(val info: V1Info, val negotiatedMtu: Int) : V1SyncResult
+}
+
 /**
  * Small command client: one connection, one operation slot, explicit
  * operation recovery via GET_OPERATION/ACK_OPERATION.
@@ -859,13 +901,29 @@ class V1DeviceLinkClient(
     val events: Flow<V1TransportEvent> = transport.events
     private var nextRequestId = 1
     private val connected = AtomicBoolean(false)
+    private var selectedAddress: String? = null
+    private var activeConnection: V1ConnectionIdentity? = null
 
-    suspend fun connect() = mutex.withLock {
+    val attMtu: Int get() = transport.attMtu
+
+    suspend fun discoverDevices(): List<V1DeviceCandidate> = transport.discoverDevices()
+
+    suspend fun connect(address: String): V1ConnectionIdentity = mutex.withLock {
+        if (connected.get() && !selectedAddress.equals(address, ignoreCase = true)) {
+            try {
+                transport.disconnect()
+            } finally {
+                connected.set(false)
+                activeConnection = null
+            }
+        }
         if (!connected.get()) {
-            transport.connect()
+            activeConnection = transport.connect(address)
             connected.set(true)
+            selectedAddress = address
             nextRequestId = 1
         }
+        checkNotNull(activeConnection)
     }
 
     suspend fun getInfo(): V1Info =
@@ -934,11 +992,19 @@ class V1DeviceLinkClient(
      * Contract reconnect procedure: GET_INFO, GET_OPERATION, GET_STATUS.
      * Does not ACK; the caller must persist a terminal record first.
      */
-    suspend fun syncAfterConnect(): V1ReconnectSnapshot = V1ReconnectSnapshot(
-        info = getInfo(),
-        operation = getOperation(),
-        wifi = getStatus(),
-    )
+    suspend fun syncAfterConnect(): V1SyncResult {
+        val info = getInfo()
+        if (transport.attMtu < V1Contract.REQUIRED_ATT_MTU) {
+            return V1SyncResult.MtuTooSmall(info, transport.attMtu)
+        }
+        return V1SyncResult.Ready(
+            V1ReconnectSnapshot(
+                info = info,
+                operation = getOperation(),
+                wifi = getStatus(),
+            ),
+        )
+    }
 
     /** ACKs a retained terminal record. ACTIVE and missing records are left untouched. */
     suspend fun ackTerminalIfNeeded(record: V1OperationRecord?): Boolean {
@@ -946,24 +1012,26 @@ class V1DeviceLinkClient(
         return ackOperation(record.operationId)
     }
 
-    fun confirmPairing(accepted: Boolean) = transport.confirmPairing(accepted)
-
-    fun markDisconnected() {
-        connected.set(false)
+    fun markDisconnected(connection: V1ConnectionIdentity) {
+        if (activeConnection == connection) {
+            connected.set(false)
+            activeConnection = null
+        }
     }
 
     suspend fun disconnect() = mutex.withLock {
-        if (connected.getAndSet(false)) {
-            try {
-                transport.disconnect()
-            } catch (_: Throwable) {
-                // A disconnect is best effort; the next command creates a fresh link.
-            }
+        connected.set(false)
+        activeConnection = null
+        try {
+            transport.disconnect()
+        } catch (_: Throwable) {
+            // A disconnect is best effort; the next command creates a fresh link.
         }
     }
 
     override fun close() {
         connected.set(false)
+        activeConnection = null
         transport.close()
     }
 
@@ -984,8 +1052,11 @@ class V1DeviceLinkClient(
         encoder: (Int) -> ByteArray,
     ): V1Packet = mutex.withLock {
         if (!connected.get()) {
-            transport.connect()
+            val address = selectedAddress ?: transport.discoverDevices().singleOrNull()?.address
+                ?: throw V1BleException("Select a Device Link v1 device before sending commands")
+            activeConnection = transport.connect(address)
             connected.set(true)
+            selectedAddress = address
             nextRequestId = 1
         }
         val requestId = nextRequestId
@@ -993,30 +1064,13 @@ class V1DeviceLinkClient(
         val request = encoder(requestId)
         try {
             requireV1Mtu(transport.attMtu, opcode)
-            val rawResponse = run {
-                var attempt = 0
-                while (true) {
-                    try {
-                        return@run transport.exchange(request)
-                    } catch (error: TimeoutCancellationException) {
-                        retireConnection()
-                        throw V1TimeoutException("Device Link command timed out", error)
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: V1AttException) {
-                        if (error.attStatus == V1Contract.ATT_TX_INDICATION_PENDING && attempt < 2) {
-                            attempt += 1
-                            delay(50L * attempt)
-                            continue
-                        }
-                        if (!error.retryable) retireConnection()
-                        throw error
-                    } catch (error: Throwable) {
-                        retireConnection()
-                        throw error
-                    }
-                }
-                error("unreachable")
+            val rawResponse = try {
+                transport.exchange(request)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                retireConnection()
+                throw error
             }
             try {
                 V1Codec.decodeResponse(rawResponse, expectedOpcode = opcode, expectedRequestId = requestId)

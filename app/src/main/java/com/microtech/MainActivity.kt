@@ -110,7 +110,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        if (!isChangingConfigurations) deviceLinkViewModel.onAppBackgrounded()
+        deviceLinkViewModel.onAppBackgrounded()
         unregisterReceiver(bluetoothStateReceiver)
         super.onStop()
     }

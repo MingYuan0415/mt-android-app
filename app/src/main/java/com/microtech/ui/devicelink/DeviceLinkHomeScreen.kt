@@ -45,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.microtech.link.v1.OperationCompleteResult
 import com.microtech.link.v1.OperationPhase
@@ -63,6 +64,7 @@ fun DeviceLinkHomeScreen(
     onOpenHostSettings: () -> Unit,
     onOpenBondSettings: () -> Unit,
     onConnect: () -> Unit,
+    onSelectDevice: (String) -> Unit,
     onRefresh: () -> Unit,
     onStartScan: () -> Unit,
     onConnectWifi: () -> Unit,
@@ -71,11 +73,9 @@ fun DeviceLinkHomeScreen(
     onGetOperation: () -> Unit,
     onAckOperation: (Long) -> Unit,
     onSetCredentials: (String, String, WifiSecurity) -> Unit,
-    onConfirmPairing: () -> Unit,
-    onRejectPairing: () -> Unit,
     onClearError: () -> Unit,
 ) {
-    var ssid by rememberSaveable { mutableStateOf("") }
+    var ssid by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var security by rememberSaveable { mutableStateOf(WifiSecurity.PERSONAL) }
     val hostReady = hostState.bluetoothPermissionGranted && hostState.bluetoothEnabled
@@ -141,8 +141,19 @@ fun DeviceLinkHomeScreen(
             }
             if (state.busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
 
+            if (state.devices.size > 1 ||
+                (state.devices.isNotEmpty() && state.selectedDeviceAddress == null)
+            ) {
+                DeviceCandidateList(
+                    candidates = state.devices,
+                    selectedAddress = state.selectedDeviceAddress,
+                    busy = state.busy,
+                    onSelect = onSelectDevice,
+                )
+            }
+
             state.pairing.takeIf { it.phase != V1PairingPhase.IDLE }?.let { pairing ->
-                PairingPanel(pairing.phase, pairing.passkey, onConfirmPairing, onRejectPairing)
+                PairingPanel(pairing.phase)
             }
 
             state.info?.let { info ->
@@ -194,7 +205,7 @@ fun DeviceLinkHomeScreen(
                         label = { Text("SSID") },
                         singleLine = true,
                         enabled = !state.busy,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().testTag("wifi-ssid"),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
@@ -218,11 +229,14 @@ fun DeviceLinkHomeScreen(
                             singleLine = true,
                             enabled = !state.busy,
                             visualTransformation = PasswordVisualTransformation(),
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().testTag("wifi-password"),
                         )
                     }
                     Button(
-                        onClick = { onSetCredentials(ssid, password, security) },
+                        onClick = {
+                            onSetCredentials(ssid, password, security)
+                            password = ""
+                        },
                         enabled = hostReady && state.connected && !state.busy && ssid.isNotEmpty(),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -253,6 +267,42 @@ fun DeviceLinkHomeScreen(
 }
 
 @Composable
+private fun DeviceCandidateList(
+    candidates: List<com.microtech.link.v1.V1DeviceCandidate>,
+    selectedAddress: String?,
+    busy: Boolean,
+    onSelect: (String) -> Unit,
+) {
+    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Available devices", style = MaterialTheme.typography.titleMedium)
+            candidates.forEach { candidate ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(candidate.name ?: "Device Link v1")
+                        Text(
+                            "${candidate.address}  ${candidate.rssiDbm} dBm" +
+                                if (candidate.bonded) "  Bonded" else "",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { onSelect(candidate.address) },
+                        enabled = !busy && candidate.address != selectedAddress,
+                    ) {
+                        Text(if (candidate.address == selectedAddress) "Selected" else "Connect")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ConnectionDot(connected: Boolean, ready: Boolean) {
     val color = when {
         connected -> MaterialTheme.colorScheme.primary
@@ -269,36 +319,22 @@ private fun ConnectionDot(connected: Boolean, ready: Boolean) {
 @Composable
 private fun PairingPanel(
     phase: V1PairingPhase,
-    passkey: Int?,
-    onConfirm: () -> Unit,
-    onReject: () -> Unit,
 ) {
     OutlinedCard(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
             Text("LE Secure Connections", style = MaterialTheme.typography.titleMedium)
             Text(phase.name.replace('_', ' '))
-            if (passkey != null) {
-                Text(
-                    "Passkey ${passkey.toString().padStart(6, '0')}",
-                    style = MaterialTheme.typography.headlineSmall,
-                )
-            }
             Text(
-                "Compare this number with the device, then confirm or reject.",
+                when (phase) {
+                    V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION ->
+                        "Confirm the matching number in the Android system dialog, then confirm the same number on the device."
+                    V1PairingPhase.AUTHENTICATED -> "Secure pairing completed."
+                    V1PairingPhase.FAILED -> "Pairing failed. Clear the old bond and retry."
+                    V1PairingPhase.OPENING_WINDOW -> "Open the device pairing window."
+                    V1PairingPhase.IDLE -> ""
+                },
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (phase == V1PairingPhase.VERIFYING_PASSKEY && passkey != null) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = onConfirm,
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Confirm") }
-                    OutlinedButton(
-                        onClick = onReject,
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Reject") }
-                }
-            }
         }
     }
 }

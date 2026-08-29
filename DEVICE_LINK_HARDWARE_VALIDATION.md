@@ -12,15 +12,34 @@ on-air pass against firmware.
 - v1 service UUID, write `command_rx`, indicate `server_tx`, CCCD `0x0200`.
   The client rejects a v1 service that does not contain exactly those two
   characteristics.
-- Discovery uses the complete 128-bit service UUID (not the local name).
+- Discovery accepts only AD type `0x07` containing the complete 128-bit
+  service UUID (not the local name), deduplicates by address, and keeps the
+  strongest RSSI. Multiple devices require an explicit selection unless the
+  previously authenticated address is present.
 - ATT MTU 498 is requested; intermediate MTU 23 is ignored until the value
   settles. `GET_INFO` is the only command the client sends below 498.
-- In-app LE Secure Connections Numeric Comparison (`ACTION_PAIRING_REQUEST`,
-  `setPairingConfirmation`). Bonded reconnect does not require a new window.
+- Android system LE Secure Connections Numeric Comparison UI plus the device's
+  local physical confirmation. The app observes bond state and never intercepts
+  `ACTION_PAIRING_REQUEST` or calls `setPairingConfirmation`. Bonded reconnect
+  does not require a new window.
+- The normal connection deadline is 20 seconds. Either ATT `0x05`/`0x0f` or
+  `BOND_BONDING` switches the connection to the independent 120-second pairing
+  deadline, so Android-managed pairing is not cut off by the connection timer.
 - ATT `0x05`/`0x0f` request pairing instead of tearing the link down.
-  `0xfe` retries the write; `0xfd` re-enables CCCD.
+  `0xfe` retries at 50/100 ms; `0xfd` re-enables CCCD and retries once.
+- Android discovery metadata does not prove remote encrypted/authenticated
+  permissions. The firmware ATT security gate plus the on-air SMP/bond trace
+  are the source of truth for SC-only and MITM validation.
 - Reconnect procedure: `GET_INFO`, `GET_OPERATION`, `GET_STATUS`, then ACK
-  a terminal record after the UI has stored it.
+  a terminal record after the UI has stored it. Live terminal events follow
+  the same store, `GET_STATUS`, ACK order.
+- Every event carries the device address and connection generation. Terminal
+  history is isolated by device, and an event from an old connection cannot
+  query or ACK the currently selected peer. Foreground link loss retries the
+  selected address after 500/1000/2000 ms and then requires manual retry.
+- Backgrounding, Bluetooth shutdown, or permission loss cancels the active
+  connection and commands immediately. Terminal history remains in memory
+  only and is cleared when the App process exits.
 - JVM tests consume `contracts/device_link/vectors/golden.json` message
   vectors plus App-side Unicode SSID, snapshot, recover, and ATT-retry cases.
 
@@ -34,11 +53,19 @@ on-air pass against firmware.
 - Open a short physical pairing window and complete Numeric Comparison with
   MITM. Confirm unauthenticated or unencrypted access is rejected with ATT
   `0x05`/`0x0f`.
+- Delay either side's Numeric Comparison confirmation beyond 20 seconds but
+  complete it before 120 seconds; pairing and the subsequent CCCD enable must
+  still succeed, with `Authenticated` emitted only after both bond and CCCD.
 - Confirm the device retains one persistent bond and accepts the bonded peer
   outside the pairing window. Record the local bond-clear + re-pair path.
 - Exercise every v1 command, the single-operation-slot `BUSY` rule, event
   delivery, one-outstanding-indication behavior, disconnect query recovery,
   unknown opcode/status, and storage/error responses.
+- Exercise two advertising devices, preferred-device reconnect, explicit
+  device switching, identical operation IDs on both devices, delayed events
+  from the old connection, and old-bond replacement through system settings.
+- Disconnect before and after ACCEPTED, terminal indication, status refresh,
+  and ACK confirmation; confirm recovery converges through `GET_OPERATION`.
 - Confirm credentials are never written to logs, backups, device transfer, or
   crash reports.
 

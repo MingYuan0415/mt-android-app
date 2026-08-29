@@ -25,6 +25,7 @@ fun DeviceLinkApp(
             onOpenBondSettings()
         },
         onConnect = viewModel::connect,
+        onSelectDevice = viewModel::selectDevice,
         onRefresh = viewModel::refresh,
         onStartScan = viewModel::startScan,
         onConnectWifi = viewModel::connectWifi,
@@ -35,8 +36,6 @@ fun DeviceLinkApp(
         onSetCredentials = { ssid, password, security ->
             viewModel.setCredentials(ssid, password, security)
         },
-        onConfirmPairing = viewModel::confirmPairing,
-        onRejectPairing = viewModel::rejectPairing,
         onClearError = viewModel::clearError,
     )
 }

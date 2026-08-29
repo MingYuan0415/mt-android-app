@@ -97,6 +97,21 @@ abstract class VerifyContractPin @Inject constructor(
             "contract checkout contains unpinned changes:\n$contractStatus"
         }
 
+        val checkerOutput = ByteArrayOutputStream()
+        execOperations.exec {
+            workingDir(repository)
+            commandLine("python", "contracts/device_link/tooling/check.py")
+            standardOutput = checkerOutput
+        }.assertNormalExitValue()
+        val computedDigest = Regex("schema_digest=([0-9a-f]{64})")
+            .find(checkerOutput.toString(Charsets.UTF_8))
+            ?.groupValues
+            ?.get(1)
+            ?: error("contract checker did not report schema_digest")
+        check(computedDigest == expectedDigest) {
+            "computed contract digest $computedDigest does not match expected $expectedDigest"
+        }
+
         val lockLines = lockFile.get().asFile.readLines()
         val lockValues = lockLines.mapNotNull { line ->
             val equalsIndex = line.indexOf('=')
@@ -163,7 +178,7 @@ val expectedContractDigest = "465bdc3dd09cb8b053a63d778d3e80d2f06fe3957a5e466f56
 
 val verifyContractPin = tasks.register<VerifyContractPin>("verifyContractPin") {
     group = "verification"
-    description = "Verifies the Device Link v1 gitlink, checkout, lock, documented commit, and App build constant agree."
+    description = "Verifies the Device Link v1 checkout, computed digest, lock, docs, and App constants."
     expectedCommit.set(expectedContractCommit)
     expectedDigest.set(expectedContractDigest)
     repositoryDirectory.set(rootProject.layout.projectDirectory)

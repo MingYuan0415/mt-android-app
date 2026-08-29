@@ -1,0 +1,137 @@
+package com.microtech.ui.devicelink
+
+import android.content.pm.ApplicationInfo
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.StateRestorationTester
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
+import androidx.test.core.app.ApplicationProvider
+import com.microtech.R
+import com.microtech.link.v1.V1DeviceCandidate
+import com.microtech.link.v1.WifiSecurity
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+
+class DeviceLinkHomeScreenTest {
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @Test
+    fun passwordIsClearedImmediatelyAfterSubmission() {
+        var submittedPassword: String? = null
+        composeRule.setContent {
+            DeviceLinkHomeScreen(
+                state = DeviceLinkUiState(connected = true),
+                hostState = DeviceLinkHostState(true, true),
+                onOpenHostSettings = {},
+                onOpenBondSettings = {},
+                onConnect = {},
+                onSelectDevice = {},
+                onRefresh = {},
+                onStartScan = {},
+                onConnectWifi = {},
+                onDisconnectWifi = {},
+                onForget = {},
+                onGetOperation = {},
+                onAckOperation = {},
+                onSetCredentials = { _, password, _ -> submittedPassword = password },
+                onClearError = {},
+            )
+        }
+
+        composeRule.onNodeWithText("SSID").performTextInput("Home")
+        composeRule.onNodeWithTag("wifi-password").performTextInput("password")
+        composeRule.onNodeWithText("Save credentials").performClick()
+
+        assertEquals("password", submittedPassword)
+        composeRule.onNodeWithTag("wifi-password").assertTextEquals("")
+    }
+
+    @Test
+    fun credentialsAreNotRestoredFromSavedInstanceState() {
+        val restoration = StateRestorationTester(composeRule)
+        restoration.setContent {
+            DeviceLinkHomeScreen(
+                state = DeviceLinkUiState(connected = true),
+                hostState = DeviceLinkHostState(true, true),
+                onOpenHostSettings = {},
+                onOpenBondSettings = {},
+                onConnect = {},
+                onSelectDevice = {},
+                onRefresh = {},
+                onStartScan = {},
+                onConnectWifi = {},
+                onDisconnectWifi = {},
+                onForget = {},
+                onGetOperation = {},
+                onAckOperation = {},
+                onSetCredentials = { _, _, _ -> },
+                onClearError = {},
+            )
+        }
+        composeRule.onNodeWithTag("wifi-ssid").performTextInput("Private network")
+        composeRule.onNodeWithTag("wifi-password").performTextInput("password")
+
+        restoration.emulateSavedInstanceStateRestore()
+
+        composeRule.onNodeWithTag("wifi-ssid").assertTextEquals("")
+        composeRule.onNodeWithTag("wifi-password").assertTextEquals("")
+    }
+
+    @Test
+    fun multipleCandidatesAreVisibleAndSelectable() {
+        var selected: String? = null
+        composeRule.setContent {
+            DeviceLinkHomeScreen(
+                state = DeviceLinkUiState(
+                    devices = listOf(
+                        V1DeviceCandidate("00:00:00:00:00:01", "Kitchen", -41, true),
+                        V1DeviceCandidate("00:00:00:00:00:02", "Office", -62, false),
+                    ),
+                ),
+                hostState = DeviceLinkHostState(true, true),
+                onOpenHostSettings = {},
+                onOpenBondSettings = {},
+                onConnect = {},
+                onSelectDevice = { selected = it },
+                onRefresh = {},
+                onStartScan = {},
+                onConnectWifi = {},
+                onDisconnectWifi = {},
+                onForget = {},
+                onGetOperation = {},
+                onAckOperation = {},
+                onSetCredentials = { _, _, _: WifiSecurity -> },
+                onClearError = {},
+            )
+        }
+
+        composeRule.onNodeWithText("Kitchen").assertIsDisplayed()
+        composeRule.onNodeWithText("Office").assertIsDisplayed()
+        composeRule.onAllNodesWithText("Connect")[1].performClick()
+        assertEquals("00:00:00:00:00:02", selected)
+    }
+
+    @Test
+    fun appDisablesBackupAndPackagesExtractionRules() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        assertFalse(context.applicationInfo.flags and ApplicationInfo.FLAG_ALLOW_BACKUP != 0)
+        val parser = context.resources.getXml(R.xml.data_extraction_rules)
+        val names = buildList {
+            while (parser.eventType != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                if (parser.eventType == org.xmlpull.v1.XmlPullParser.START_TAG) add(parser.name)
+                parser.next()
+            }
+        }
+        assertTrue(names.contains("cloud-backup"))
+        assertTrue(names.contains("device-transfer"))
+    }
+}

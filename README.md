@@ -9,9 +9,9 @@ Numeric Comparison and a single persistent bond.
 The canonical wire contract is pinned as the `contracts/device_link` Git
 submodule. The gitlink is authoritative; this revision pins
 
-expectedContractCommit=ec245e4e1bbf85ef73b003132679227d6ef4591b
+expectedContractCommit=0bbb552fe8781f4a973d1ef6e0fd88c09159b742
 
-expectedContractSchemaDigest=2b6a39f2dc2bc9f846ee4ab79dc4fc0f15c0208c43dcfc08117ef1372e4bdda8
+expectedContractSchemaDigest=465bdc3dd09cb8b053a63d778d3e80d2f06fe3957a5e466f564fedc24353e5ed
 
 with the consumer lock recorded in `device-link-contract.lock`. The lock,
 README marker, gitlink, and checkout must agree; `verifyContractPin` enforces

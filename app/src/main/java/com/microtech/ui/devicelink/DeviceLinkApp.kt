@@ -10,6 +10,7 @@ fun DeviceLinkApp(
     viewModel: DeviceLinkViewModel,
     hostState: DeviceLinkHostState = DeviceLinkHostState(),
     onOpenHostSettings: () -> Unit = {},
+    onOpenBondSettings: () -> Unit = {},
 ) {
     LaunchedEffect(hostState.bluetoothPermissionGranted, hostState.bluetoothEnabled) {
         viewModel.onHostStateChanged(hostState)
@@ -19,6 +20,10 @@ fun DeviceLinkApp(
         state = state,
         hostState = hostState,
         onOpenHostSettings = onOpenHostSettings,
+        onOpenBondSettings = {
+            viewModel.beginBondReplacement()
+            onOpenBondSettings()
+        },
         onConnect = viewModel::connect,
         onRefresh = viewModel::refresh,
         onStartScan = viewModel::startScan,
@@ -30,7 +35,8 @@ fun DeviceLinkApp(
         onSetCredentials = { ssid, password, security ->
             viewModel.setCredentials(ssid, password, security)
         },
-        onAcknowledgePasskey = viewModel::acknowledgePasskey,
+        onConfirmPairing = viewModel::confirmPairing,
+        onRejectPairing = viewModel::rejectPairing,
         onClearError = viewModel::clearError,
     )
 }

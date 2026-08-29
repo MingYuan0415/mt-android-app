@@ -158,8 +158,8 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-val expectedContractCommit = "ec245e4e1bbf85ef73b003132679227d6ef4591b"
-val expectedContractDigest = "2b6a39f2dc2bc9f846ee4ab79dc4fc0f15c0208c43dcfc08117ef1372e4bdda8"
+val expectedContractCommit = "0bbb552fe8781f4a973d1ef6e0fd88c09159b742"
+val expectedContractDigest = "465bdc3dd09cb8b053a63d778d3e80d2f06fe3957a5e466f564fedc24353e5ed"
 
 val verifyContractPin = tasks.register<VerifyContractPin>("verifyContractPin") {
     group = "verification"
@@ -217,7 +217,7 @@ android {
         }
         getByName("test").java.directories.apply {
             clear()
-            add("${projectDir}/src/test/java/com/microtech/link/v1")
+            add("${projectDir}/src/test/java")
         }
         getByName("test").resources.directories.add(
             "${rootDir}/contracts/device_link/vectors",

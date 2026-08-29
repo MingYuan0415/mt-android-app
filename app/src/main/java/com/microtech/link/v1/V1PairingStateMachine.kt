@@ -19,7 +19,7 @@ data class V1PairingState(
     val error: String? = null,
 )
 
-/** UI-facing state only; Android's system pairing flow owns the link keys. */
+/** UI-facing Numeric Comparison state; Android stores the resulting bond. */
 class V1PairingStateMachine {
     private val mutableState = MutableStateFlow(V1PairingState())
     val state: StateFlow<V1PairingState> = mutableState.asStateFlow()

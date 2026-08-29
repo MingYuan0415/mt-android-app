@@ -61,6 +61,7 @@ fun DeviceLinkHomeScreen(
     state: DeviceLinkUiState,
     hostState: DeviceLinkHostState,
     onOpenHostSettings: () -> Unit,
+    onOpenBondSettings: () -> Unit,
     onConnect: () -> Unit,
     onRefresh: () -> Unit,
     onStartScan: () -> Unit,
@@ -70,7 +71,8 @@ fun DeviceLinkHomeScreen(
     onGetOperation: () -> Unit,
     onAckOperation: (Long) -> Unit,
     onSetCredentials: (String, String, WifiSecurity) -> Unit,
-    onAcknowledgePasskey: () -> Unit,
+    onConfirmPairing: () -> Unit,
+    onRejectPairing: () -> Unit,
     onClearError: () -> Unit,
 ) {
     var ssid by rememberSaveable { mutableStateOf("") }
@@ -124,10 +126,23 @@ fun DeviceLinkHomeScreen(
                 Spacer(Modifier.width(8.dp))
                 Text(if (state.connected) "Reconnect / refresh" else "Find v1 device")
             }
+            TextButton(
+                onClick = onOpenBondSettings,
+                enabled = !state.busy,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Replace paired device")
+            }
+            if (state.bondReplacementInProgress) {
+                Text(
+                    "Complete bond removal in Bluetooth settings, then tap Find v1 device.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             if (state.busy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
 
             state.pairing.takeIf { it.phase != V1PairingPhase.IDLE }?.let { pairing ->
-                PairingPanel(pairing.phase, pairing.passkey, onAcknowledgePasskey)
+                PairingPanel(pairing.phase, pairing.passkey, onConfirmPairing, onRejectPairing)
             }
 
             state.info?.let { info ->
@@ -252,7 +267,12 @@ private fun ConnectionDot(connected: Boolean, ready: Boolean) {
 }
 
 @Composable
-private fun PairingPanel(phase: V1PairingPhase, passkey: Int?, onAcknowledge: () -> Unit) {
+private fun PairingPanel(
+    phase: V1PairingPhase,
+    passkey: Int?,
+    onConfirm: () -> Unit,
+    onReject: () -> Unit,
+) {
     OutlinedCard(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
             Text("LE Secure Connections", style = MaterialTheme.typography.titleMedium)
@@ -262,7 +282,22 @@ private fun PairingPanel(phase: V1PairingPhase, passkey: Int?, onAcknowledge: ()
                     "Passkey ${passkey.toString().padStart(6, '0')}",
                     style = MaterialTheme.typography.headlineSmall,
                 )
-                OutlinedButton(onClick = onAcknowledge) { Text("Passkey confirmed") }
+            }
+            Text(
+                "Compare this number with the device, then confirm or reject.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (phase == V1PairingPhase.VERIFYING_PASSKEY && passkey != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onConfirm,
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Confirm") }
+                    OutlinedButton(
+                        onClick = onReject,
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Reject") }
+                }
             }
         }
     }

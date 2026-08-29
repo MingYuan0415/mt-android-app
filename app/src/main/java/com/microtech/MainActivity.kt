@@ -81,6 +81,7 @@ class MainActivity : ComponentActivity() {
                     viewModel = deviceLinkViewModel,
                     hostState = hostState,
                     onOpenHostSettings = ::openHostSettings,
+                    onOpenBondSettings = ::openBondSettings,
                 )
             }
         }
@@ -165,6 +166,11 @@ class MainActivity : ComponentActivity() {
             Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
         }
         startActivity(intent)
+    }
+
+    private fun openBondSettings() {
+        deviceLinkViewModel.onAppBackgrounded()
+        startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
     }
 
     private fun hasPermission(permission: String): Boolean =

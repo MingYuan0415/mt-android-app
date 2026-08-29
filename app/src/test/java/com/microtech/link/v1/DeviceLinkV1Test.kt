@@ -4,7 +4,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.runCurrent
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -13,6 +17,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+@kotlinx.coroutines.ExperimentalCoroutinesApi
 class DeviceLinkV1Test {
     private data class GoldenMessage(
         val id: String,
@@ -21,6 +26,19 @@ class DeviceLinkV1Test {
         val hex: String,
         val expectedError: String?,
     )
+
+    @Test
+    fun transportEventHubBroadcastsReliableEventsToAllCollectors() = runTest {
+        val hub = TransportEventHub()
+        val first = async { hub.events.take(40).toList() }
+        val second = async { hub.events.take(40).toList() }
+        runCurrent()
+        repeat(40) { hub.emit(V1TransportEvent.Authenticated) }
+        runCurrent()
+        assertEquals(40, first.await().size)
+        assertEquals(40, second.await().size)
+        hub.close()
+    }
 
     @Test
     fun requestsEncodeToPinnedGoldenBytes() {
@@ -215,7 +233,7 @@ class DeviceLinkV1Test {
     @Test
     fun unknownOpcodeEnvelopeSurfacesAsUnsupported() = runTest {
         val peer = FakeV1Transport { request ->
-            hex("802b080a")
+            byteArrayOf(0x80.toByte(), request[1], V1Status.UNSUPPORTED.wireValue.toByte(), 0x0a)
         }
         val client = V1DeviceLinkClient(peer)
 
@@ -280,20 +298,29 @@ class DeviceLinkV1Test {
     }
 
     @Test
-    fun getOperationRecoveryAndAckFlow() = runTest {
+    fun syncAfterConnectKeepsTerminalRecordUntilCallerAcks() = runTest {
         val peer = FakeV1Transport { request ->
             when (request[0].toInt() and 0xff) {
+                V1Contract.GET_INFO -> echoResponse(request, hex("810100010002030401f201"))
                 V1Contract.GET_OPERATION -> echoResponse(request, hex("880a00070000000302000104486f6d6502d6"))
+                V1Contract.GET_STATUS -> echoResponse(request, hex("820200050004486f6d65"))
                 V1Contract.ACK_OPERATION -> echoResponse(request, hex("890900"))
                 else -> error("unexpected opcode ${request[0].toInt()}")
             }
         }
         val client = V1DeviceLinkClient(peer)
 
-        assertNull(client.recover())
+        val snapshot = client.syncAfterConnect()
+        assertEquals(V1Info(1, 0, 2, 3, 4, true, 498), snapshot.info)
+        assertEquals(7L, snapshot.operation?.operationId)
+        assertEquals(Operation.SCAN, snapshot.operation?.operation)
+        assertEquals("Home", snapshot.operation?.networks?.single()?.ssid?.decodeToString())
+        assertEquals(WifiState.CONNECTED, snapshot.wifi.state)
+        assertTrue(peer.requests.none { it[0].toInt() == V1Contract.ACK_OPERATION })
 
+        assertTrue(client.ackTerminalIfNeeded(snapshot.operation))
         val ackRequest = peer.requests.single { it[0].toInt() == V1Contract.ACK_OPERATION }
-        assertArrayEquals(hex("090207000000"), ackRequest)
+        assertArrayEquals(hex("090407000000"), ackRequest)
         assertEquals(1, peer.connectCount)
         client.close()
     }
@@ -309,14 +336,102 @@ class DeviceLinkV1Test {
     }
 
     @Test
-    fun recoverReturnsActiveRecordWithoutAck() = runTest {
-        val peer = FakeV1Transport { request -> echoResponse(request, hex("8808000100000003010000")) }
+    fun syncAfterConnectReturnsActiveRecordWithoutAck() = runTest {
+        val peer = FakeV1Transport { request ->
+            when (request[0].toInt() and 0xff) {
+                V1Contract.GET_INFO -> echoResponse(request, hex("810100010002030401f201"))
+                V1Contract.GET_OPERATION -> echoResponse(request, hex("8808000100000003010000"))
+                V1Contract.GET_STATUS -> echoResponse(request, hex("820200020000"))
+                else -> error("unexpected opcode ${request[0].toInt()}")
+            }
+        }
         val client = V1DeviceLinkClient(peer)
 
-        val record = client.recover()
-        assertEquals(Operation.SCAN, record?.operation)
-        assertEquals(OperationPhase.ACTIVE, record?.phase)
+        val snapshot = client.syncAfterConnect()
+        assertEquals(Operation.SCAN, snapshot.operation?.operation)
+        assertEquals(OperationPhase.ACTIVE, snapshot.operation?.phase)
+        assertEquals(WifiState.IDLE, snapshot.wifi.state)
         assertTrue(peer.requests.none { it[0].toInt() == V1Contract.ACK_OPERATION })
+        assertTrue(!client.ackTerminalIfNeeded(snapshot.operation))
+        assertTrue(peer.requests.none { it[0].toInt() == V1Contract.ACK_OPERATION })
+        client.close()
+    }
+
+    @Test
+    fun utf8SsidWithContinuationBytesEncodesAndDecodes() {
+        listOf("あ", "가", "А", "€").forEach { text ->
+            val raw = text.encodeToByteArray()
+            val encoded = V1Codec.encodeSetCredentialsRequest(
+                4,
+                raw,
+                "password".encodeToByteArray(),
+                WifiSecurity.PERSONAL,
+            )
+            assertTrue(encoded.copyOfRange(3, encoded.size).decodeToString().contains(text))
+
+            val event = byteArrayOf(0xf0.toByte(), 0x02, 1, 0, 0, 0, 0, 1, raw.size.toByte()) +
+                raw + byteArrayOf(WifiSecurity.PERSONAL.wireValue.toByte(), 0xd6.toByte())
+            val decoded = V1Codec.decodeScanComplete(V1Codec.decodeResponse(event))
+            assertEquals(text, decoded.networks.single().ssid.decodeToString())
+        }
+    }
+
+    @Test
+    fun unicodeControlSsidIsRejectedAfterUtf8Decode() {
+        val error = assertThrows(V1CodecException::class.java) {
+            V1Codec.encodeSetCredentialsRequest(
+                4,
+                byteArrayOf(0xc2.toByte(), 0x80.toByte()),
+                "password".encodeToByteArray(),
+                WifiSecurity.PERSONAL,
+            )
+        }
+        assertEquals(V1CodecErrorKind.UTF8, error.kind)
+    }
+
+    @Test
+    fun errorAuthenticationWithoutProfileIsRejected() {
+        val error = assertThrows(V1CodecException::class.java) {
+            V1Codec.decodeWifiStatus(V1Codec.decodeResponse(hex("f001060100")))
+        }
+        assertEquals(V1CodecErrorKind.VALUE, error.kind)
+    }
+
+    @Test
+    fun indicationPendingRetriesWithoutDisconnect() = runTest {
+        var writes = 0
+        val peer = FakeV1Transport { request ->
+            writes += 1
+            if (writes == 1) throw V1AttException(V1Contract.ATT_TX_INDICATION_PENDING)
+            response(request, V1Status.OK, getStatusPayload())
+        }
+        val client = V1DeviceLinkClient(peer)
+
+        assertEquals(WifiState.CONNECTED, client.getStatus().state)
+        assertEquals(2, writes)
+        assertEquals(1, peer.connectCount)
+        client.close()
+    }
+
+    @Test
+    fun pairingAttErrorDoesNotRetireConnection() = runTest {
+        val peer = FakeV1Transport {
+            throw V1AttException(V1Contract.ATT_INSUFFICIENT_AUTHENTICATION)
+        }
+        val client = V1DeviceLinkClient(peer)
+
+        val error = try {
+            client.getStatus()
+            error("expected pairing ATT error")
+        } catch (failure: V1AttException) {
+            failure
+        }
+        assertEquals(V1Contract.ATT_INSUFFICIENT_AUTHENTICATION, error.attStatus)
+        try {
+            client.getStatus()
+        } catch (_: V1AttException) {
+        }
+        assertEquals(1, peer.connectCount)
         client.close()
     }
 
@@ -334,6 +449,39 @@ class DeviceLinkV1Test {
 
         assertEquals(V1Status.BUSY, failure.status)
         client.close()
+    }
+
+    @Test
+    fun applicationErrorRequestIdMustMatch() {
+        val error = assertThrows(V1CodecException::class.java) {
+            V1Codec.decodeResponse(hex("802b080a"), expectedOpcode = 2, expectedRequestId = 2)
+        }
+        assertEquals(V1CodecErrorKind.MESSAGE, error.kind)
+    }
+
+    @Test
+    fun disallowedCommandStatusIsRejected() {
+        val error = assertThrows(V1CodecException::class.java) {
+            V1Codec.decodeResponse(hex("810102"), expectedOpcode = 1, expectedRequestId = 1)
+        }
+        assertEquals(V1CodecErrorKind.STATUS, error.kind)
+    }
+
+    @Test
+    fun ackSuccessWithPayloadIsRejected() {
+        val error = assertThrows(V1CodecException::class.java) {
+            V1Codec.decodeResponse(hex("89090000"), expectedOpcode = 9, expectedRequestId = 9)
+        }
+        assertEquals(V1CodecErrorKind.LENGTH, error.kind)
+    }
+
+    @Test
+    fun getInfoRequiredMtuMustBe498() {
+        val packet = V1Codec.decodeResponse(hex("8101000100020304011700"), expectedOpcode = 1, expectedRequestId = 1)
+        val error = assertThrows(V1CodecException::class.java) {
+            V1Codec.decodeInfo(packet)
+        }
+        assertEquals(V1CodecErrorKind.VALUE, error.kind)
     }
 
     @Test
@@ -485,13 +633,14 @@ class DeviceLinkV1Test {
         .toByteArray()
 }
 
-private class FakeV1Transport(
+internal class FakeV1Transport(
     private val handler: suspend (ByteArray) -> ByteArray,
 ) : V1Transport {
     private val mutableEvents = MutableSharedFlow<V1TransportEvent>(replay = 1)
     override val events: Flow<V1TransportEvent> = mutableEvents
     val requests = mutableListOf<ByteArray>()
     var connectCount = 0
+    var lastPairingConfirmation: Boolean? = null
 
     override suspend fun connect() {
         connectCount += 1
@@ -507,7 +656,18 @@ private class FakeV1Transport(
         mutableEvents.emit(V1TransportEvent.Disconnected)
     }
 
+    override fun confirmPairing(accepted: Boolean) {
+        lastPairingConfirmation = accepted
+    }
+
     suspend fun emit(event: V1TransportEvent) {
         mutableEvents.emit(event)
     }
 }
+
+internal fun v1Hex(value: String): ByteArray = value.chunked(2)
+    .map { it.toInt(16).toByte() }
+    .toByteArray()
+
+internal fun v1EchoResponse(request: ByteArray, envelope: ByteArray): ByteArray =
+    byteArrayOf(envelope[0], request[1]) + envelope.copyOfRange(2, envelope.size)

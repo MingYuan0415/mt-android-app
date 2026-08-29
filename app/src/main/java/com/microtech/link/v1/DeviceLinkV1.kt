@@ -3,6 +3,11 @@ package com.microtech.link.v1
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.text.CharCategory
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -36,6 +41,11 @@ object V1Contract {
     const val SERVICE_UUID = "8f2a8c10-65f6-4f44-9c04-9c4c2f7b6a31"
     const val COMMAND_RX_UUID = "8f2a8c11-65f6-4f44-9c04-9c4c2f7b6a31"
     const val SERVER_TX_UUID = "8f2a8c12-65f6-4f44-9c04-9c4c2f7b6a31"
+
+    const val ATT_INSUFFICIENT_AUTHENTICATION = 0x05
+    const val ATT_INSUFFICIENT_ENCRYPTION = 0x0f
+    const val ATT_CCCD_NOT_ENABLED = 0xfd
+    const val ATT_TX_INDICATION_PENDING = 0xfe
 
     const val GET_INFO = 1
     const val GET_STATUS = 2
@@ -141,6 +151,37 @@ enum class OperationPhase(val wireValue: Int) {
             ?: throw V1CodecException(V1CodecErrorKind.VALUE, "unknown operation phase $value")
     }
 }
+
+private val ALLOWED_STATUSES: Map<Int, Set<V1Status>> = mapOf(
+    V1Contract.GET_INFO to setOf(V1Status.OK, V1Status.INVALID_ARGUMENT, V1Status.INTERNAL),
+    V1Contract.GET_STATUS to setOf(
+        V1Status.OK, V1Status.INVALID_ARGUMENT, V1Status.MTU_TOO_SMALL, V1Status.INTERNAL,
+    ),
+    V1Contract.SCAN to setOf(
+        V1Status.ACCEPTED, V1Status.INVALID_ARGUMENT, V1Status.BUSY, V1Status.MTU_TOO_SMALL, V1Status.INTERNAL,
+    ),
+    V1Contract.SET_CREDENTIALS to setOf(
+        V1Status.ACCEPTED, V1Status.INVALID_ARGUMENT, V1Status.BUSY, V1Status.MTU_TOO_SMALL, V1Status.INTERNAL,
+    ),
+    V1Contract.CONNECT to setOf(
+        V1Status.ACCEPTED, V1Status.INVALID_ARGUMENT, V1Status.BUSY, V1Status.NOT_FOUND,
+        V1Status.MTU_TOO_SMALL, V1Status.INTERNAL,
+    ),
+    V1Contract.DISCONNECT to setOf(
+        V1Status.ACCEPTED, V1Status.INVALID_ARGUMENT, V1Status.BUSY, V1Status.MTU_TOO_SMALL, V1Status.INTERNAL,
+    ),
+    V1Contract.FORGET to setOf(
+        V1Status.ACCEPTED, V1Status.INVALID_ARGUMENT, V1Status.BUSY, V1Status.NOT_FOUND,
+        V1Status.MTU_TOO_SMALL, V1Status.INTERNAL,
+    ),
+    V1Contract.GET_OPERATION to setOf(
+        V1Status.OK, V1Status.INVALID_ARGUMENT, V1Status.NOT_FOUND, V1Status.MTU_TOO_SMALL, V1Status.INTERNAL,
+    ),
+    V1Contract.ACK_OPERATION to setOf(
+        V1Status.OK, V1Status.INVALID_ARGUMENT, V1Status.BUSY, V1Status.NOT_FOUND,
+        V1Status.MTU_TOO_SMALL, V1Status.INTERNAL,
+    ),
+)
 
 enum class V1CodecErrorKind { LENGTH, UTF8, VALUE, STATUS, MESSAGE }
 
@@ -310,13 +351,7 @@ private fun validateSsidBytes(raw: ByteArray) {
     if (raw.isEmpty() || raw.size > V1Contract.MAX_SSID_BYTES) {
         error(V1CodecErrorKind.LENGTH, "SSID length outside v1 limits: ${raw.size}")
     }
-    decodeStrictUtf8(raw)
-    raw.indices.forEach { index ->
-        val codePoint = raw[index].toInt() and 0xff
-        if (isControlCodePoint(codePoint)) {
-            error(V1CodecErrorKind.UTF8, "SSID contains a control character")
-        }
-    }
+    rejectControlCharacters(decodeStrictUtf8(raw), "SSID")
 }
 
 private fun validatePasswordBytes(password: ByteArray, security: WifiSecurity) {
@@ -350,8 +385,11 @@ private fun decodeStrictUtf8(raw: ByteArray): String {
     }
 }
 
-private fun isControlCodePoint(codePoint: Int): Boolean =
-    codePoint in 0x00..0x1f || codePoint in 0x7f..0x9f
+private fun rejectControlCharacters(text: String, label: String) {
+    if (text.any { it.category == CharCategory.CONTROL }) {
+        error(V1CodecErrorKind.UTF8, "$label contains a control character")
+    }
+}
 
 private fun validateFailureMatrix(operation: Operation, failure: WifiFailure) {
     val allowed = when (operation) {
@@ -480,6 +518,11 @@ object V1Codec {
             if ((offending and 0x80) != 0) {
                 error(V1CodecErrorKind.MESSAGE, "offending opcode $offending has bit 7 set")
             }
+            expectedRequestId?.let {
+                if (requestId != it) {
+                    error(V1CodecErrorKind.MESSAGE, "request id mismatch: expected $it, got $requestId")
+                }
+            }
             return V1Packet(
                 opcode = V1Contract.APPLICATION_ERROR_OPCODE,
                 requestId = requestId,
@@ -507,11 +550,20 @@ object V1Codec {
         if (status == V1Status.UNSUPPORTED) {
             error(V1CodecErrorKind.MESSAGE, "UNSUPPORTED only appears in the fixed unknown response")
         }
+        val command = opcode and 0x7f
+        val allowed = ALLOWED_STATUSES[command]
+        if (allowed != null && status !in allowed) {
+            error(V1CodecErrorKind.STATUS, "status $status is not allowed for command $command")
+        }
         when (status) {
-            V1Status.OK -> Unit
+            V1Status.OK -> {
+                if (command == V1Contract.ACK_OPERATION && payload.isNotEmpty()) {
+                    error(V1CodecErrorKind.LENGTH, "ACK_OPERATION success has no payload")
+                }
+            }
             V1Status.ACCEPTED -> {
-                if ((opcode and 0x7f) !in V1Contract.ASYNC_COMMANDS) {
-                    error(V1CodecErrorKind.STATUS, "ACCEPTED is not allowed for synchronous command ${opcode and 0x7f}")
+                if (command !in V1Contract.ASYNC_COMMANDS) {
+                    error(V1CodecErrorKind.STATUS, "ACCEPTED is not allowed for synchronous command $command")
                 }
                 if (payload.size != 4) {
                     error(V1CodecErrorKind.LENGTH, "ACCEPTED response must carry a u32 operation id")
@@ -557,7 +609,7 @@ object V1Codec {
         if (protocolMajor != V1Contract.PROTOCOL_MAJOR) {
             error(V1CodecErrorKind.MESSAGE, "unsupported protocol major $protocolMajor")
         }
-        return V1Info(
+        val info = V1Info(
             protocolMajor = protocolMajor,
             protocolMinor = protocolMinor,
             firmwareMajor = reader.u8(),
@@ -565,7 +617,12 @@ object V1Codec {
             firmwarePatch = reader.u8(),
             pairingWindowOpen = reader.bool(),
             requiredAttMtu = reader.u16(),
-        ).also { reader.requireEnd() }
+        )
+        reader.requireEnd()
+        if (info.requiredAttMtu != V1Contract.REQUIRED_ATT_MTU) {
+            error(V1CodecErrorKind.VALUE, "required ATT MTU must be ${V1Contract.REQUIRED_ATT_MTU}")
+        }
+        return info
     }
 
     fun decodeWifiStatus(packet: V1Packet): V1WifiStatus {
@@ -578,12 +635,7 @@ object V1Codec {
         val state = WifiState.fromWire(reader.u8())
         val failure = WifiFailure.fromWire(reader.u8())
         val ssid = reader.bytesU8(V1Contract.MAX_SSID_BYTES)
-        decodeStrictUtf8(ssid)
-        ssid.indices.forEach { index ->
-            if (isControlCodePoint(ssid[index].toInt() and 0xff)) {
-                error(V1CodecErrorKind.UTF8, "profile SSID contains a control character")
-            }
-        }
+        rejectControlCharacters(decodeStrictUtf8(ssid), "profile SSID")
         reader.requireEnd()
         validateWifiSnapshot(state, failure, ssid)
         return V1WifiStatus(state, failure, ssid)
@@ -609,8 +661,15 @@ object V1Codec {
         if (failure !in allowed) {
             error(V1CodecErrorKind.VALUE, "failure $failure not allowed in state $state")
         }
-        if (state in setOf(WifiState.CONNECTING, WifiState.CONNECTED) && ssid.isEmpty()) {
-            error(V1CodecErrorKind.VALUE, "state $state requires a profile SSID")
+        val requiresProfile = state in setOf(WifiState.CONNECTING, WifiState.CONNECTED) ||
+            failure in setOf(
+                WifiFailure.AUTHENTICATION,
+                WifiFailure.AP_NOT_FOUND,
+                WifiFailure.TIMEOUT,
+                WifiFailure.LINK_LOST,
+            )
+        if (requiresProfile && ssid.isEmpty()) {
+            error(V1CodecErrorKind.VALUE, "state $state failure $failure requires a profile SSID")
         }
     }
 
@@ -746,16 +805,21 @@ private fun Reader.u16(): Int {
 sealed interface V1TransportEvent {
     data object Connected : V1TransportEvent
     data object Disconnected : V1TransportEvent
+    data object Authenticated : V1TransportEvent
     data class PairingRequired(val passkey: Int?) : V1TransportEvent
+    data class PairingFailed(val message: String) : V1TransportEvent
+    data class ProtocolError(val message: String) : V1TransportEvent
     data class PacketReceived(val packet: V1Packet) : V1TransportEvent
 }
 
 /** BLE adapter boundary. Implementations move complete ATT values only. */
 interface V1Transport : AutoCloseable {
     val events: Flow<V1TransportEvent>
+    val attMtu: Int get() = V1Contract.REQUIRED_ATT_MTU
     suspend fun connect()
     suspend fun exchange(request: ByteArray): ByteArray
     suspend fun disconnect()
+    fun confirmPairing(accepted: Boolean) {}
     override fun close() {}
 }
 
@@ -764,6 +828,25 @@ class V1RemoteException(
     val opcode: Int,
     message: String = "Device Link v1 command failed with $status",
 ) : Exception(message)
+
+class V1TimeoutException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+class V1AttException(
+    val attStatus: Int,
+    message: String = "ATT error 0x${attStatus.toString(16)}",
+) : Exception(message) {
+    val retryable: Boolean
+        get() = attStatus == V1Contract.ATT_TX_INDICATION_PENDING ||
+            attStatus == V1Contract.ATT_INSUFFICIENT_AUTHENTICATION ||
+            attStatus == V1Contract.ATT_INSUFFICIENT_ENCRYPTION ||
+            attStatus == V1Contract.ATT_CCCD_NOT_ENABLED
+}
+
+data class V1ReconnectSnapshot(
+    val info: V1Info,
+    val operation: V1OperationRecord?,
+    val wifi: V1WifiStatus,
+)
 
 /**
  * Small command client: one connection, one operation slot, explicit
@@ -775,12 +858,12 @@ class V1DeviceLinkClient(
     private val mutex = Mutex()
     val events: Flow<V1TransportEvent> = transport.events
     private var nextRequestId = 1
-    private var connected = false
+    private val connected = AtomicBoolean(false)
 
     suspend fun connect() = mutex.withLock {
-        if (!connected) {
+        if (!connected.get()) {
             transport.connect()
-            connected = true
+            connected.set(true)
             nextRequestId = 1
         }
     }
@@ -848,20 +931,29 @@ class V1DeviceLinkClient(
     }
 
     /**
-     * Contract recovery procedure after a fresh connection: reads the
-     * operation slot and ACKs a terminal record. Returns the record when it
-     * is still ACTIVE so the caller can wait and query again.
+     * Contract reconnect procedure: GET_INFO, GET_OPERATION, GET_STATUS.
+     * Does not ACK; the caller must persist a terminal record first.
      */
-    suspend fun recover(): V1OperationRecord? {
-        val record = getOperation() ?: return null
-        if (record.phase == OperationPhase.ACTIVE) return record
-        ackOperation(record.operationId)
-        return null
+    suspend fun syncAfterConnect(): V1ReconnectSnapshot = V1ReconnectSnapshot(
+        info = getInfo(),
+        operation = getOperation(),
+        wifi = getStatus(),
+    )
+
+    /** ACKs a retained terminal record. ACTIVE and missing records are left untouched. */
+    suspend fun ackTerminalIfNeeded(record: V1OperationRecord?): Boolean {
+        if (record == null || record.phase == OperationPhase.ACTIVE) return false
+        return ackOperation(record.operationId)
+    }
+
+    fun confirmPairing(accepted: Boolean) = transport.confirmPairing(accepted)
+
+    fun markDisconnected() {
+        connected.set(false)
     }
 
     suspend fun disconnect() = mutex.withLock {
-        if (connected) {
-            connected = false
+        if (connected.getAndSet(false)) {
             try {
                 transport.disconnect()
             } catch (_: Throwable) {
@@ -871,7 +963,7 @@ class V1DeviceLinkClient(
     }
 
     override fun close() {
-        connected = false
+        connected.set(false)
         transport.close()
     }
 
@@ -891,32 +983,54 @@ class V1DeviceLinkClient(
         opcode: Int,
         encoder: (Int) -> ByteArray,
     ): V1Packet = mutex.withLock {
-        if (!connected) {
+        if (!connected.get()) {
             transport.connect()
-            connected = true
+            connected.set(true)
             nextRequestId = 1
         }
         val requestId = nextRequestId
         nextRequestId = if (nextRequestId == 255) 1 else nextRequestId + 1
         val request = encoder(requestId)
-        val rawResponse = try {
-            transport.exchange(request)
-        } catch (error: Throwable) {
-            retireConnection()
-            throw error
+        try {
+            requireV1Mtu(transport.attMtu, opcode)
+            val rawResponse = run {
+                var attempt = 0
+                while (true) {
+                    try {
+                        return@run transport.exchange(request)
+                    } catch (error: TimeoutCancellationException) {
+                        retireConnection()
+                        throw V1TimeoutException("Device Link command timed out", error)
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: V1AttException) {
+                        if (error.attStatus == V1Contract.ATT_TX_INDICATION_PENDING && attempt < 2) {
+                            attempt += 1
+                            delay(50L * attempt)
+                            continue
+                        }
+                        if (!error.retryable) retireConnection()
+                        throw error
+                    } catch (error: Throwable) {
+                        retireConnection()
+                        throw error
+                    }
+                }
+                error("unreachable")
+            }
+            try {
+                V1Codec.decodeResponse(rawResponse, expectedOpcode = opcode, expectedRequestId = requestId)
+            } catch (error: Throwable) {
+                retireConnection()
+                throw error
+            }
         } finally {
             request.fill(0)
-        }
-        try {
-            V1Codec.decodeResponse(rawResponse, expectedOpcode = opcode, expectedRequestId = requestId)
-        } catch (error: Throwable) {
-            retireConnection()
-            throw error
         }
     }
 
     private suspend fun retireConnection() {
-        connected = false
+        connected.set(false)
         try {
             transport.disconnect()
         } catch (_: Throwable) {

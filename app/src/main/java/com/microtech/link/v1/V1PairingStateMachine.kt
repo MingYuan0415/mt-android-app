@@ -39,7 +39,7 @@ class V1PairingStateMachine {
         mutableState.value = V1PairingState(
             phase = V1PairingPhase.FAILED,
             failureReason = reason,
-            error = message.ifBlank { "Pairing failed" },
+            error = message.ifBlank { "配对失败" },
         )
     }
 

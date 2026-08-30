@@ -8,24 +8,26 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.ComponentName
+import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.core.net.toUri
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import com.microtech.ui.devicelink.DeviceLinkApp
 import com.microtech.ui.devicelink.DeviceLinkHostState
-import com.microtech.ui.devicelink.DeviceLinkViewModel
 import com.microtech.ui.theme.MicroTechTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.microtech.ui.devicelink.DeviceLinkSessionRepository
+import com.microtech.ui.devicelink.DeviceLinkSessionService
 
 class MainActivity : ComponentActivity() {
     private var hostState by mutableStateOf(DeviceLinkHostState())
@@ -33,9 +35,42 @@ class MainActivity : ComponentActivity() {
     private var bluetoothEnableRequestInFlight = false
     private var bluetoothPermissionPrompted = false
     private var bluetoothEnablePrompted = false
+    private var pendingKeepConnected = false
 
-    private val deviceLinkViewModel by viewModels<DeviceLinkViewModel> {
-        DeviceLinkViewModel.Factory(application as DeviceLinkApplication)
+    private var sessionRepository by mutableStateOf<DeviceLinkSessionRepository?>(null)
+    private var sessionUnavailableMessage by mutableStateOf<String?>(null)
+    private var sessionBinder: DeviceLinkSessionService.LocalBinder? = null
+    private var serviceBound = false
+    private val sessionConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: android.os.IBinder?) {
+            val binder = service as? DeviceLinkSessionService.LocalBinder ?: return
+            serviceBound = true
+            sessionBinder = binder
+            binder.onUiBound()
+            sessionRepository = binder.repository()
+            sessionUnavailableMessage = null
+            sessionRepository?.onHostStateChanged(hostState)
+            sessionRepository?.onAppForegrounded(hostState)
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            sessionRepository = null
+            sessionBinder = null
+            sessionUnavailableMessage = "Device Link 会话服务连接已中断，系统正在恢复"
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            sessionRepository = null
+            sessionBinder = null
+            sessionUnavailableMessage = "Device Link 会话服务未提供可用连接"
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            sessionRepository = null
+            sessionBinder = null
+            sessionUnavailableMessage = "Device Link 会话服务需要重新启动"
+            rebindSessionService()
+        }
     }
 
     private val bluetoothStateReceiver = object : BroadcastReceiver() {
@@ -79,6 +114,13 @@ class MainActivity : ComponentActivity() {
         updateHostEnvironment()
     }
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted && pendingKeepConnected) sessionRepository?.setKeepConnected(true)
+        pendingKeepConnected = false
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
@@ -91,11 +133,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             MicroTechTheme {
                 DeviceLinkApp(
-                    viewModel = deviceLinkViewModel,
+                    session = sessionRepository,
                     hostState = hostState,
                     onOpenHostSettings = ::openHostSettings,
                     onOpenBondSettings = ::openBondSettings,
                     onOpenPairingSettings = ::openPairingSettings,
+                    onSetKeepConnected = ::setKeepConnected,
+                    sessionUnavailableMessage = sessionUnavailableMessage,
+                    onRetrySession = ::rebindSessionService,
                 )
             }
         }
@@ -104,7 +149,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         updateHostEnvironment()
-        deviceLinkViewModel.onAppForegrounded(hostState)
+        sessionRepository?.onAppForegrounded(hostState)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -121,11 +166,28 @@ class MainActivity : ComponentActivity() {
             IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
             ContextCompat.RECEIVER_EXPORTED,
         )
+        bindSessionService()
     }
 
     override fun onStop() {
-        deviceLinkViewModel.onAppBackgrounded()
+        if (isChangingConfigurations) {
+            sessionBinder?.let { binder ->
+                binder.retainForConfigurationChange()
+                startService(
+                    Intent(this, DeviceLinkSessionService::class.java)
+                        .setAction(DeviceLinkSessionService.ACTION_RETAIN_CONFIGURATION),
+                )
+            }
+        } else {
+            sessionRepository?.onAppBackgrounded()
+        }
         unregisterReceiver(bluetoothStateReceiver)
+        if (serviceBound) {
+            unbindService(sessionConnection)
+            serviceBound = false
+            sessionRepository = null
+            sessionBinder = null
+        }
         super.onStop()
     }
 
@@ -188,6 +250,43 @@ class MainActivity : ComponentActivity() {
 
     private fun openPairingSettings() {
         startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+    }
+
+    private fun setKeepConnected(enabled: Boolean) {
+        if (!enabled || hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
+            sessionRepository?.setKeepConnected(enabled)
+            return
+        }
+        pendingKeepConnected = true
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private fun bindSessionService() {
+        if (serviceBound) return
+        sessionUnavailableMessage = null
+        serviceBound = try {
+            bindService(
+                Intent(this, DeviceLinkSessionService::class.java),
+                sessionConnection,
+                BIND_AUTO_CREATE,
+            )
+        } catch (error: RuntimeException) {
+            sessionUnavailableMessage = "无法启动 Device Link 会话：${error.message ?: "未知错误"}"
+            false
+        }
+        if (!serviceBound && sessionUnavailableMessage == null) {
+            sessionUnavailableMessage = "无法绑定 Device Link 会话服务"
+        }
+    }
+
+    private fun rebindSessionService() {
+        if (serviceBound) {
+            runCatching { unbindService(sessionConnection) }
+            serviceBound = false
+        }
+        sessionRepository = null
+        sessionBinder = null
+        bindSessionService()
     }
 
     private fun hasPermission(permission: String): Boolean =

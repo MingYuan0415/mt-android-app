@@ -2,6 +2,7 @@ package com.microtech.ui.devicelink
 
 import android.content.pm.ApplicationInfo
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -17,6 +18,9 @@ import com.microtech.link.v1.V1DeviceCandidate
 import com.microtech.link.v1.V1PairingFailureReason
 import com.microtech.link.v1.V1PairingPhase
 import com.microtech.link.v1.V1PairingState
+import com.microtech.link.v1.ScanCompleteResult
+import com.microtech.link.v1.V1ScanNetwork
+import com.microtech.link.v1.WifiFailure
 import com.microtech.link.v1.WifiSecurity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -51,9 +55,10 @@ class DeviceLinkHomeScreenTest {
             )
         }
 
+        composeRule.onNodeWithTag("nav-wifi").performClick()
         composeRule.onNodeWithText("SSID").performTextInput("Home")
         composeRule.onNodeWithTag("wifi-password").performTextInput("password")
-        composeRule.onNodeWithText("Save credentials").performClick()
+        composeRule.onNodeWithText("保存凭据").performClick()
 
         assertEquals("password", submittedPassword)
         composeRule.onNodeWithTag("wifi-password").assertTextEquals("")
@@ -81,6 +86,7 @@ class DeviceLinkHomeScreenTest {
                 onClearError = {},
             )
         }
+        composeRule.onNodeWithTag("nav-wifi").performClick()
         composeRule.onNodeWithTag("wifi-ssid").performTextInput("Private network")
         composeRule.onNodeWithTag("wifi-password").performTextInput("password")
 
@@ -111,12 +117,73 @@ class DeviceLinkHomeScreenTest {
                 onClearError = {},
             )
         }
+        composeRule.onNodeWithTag("nav-wifi").performClick()
         composeRule.onNodeWithTag("wifi-password").performTextInput("password")
 
-        composeRule.onNodeWithText("OPEN").performClick()
-        composeRule.onNodeWithText("PERSONAL").performClick()
+        composeRule.onNodeWithText("开放网络").performClick()
+        composeRule.onNodeWithText("个人网络").performClick()
 
         composeRule.onNodeWithTag("wifi-password").assertTextEquals("")
+    }
+
+    @Test
+    fun wifiScreenHasOneScanEntry() {
+        composeRule.setContent {
+            DeviceLinkHomeScreen(
+                state = DeviceLinkUiState(connected = true),
+                hostState = DeviceLinkHostState(true, true),
+                onOpenHostSettings = {}, onOpenBondSettings = {}, onConnect = {}, onSelectDevice = {},
+                onRefresh = {}, onStartScan = {}, onConnectWifi = {}, onDisconnectWifi = {}, onForget = {},
+                onGetOperation = {}, onAckOperation = {}, onSetCredentials = { _, _, _ -> }, onClearError = {},
+            )
+        }
+        composeRule.onNodeWithTag("nav-wifi").performClick()
+        composeRule.onAllNodesWithText("扫描").assertCountEquals(1)
+    }
+
+    @Test
+    fun disconnectedWifiHistoryIsReadOnlyAndOffersBindingNavigation() {
+        composeRule.setContent {
+            DeviceLinkHomeScreen(
+                state = DeviceLinkUiState(
+                    lastScan = ScanCompleteResult(7, WifiFailure.NONE, emptyList()),
+                ),
+                hostState = DeviceLinkHostState(true, true),
+                onOpenHostSettings = {}, onOpenBondSettings = {}, onConnect = {}, onSelectDevice = {},
+                onRefresh = {}, onStartScan = {}, onConnectWifi = {}, onDisconnectWifi = {}, onForget = {},
+                onGetOperation = {}, onAckOperation = {}, onSetCredentials = { _, _, _ -> }, onClearError = {},
+            )
+        }
+
+        composeRule.onNodeWithTag("nav-wifi").performClick()
+        composeRule.onNodeWithText("前往连接绑定").assertIsDisplayed()
+        composeRule.onNodeWithText("查询").assertIsNotEnabled()
+    }
+
+    @Test
+    fun failedWifiScanShowsPreviousResults() {
+        composeRule.setContent {
+            DeviceLinkHomeScreen(
+                state = DeviceLinkUiState(
+                    connected = true,
+                    wifiSelection = WifiNetworkSelectionState(
+                        networks = listOf(
+                            V1ScanNetwork("Home".encodeToByteArray(), WifiSecurity.PERSONAL, -42),
+                        ),
+                        phase = WifiScanPhase.FAILED,
+                        failure = WifiFailure.TIMEOUT,
+                    ),
+                ),
+                hostState = DeviceLinkHostState(true, true),
+                onOpenHostSettings = {}, onOpenBondSettings = {}, onConnect = {}, onSelectDevice = {},
+                onRefresh = {}, onStartScan = {}, onConnectWifi = {}, onDisconnectWifi = {}, onForget = {},
+                onGetOperation = {}, onAckOperation = {}, onSetCredentials = { _, _, _ -> }, onClearError = {},
+            )
+        }
+
+        composeRule.onNodeWithTag("nav-wifi").performClick()
+        composeRule.onNodeWithText("上次扫描结果（可能已过期）").assertIsDisplayed()
+        composeRule.onNodeWithText("Home", substring = true).assertIsDisplayed()
     }
 
     @Test
@@ -147,9 +214,10 @@ class DeviceLinkHomeScreenTest {
             )
         }
 
+        composeRule.onNodeWithTag("nav-bind").performClick()
         composeRule.onNodeWithText("Kitchen").assertIsDisplayed()
         composeRule.onNodeWithText("Office").assertIsDisplayed()
-        composeRule.onAllNodesWithText("Connect")[1].performClick()
+        composeRule.onAllNodesWithText("选择")[1].performClick()
         assertEquals("00:00:00:00:00:02", selected)
     }
 
@@ -179,11 +247,12 @@ class DeviceLinkHomeScreenTest {
             )
         }
 
-        composeRule.onNodeWithText("Open Bluetooth settings").performClick()
+        composeRule.onNodeWithTag("nav-bind").performClick()
+        composeRule.onNodeWithText("打开 Bluetooth 设置").performClick()
 
         assertTrue(opened)
-        composeRule.onAllNodesWithText("Confirm").assertCountEquals(0)
-        composeRule.onAllNodesWithText("Reject").assertCountEquals(0)
+        composeRule.onAllNodesWithText("确认").assertCountEquals(0)
+        composeRule.onAllNodesWithText("拒绝").assertCountEquals(0)
     }
 
     @Test
@@ -195,7 +264,7 @@ class DeviceLinkHomeScreenTest {
                     pairing = V1PairingState(
                         phase = V1PairingPhase.FAILED,
                         failureReason = V1PairingFailureReason.STALE_BOND,
-                        error = "Existing Bluetooth bond cannot authenticate",
+                        error = "现有 Bluetooth 绑定无法通过认证",
                     ),
                 ),
                 hostState = DeviceLinkHostState(true, true),
@@ -216,8 +285,9 @@ class DeviceLinkHomeScreenTest {
             )
         }
 
-        composeRule.onNodeWithText("Existing Bluetooth bond cannot authenticate").assertIsDisplayed()
-        composeRule.onNodeWithText("Open Bluetooth settings").performClick()
+        composeRule.onNodeWithTag("nav-bind").performClick()
+        composeRule.onNodeWithText("现有 Bluetooth 绑定无法通过认证").assertIsDisplayed()
+        composeRule.onNodeWithText("打开 Bluetooth 设置").performClick()
         assertTrue(opened)
     }
 

@@ -270,30 +270,6 @@ fun requireV1Mtu(negotiatedMtu: Int, command: Int): Int {
 
 private fun error(kind: V1CodecErrorKind, message: String): Nothing = throw V1CodecException(kind, message)
 
-private class Writer {
-    private val bytes = ArrayList<Byte>()
-
-    fun u8(value: Int) {
-        require(value in 0..255) { "u8 outside range: $value" }
-        bytes += value.toByte()
-    }
-
-    fun u32(value: Long) {
-        require(value in 0..0xffff_ffffL) { "u32 outside range: $value" }
-        repeat(4) { index -> u8((value ushr (index * 8)).toInt()) }
-    }
-
-    fun bool(value: Boolean) = u8(if (value) 1 else 0)
-
-    fun bytesU8(value: ByteArray, max: Int) {
-        require(value.size <= max) { "byte field exceeds $max bytes" }
-        u8(value.size)
-        value.forEach { bytes += it }
-    }
-
-    fun finish(): ByteArray = bytes.toByteArray()
-}
-
 private class Reader(private val bytes: ByteArray) {
     private var offset = 0
 
@@ -423,16 +399,20 @@ private fun validateFailureMatrix(operation: Operation, failure: WifiFailure) {
 
 object V1Codec {
     fun encodeRequest(opcode: Int, requestId: Int, payload: ByteArray = ByteArray(0)): ByteArray {
+        validateRequestEnvelope(opcode, requestId, payload.size)
+        return byteArrayOf(opcode.toByte(), requestId.toByte()) + payload
+    }
+
+    private fun validateRequestEnvelope(opcode: Int, requestId: Int, payloadSize: Int) {
         if (opcode == 0 || opcode == V1Contract.RESERVED_OPCODE || (opcode and 0x80) != 0) {
             error(V1CodecErrorKind.VALUE, "reserved or invalid request opcode $opcode")
         }
         if (requestId !in V1Contract.REQUEST_ID_MIN..V1Contract.REQUEST_ID_MAX) {
             error(V1CodecErrorKind.VALUE, "request id must be ${V1Contract.REQUEST_ID_MIN}..${V1Contract.REQUEST_ID_MAX}")
         }
-        if (payload.size > V1Contract.MAX_ATT_VALUE_BYTES - V1Contract.REQUEST_HEADER_BYTES) {
+        if (payloadSize > V1Contract.MAX_ATT_VALUE_BYTES - V1Contract.REQUEST_HEADER_BYTES) {
             error(V1CodecErrorKind.LENGTH, "request exceeds ATT value budget")
         }
-        return byteArrayOf(opcode.toByte(), requestId.toByte()) + payload
     }
 
     fun encodeGetInfoRequest(requestId: Int): ByteArray =
@@ -452,11 +432,20 @@ object V1Codec {
     ): ByteArray {
         validateSsidBytes(ssid)
         validatePasswordBytes(password, security)
-        return encodeRequest(V1Contract.SET_CREDENTIALS, requestId, Writer().apply {
-            bytesU8(ssid, V1Contract.MAX_SSID_BYTES)
-            bytesU8(password, V1Contract.MAX_PERSONAL_PASSWORD_BYTES)
-            u8(security.wireValue)
-        }.finish())
+        val payloadSize = 1 + ssid.size + 1 + password.size + 1
+        validateRequestEnvelope(V1Contract.SET_CREDENTIALS, requestId, payloadSize)
+        return ByteArray(V1Contract.REQUEST_HEADER_BYTES + payloadSize).also { request ->
+            var offset = 0
+            request[offset++] = V1Contract.SET_CREDENTIALS.toByte()
+            request[offset++] = requestId.toByte()
+            request[offset++] = ssid.size.toByte()
+            ssid.copyInto(request, offset)
+            offset += ssid.size
+            request[offset++] = password.size.toByte()
+            password.copyInto(request, offset)
+            offset += password.size
+            request[offset] = security.wireValue.toByte()
+        }
     }
 
     fun encodeConnectRequest(requestId: Int): ByteArray =
@@ -473,9 +462,18 @@ object V1Codec {
 
     fun encodeAckOperationRequest(requestId: Int, operationId: Long): ByteArray {
         if (operationId == 0L) error(V1CodecErrorKind.VALUE, "operation id must be nonzero")
-        return encodeRequest(V1Contract.ACK_OPERATION, requestId, Writer().apply {
-            u32(operationId)
-        }.finish())
+        if (operationId !in 1..0xffff_ffffL) {
+            error(V1CodecErrorKind.VALUE, "operation id must fit u32")
+        }
+        validateRequestEnvelope(V1Contract.ACK_OPERATION, requestId, 4)
+        return ByteArray(V1Contract.REQUEST_HEADER_BYTES + 4).also { request ->
+            request[0] = V1Contract.ACK_OPERATION.toByte()
+            request[1] = requestId.toByte()
+            repeat(4) { index ->
+                request[V1Contract.REQUEST_HEADER_BYTES + index] =
+                    ((operationId ushr (index * 8)) and 0xff).toByte()
+            }
+        }
     }
 
     /** Parses a complete ATT value from `server_tx` into a response or event. */
@@ -871,14 +869,14 @@ interface V1Transport : AutoCloseable {
 class V1RemoteException(
     val status: V1Status,
     val opcode: Int,
-    message: String = "Device Link v1 command failed with $status",
+    message: String = "Device Link v1 命令执行失败：$status",
 ) : Exception(message)
 
 class V1TimeoutException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 class V1AttException(
     val attStatus: Int,
-    message: String = "ATT error 0x${attStatus.toString(16)}",
+    message: String = "ATT 错误 0x${attStatus.toString(16)}",
 ) : Exception(message) {
     val retryable: Boolean
         get() = attStatus == V1Contract.ATT_TX_INDICATION_PENDING ||
@@ -1085,7 +1083,7 @@ class V1DeviceLinkClient(
     ): V1Packet = mutex.withLock {
         if (!connected.get()) {
             val address = selectedAddress ?: transport.discoverDevices().singleOrNull()?.address
-                ?: throw V1BleException("Select a Device Link v1 device before sending commands")
+                ?: throw V1BleException("发送命令前请先选择一台 Device Link v1 设备")
             activeConnection = transport.connect(address)
             connected.set(true)
             selectedAddress = address

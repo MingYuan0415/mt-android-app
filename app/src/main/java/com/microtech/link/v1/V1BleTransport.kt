@@ -53,7 +53,7 @@ private fun startAndroidBond(device: BluetoothDevice): Boolean = device.createBo
 internal fun shouldStartBond(bondState: Int, alreadyAttempted: Boolean): Boolean =
     !alreadyAttempted && bondState == BluetoothDevice.BOND_NONE
 
-internal fun pairingFailureAfterAuthenticatedCccd(
+internal fun pairingFailureAfterAuthenticatedAccess(
     bonded: Boolean,
     attStatus: Int?,
 ): V1PairingFailureReason? = if (bonded &&
@@ -116,10 +116,10 @@ internal data class V1GattProfileSnapshot(
 
 internal fun validateV1GattProfile(profile: V1GattProfileSnapshot): String? {
     if (profile.targetServiceCount != 1) {
-        return "expected exactly one v1 service, found ${profile.targetServiceCount}"
+        return "应当只有一个 v1 service，实际发现 ${profile.targetServiceCount} 个"
     }
     if (profile.serviceUuid != UUID.fromString(V1Contract.SERVICE_UUID)) {
-        return "service UUID mismatch"
+        return "service UUID 不匹配"
     }
     if (profile.characteristicUuids.size != 2 ||
         profile.characteristicUuids.toSet() != setOf(
@@ -127,22 +127,22 @@ internal fun validateV1GattProfile(profile: V1GattProfileSnapshot): String? {
             UUID.fromString(V1Contract.SERVER_TX_UUID),
         )
     ) {
-        return "v1 characteristic UUID/count mismatch"
+        return "v1 characteristic UUID 或数量不匹配"
     }
     if (profile.commandUuid != UUID.fromString(V1Contract.COMMAND_RX_UUID) ||
         profile.commandProperties?.and(BluetoothGattCharacteristic.PROPERTY_WRITE) !=
             BluetoothGattCharacteristic.PROPERTY_WRITE
     ) {
-        return "command characteristic does not support Write Request"
+        return "命令 characteristic 不支持 Write Request"
     }
     if (profile.eventUuid != UUID.fromString(V1Contract.SERVER_TX_UUID) ||
         profile.eventProperties?.and(BluetoothGattCharacteristic.PROPERTY_INDICATE) !=
             BluetoothGattCharacteristic.PROPERTY_INDICATE
     ) {
-        return "server_tx characteristic does not support Indicate"
+        return "server_tx characteristic 不支持 Indicate"
     }
     if (profile.cccdUuid != UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")) {
-        return "authenticated indication CCCD is missing or has the wrong UUID"
+        return "缺少认证 indication 的 CCCD，或其 UUID 错误"
     }
     return null
 }
@@ -338,12 +338,12 @@ private data class PendingExchange(
 }
 
 internal fun responseCorrelationError(packet: V1Packet, opcode: Int, requestId: Int): String? = when {
-    packet.event -> "event packet cannot complete a command exchange"
+    packet.event -> "事件数据包不能完成命令交换"
     packet.opcode != (opcode or V1Contract.RESPONSE_OPCODE_MASK) ->
-        "response opcode mismatch: expected 0x${(opcode or V1Contract.RESPONSE_OPCODE_MASK).toString(16)}, " +
-            "received 0x${packet.opcode.toString(16)}"
+        "响应 opcode 不匹配：期望 0x${(opcode or V1Contract.RESPONSE_OPCODE_MASK).toString(16)}，" +
+            "实际收到 0x${packet.opcode.toString(16)}"
     packet.requestId != requestId ->
-        "response request ID mismatch: expected $requestId, received ${packet.requestId}"
+        "响应 request ID 不匹配：期望 $requestId，实际收到 ${packet.requestId}"
     else -> null
 }
 
@@ -384,11 +384,12 @@ class V1BleTransport(
 ) : V1Transport {
     private val appContext = context.applicationContext
     private val bluetoothManager = appContext.getSystemService(BluetoothManager::class.java)
-        ?: throw V1BleException("Bluetooth manager is unavailable")
+        ?: throw V1BleException("Bluetooth 管理器不可用")
     private val adapter = bluetoothManager.adapter
-        ?: throw V1BleException("Bluetooth adapter is unavailable")
+        ?: throw V1BleException("Bluetooth 适配器不可用")
     private val operationMutex = Mutex()
     private val gattLock = Any()
+    private val receiverLock = Any()
     private val eventHub = TransportEventHub(::handleEventQueueOverflow)
     override val events: Flow<V1TransportEvent> = eventHub.events
     override val attMtu: Int get() = synchronized(gattLock) { negotiatedMtu }
@@ -426,12 +427,12 @@ class V1BleTransport(
     }
 
     override suspend fun discoverDevices(): List<V1DeviceCandidate> = operationMutex.withLock {
-        check(!closed.get()) { "v1 BLE transport is closed" }
+        check(!closed.get()) { "v1 BLE 传输层已关闭" }
         scanForDevices()
     }
 
     override suspend fun connect(address: String): V1ConnectionIdentity = operationMutex.withLock {
-        check(!closed.get()) { "v1 BLE transport is closed" }
+        check(!closed.get()) { "v1 BLE 传输层已关闭" }
         val reusable = synchronized(gattLock) {
             currentIdentity?.takeIf {
                 canReuseV1Connection(
@@ -448,7 +449,7 @@ class V1BleTransport(
         }
 
         val device = runCatching { adapter.getRemoteDevice(address) }
-            .getOrElse { throw V1BleException("invalid BLE address", it) }
+            .getOrElse { throw V1BleException("BLE 地址无效", it) }
         val connected = CompletableDeferred<Unit>()
         val pairingStarted = CompletableDeferred<Unit>()
         val bonded = CompletableDeferred<Unit>()
@@ -479,10 +480,10 @@ class V1BleTransport(
             throw error
         } catch (error: Throwable) {
             closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
-            throw V1BleException("v1 BLE connection could not start", error)
+            throw V1BleException("无法启动 v1 BLE 连接", error)
         }
         if (created == null) {
-            val error = V1BleException("connectGatt returned null")
+            val error = V1BleException("connectGatt 返回 null")
             closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
             throw error
         }
@@ -493,7 +494,7 @@ class V1BleTransport(
             pairingDetected = awaitReadyOrPairing(connected, pairingStarted, connectTimeoutMillis)
         } catch (error: TimeoutCancellationException) {
             closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
-            throw V1TimeoutException("v1 BLE connection timed out", error)
+            throw V1TimeoutException("v1 BLE 连接超时", error)
         } catch (error: CancellationException) {
             closeGatt(V1DisconnectReason.REQUESTED, error)
             throw error
@@ -503,7 +504,7 @@ class V1BleTransport(
                 att != V1Contract.ATT_INSUFFICIENT_ENCRYPTION
             ) {
                 closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
-                throw V1BleException("v1 BLE connection failed", error)
+                throw V1BleException("v1 BLE 连接失败", error)
             }
             pairingDetected = true
             attAuthenticationFailure = error
@@ -537,18 +538,18 @@ class V1BleTransport(
                     identity,
                     if (bondStartFailed) V1PairingFailureReason.BOND_START_FAILED
                     else V1PairingFailureReason.TIMEOUT,
-                    if (bondStartFailed) "Android could not start system bonding"
-                    else "System pairing confirmation timed out",
+                    if (bondStartFailed) "Android 无法启动系统绑定"
+                    else "系统配对确认超时",
                 )
                 closeGatt(V1DisconnectReason.PAIRING_FAILED, retryError)
                 Log.w(TAG, "pairing phase=TIMEOUT timeoutMs=$pairingTimeoutMillis")
-                throw V1TimeoutException("system pairing confirmation timed out", retryError)
+                throw V1TimeoutException("系统配对确认超时", retryError)
             } catch (retryError: CancellationException) {
                 closeGatt(V1DisconnectReason.REQUESTED, retryError)
                 throw retryError
             } catch (retryError: Throwable) {
                 val bondedNow = runCatching { isDeviceBonded(device) }.getOrDefault(initiallyBonded)
-                val pairingFailure = pairingFailureAfterAuthenticatedCccd(
+                val pairingFailure = pairingFailureAfterAuthenticatedAccess(
                     bondedNow,
                     attStatusOf(retryError),
                 )
@@ -557,7 +558,7 @@ class V1BleTransport(
                     emitPairingFailedOnce(
                         identity,
                         V1PairingFailureReason.STALE_BOND,
-                        "Existing Bluetooth bond cannot authenticate; clear it in system settings",
+                        "现有 Bluetooth 绑定无法通过认证，请在系统设置中将其清除",
                     )
                 }
                 closeGatt(
@@ -565,7 +566,7 @@ class V1BleTransport(
                     else V1DisconnectReason.TRANSPORT_FAILURE,
                     retryError,
                 )
-                throw V1BleException("v1 BLE connection failed", retryError)
+                throw V1BleException("v1 BLE 连接失败", retryError)
             }
         }
         val connectedDevice = synchronized(gattLock) { gatt?.device }
@@ -576,7 +577,7 @@ class V1BleTransport(
             throw error
         }
         if (!isBonded) {
-            val error = V1BleException("v1 security gate allowed an unbonded connection")
+            val error = V1BleException("v1 安全门禁错误地允许了未绑定的连接")
             closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
             throw error
         }
@@ -590,12 +591,12 @@ class V1BleTransport(
     private fun isDeviceBonded(device: BluetoothDevice): Boolean = try {
         device.bondState == BluetoothDevice.BOND_BONDED
     } catch (error: SecurityException) {
-        throw V1BleException("Bluetooth connect permission is unavailable", error)
+        throw V1BleException("Bluetooth 连接权限不可用", error)
     }
 
     override suspend fun exchange(request: ByteArray): ByteArray = operationMutex.withLock {
         require(request.size in V1Contract.REQUEST_HEADER_BYTES..V1Contract.MAX_ATT_VALUE_BYTES) {
-            "request length outside v1 value budget"
+            "请求长度超出 v1 value 上限"
         }
         var indicationPendingRetries = 0
         var cccdRetries = 0
@@ -610,18 +611,18 @@ class V1BleTransport(
             val characteristic: BluetoothGattCharacteristic
             val identity: V1ConnectionIdentity
             synchronized(gattLock) {
-                activeGatt = gatt ?: throw V1BleException("v1 BLE is not connected")
-                identity = currentIdentity ?: throw V1BleException("v1 connection identity is unavailable")
+                activeGatt = gatt ?: throw V1BleException("v1 BLE 尚未连接")
+                identity = currentIdentity ?: throw V1BleException("v1 连接身份不可用")
                 characteristic = commandCharacteristic
-                    ?: throw V1BleException("v1 command characteristic is unavailable")
-                check(pendingExchange == null) { "another v1 exchange is already pending" }
+                    ?: throw V1BleException("v1 命令 characteristic 不可用")
+                check(pendingExchange == null) { "已有另一个 v1 交换正在等待" }
                 pendingExchange = exchange
             }
             try {
                 val writeValue = V1OwnedWriteValue(request)
                 exchange.writeValue = writeValue
                 val accepted = activeGatt.writeCommand(characteristic, writeValue.bytes)
-                if (!accepted) throw V1BleException("command write was rejected by Android")
+                if (!accepted) throw V1BleException("Android 拒绝写入命令")
                 val result = withTimeout(commandTimeoutMillis) {
                     write.await()
                     response.await()
@@ -634,7 +635,7 @@ class V1BleTransport(
                 return@withLock result
             } catch (error: TimeoutCancellationException) {
                 closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
-                throw V1TimeoutException("v1 BLE command timed out", error)
+                throw V1TimeoutException("v1 BLE 命令超时", error)
             } catch (error: CancellationException) {
                 closeGatt(V1DisconnectReason.REQUESTED, error)
                 throw error
@@ -665,24 +666,42 @@ class V1BleTransport(
                                 identity,
                                 if (bondStartFailed) V1PairingFailureReason.BOND_START_FAILED
                                 else V1PairingFailureReason.TIMEOUT,
-                                if (bondStartFailed) "Android could not start system bonding"
-                                else "System pairing confirmation timed out",
+                                if (bondStartFailed) "Android 无法启动系统绑定"
+                                else "系统配对确认超时",
                             )
                             Log.w(TAG, "pairing phase=TIMEOUT timeoutMs=$pairingTimeoutMillis")
                             closeGatt(V1DisconnectReason.PAIRING_FAILED, timeout)
-                            throw V1TimeoutException("system pairing confirmation timed out", timeout)
+                            throw V1TimeoutException("系统配对确认超时", timeout)
                         }
                         continue
                     }
                     else -> {
-                        closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
+                        val bonded = runCatching {
+                            synchronized(gattLock) { gatt?.device }?.let(::isDeviceBonded) == true
+                        }.getOrDefault(false)
+                        val staleBond = pairingFailureAfterAuthenticatedAccess(
+                            bonded = bonded,
+                            attStatus = error.attStatus,
+                        ) == V1PairingFailureReason.STALE_BOND
+                        if (staleBond) {
+                            emitPairingFailedOnce(
+                                identity,
+                                V1PairingFailureReason.STALE_BOND,
+                                "现有 Bluetooth 绑定无法通过认证，请在系统设置中将其清除",
+                            )
+                        }
+                        closeGatt(
+                            if (staleBond) V1DisconnectReason.PAIRING_FAILED
+                            else V1DisconnectReason.TRANSPORT_FAILURE,
+                            error,
+                        )
                         throw error
                     }
                 }
             } catch (error: Throwable) {
                 closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
                 throw if (error is V1BleException || error is V1TimeoutException) error else V1BleException(
-                    "v1 BLE command exchange failed",
+                    "v1 BLE 命令交换失败",
                     error,
                 )
             } finally {
@@ -721,7 +740,7 @@ class V1BleTransport(
         stopScan()
         closeGatt(
             V1DisconnectReason.EVENT_OVERFLOW,
-            V1BleException("v1 event queue overflow"),
+            V1BleException("v1 事件队列溢出"),
         )
         // A normal Disconnected event can itself be the rejected item, after
         // closeGatt has already retired the identity. The hub suppresses this
@@ -739,7 +758,7 @@ class V1BleTransport(
         suspendCancellableCoroutine { continuation ->
             val scanner = adapter.bluetoothLeScanner
                 ?: run {
-                    continuation.resumeWithException(V1BleException("BLE scanner unavailable"))
+                    continuation.resumeWithException(V1BleException("BLE 扫描器不可用"))
                     return@suspendCancellableCoroutine
                 }
             val candidates = LinkedHashMap<String, V1DeviceCandidate>()
@@ -771,7 +790,7 @@ class V1BleTransport(
                 val address = try {
                     result.device.address
                 } catch (error: SecurityException) {
-                    completeFailure(V1BleException("Bluetooth connect permission is unavailable", error))
+                    completeFailure(V1BleException("Bluetooth 连接权限不可用", error))
                     return
                 }
                 val bonded = try {
@@ -799,13 +818,13 @@ class V1BleTransport(
                 }
 
                 override fun onScanFailed(errorCode: Int) {
-                    completeFailure(V1BleException("BLE scan failed: $errorCode"))
+                    completeFailure(V1BleException("BLE 扫描失败：$errorCode"))
                 }
             }
             this@V1BleTransport.scanner = scanner
             this@V1BleTransport.scanCallback = callback
             abortActiveScan = {
-                completeFailure(V1BleException("BLE scan cancelled"))
+                completeFailure(V1BleException("BLE 扫描已取消"))
             }
             val settings = ScanSettings.Builder()
                 .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
@@ -817,7 +836,7 @@ class V1BleTransport(
             )
             runCatching { scanner.startScan(filters, settings, callback) }
                 .onFailure {
-                    completeFailure(V1BleException("BLE scan could not start", it))
+                    completeFailure(V1BleException("无法启动 BLE 扫描", it))
                     return@suspendCancellableCoroutine
                 }
             handler.postDelayed(finish, discoveryMillis)
@@ -887,7 +906,7 @@ class V1BleTransport(
             if (shouldEmitDisconnected) disconnectedGeneration = checkNotNull(identity).generation
         }
         unregisterBondReceiver()
-        val failure = cause ?: V1BleException("v1 BLE connection closed: $reason")
+        val failure = cause ?: V1BleException("v1 BLE 连接已关闭：$reason")
         completeWaiterForClose(readyWaiter, failure)
         completeWaiterForClose(exchange?.writeWaiter, failure)
         completeWaiterForClose(exchange?.responseWaiter, failure)
@@ -905,32 +924,36 @@ class V1BleTransport(
     }
 
     private fun ensureBondReceiver() {
-        if (bondReceiverRegistered) return
-        // Bond state is emitted by the privileged Bluetooth process on some
-        // Android builds, so a non-exported receiver would miss the callback.
-        // The exported registration is constrained by BLUETOOTH_CONNECT and
-        // the action itself is a protected system broadcast.
-        ContextCompat.registerReceiver(
-            appContext,
-            bondReceiver,
-            IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED),
-            android.Manifest.permission.BLUETOOTH_CONNECT,
-            null,
-            ContextCompat.RECEIVER_EXPORTED,
-        )
-        bondReceiverRegistered = true
+        synchronized(receiverLock) {
+            if (bondReceiverRegistered) return
+            // Bond state is emitted by the privileged Bluetooth process on some
+            // Android builds, so a non-exported receiver would miss the callback.
+            // The exported registration is constrained by BLUETOOTH_CONNECT and
+            // the action itself is a protected system broadcast.
+            ContextCompat.registerReceiver(
+                appContext,
+                bondReceiver,
+                IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED),
+                android.Manifest.permission.BLUETOOTH_CONNECT,
+                null,
+                ContextCompat.RECEIVER_EXPORTED,
+            )
+            bondReceiverRegistered = true
+        }
     }
 
     private fun unregisterBondReceiver() {
-        if (!bondReceiverRegistered) return
-        runCatching { appContext.unregisterReceiver(bondReceiver) }
-        bondReceiverRegistered = false
+        synchronized(receiverLock) {
+            if (!bondReceiverRegistered) return
+            runCatching { appContext.unregisterReceiver(bondReceiver) }
+            bondReceiverRegistered = false
+        }
     }
 
     private suspend fun awaitBonded(identity: V1ConnectionIdentity) {
         val current = synchronized(gattLock) {
-            if (currentIdentity != identity) throw V1BleException("v1 connection changed during pairing")
-            gatt?.device ?: throw V1BleException("v1 BLE is not connected")
+            if (currentIdentity != identity) throw V1BleException("配对期间 v1 连接已变更")
+            gatt?.device ?: throw V1BleException("v1 BLE 尚未连接")
         }
         if (isDeviceBonded(current)) return
         val waiterAndStart = synchronized(gattLock) {
@@ -989,13 +1012,13 @@ class V1BleTransport(
         }
         if (!writeCccd()) {
             synchronized(gattLock) { cccdWaiter = null }
-            throw V1BleException("CCCD write was rejected")
+            throw V1BleException("CCCD 写入被拒绝")
         }
         synchronized(gattLock) { cccdStarted = true }
         try {
             withTimeout(connectTimeoutMillis) { waiter.await() }
         } catch (error: TimeoutCancellationException) {
-            throw V1TimeoutException("CCCD enable timed out", error)
+            throw V1TimeoutException("启用 CCCD 超时", error)
         } finally {
             synchronized(gattLock) {
                 if (cccdWaiter === waiter) cccdWaiter = null
@@ -1013,7 +1036,7 @@ class V1BleTransport(
                 cccdStarted = false
                 ready
             }
-            waiter?.completeExceptionally(V1BleException("CCCD write was rejected"))
+            waiter?.completeExceptionally(V1BleException("CCCD 写入被拒绝"))
         }
     }
 
@@ -1046,7 +1069,7 @@ class V1BleTransport(
                 device.bondState
             } catch (error: SecurityException) {
                 failConnection(
-                    V1BleException("Bluetooth connect permission is unavailable", error),
+                    V1BleException("Bluetooth 连接权限不可用", error),
                 )
                 return
             }
@@ -1066,12 +1089,12 @@ class V1BleTransport(
                 }
                 BluetoothDevice.BOND_NONE -> {
                     Log.w(TAG, "pairing phase=FAILED bondState=BOND_NONE")
-                    val error = V1BleException("LE Secure Connections pairing failed")
+                    val error = V1BleException("LE Secure Connections 配对失败")
                     synchronized(gattLock) { bondWaiter?.completeExceptionally(error) }
                     emitPairingFailedOnce(
                         identity,
                         V1PairingFailureReason.SYSTEM_REJECTED,
-                        "Pairing was rejected or cancelled",
+                        "配对被拒绝或取消",
                     )
                     closeGatt(V1DisconnectReason.PAIRING_FAILED, error)
                 }
@@ -1107,7 +1130,7 @@ class V1BleTransport(
             if (status != BluetoothGatt.GATT_SUCCESS ||
                 newState != android.bluetooth.BluetoothProfile.STATE_CONNECTED
             ) {
-                val error = V1BleException("BLE connection state status=$status state=$newState")
+                val error = V1BleException("BLE 连接状态异常：status=$status state=$newState")
                 val likelyPairing = runCatching { !isDeviceBonded(gatt.device) }.getOrDefault(false)
                 val pairingIdentity = synchronized(gattLock) {
                     currentIdentity?.takeIf {
@@ -1118,7 +1141,7 @@ class V1BleTransport(
                     emitPairingFailedOnce(
                         pairingIdentity,
                         V1PairingFailureReason.LINK_LOSS,
-                        "Bluetooth link was lost during pairing",
+                        "配对期间 Bluetooth 连接丢失",
                     )
                     failConnection(error, V1DisconnectReason.PAIRING_FAILED)
                     return
@@ -1127,14 +1150,14 @@ class V1BleTransport(
                 return
             }
             if (!gatt.discoverServices()) {
-                failConnection(V1BleException("service discovery was rejected"))
+                failConnection(V1BleException("服务发现请求被拒绝"))
             }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (!isCurrentGatt(gatt)) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                failConnection(V1BleException("service discovery failed: $status"))
+                failConnection(V1BleException("服务发现失败：$status"))
                 return
             }
             val service = gatt.getService(SERVICE_UUID)
@@ -1154,7 +1177,7 @@ class V1BleTransport(
             val profileError = validateV1GattProfile(profile)
             if (profileError != null) {
                 Log.w(TAG, "v1 GATT profile rejected: $profileError")
-                failConnection(V1BleException("v1 GATT profile rejected: $profileError"))
+                failConnection(V1BleException("v1 GATT profile 被拒绝：$profileError"))
                 return
             }
             synchronized(gattLock) {
@@ -1165,7 +1188,7 @@ class V1BleTransport(
             }
             @SuppressLint("MissingPermission")
             if (!gatt.requestMtu(V1Contract.REQUIRED_ATT_MTU)) {
-                failConnection(V1BleException("MTU request was rejected"))
+                failConnection(V1BleException("MTU 请求被拒绝"))
             }
         }
 
@@ -1175,7 +1198,7 @@ class V1BleTransport(
             synchronized(gattLock) {
                 if (this@V1BleTransport.gatt !== gatt) return
                 if (status != BluetoothGatt.GATT_SUCCESS) {
-                    failure = V1BleException("MTU negotiation failed: $status")
+                    failure = V1BleException("MTU 协商失败：$status")
                     return@synchronized
                 }
                 if (!mtuRequestSent && mtu < V1Contract.REQUIRED_ATT_MTU) return
@@ -1210,7 +1233,7 @@ class V1BleTransport(
                 V1Contract.ATT_INSUFFICIENT_AUTHENTICATION,
                 V1Contract.ATT_INSUFFICIENT_ENCRYPTION,
                 -> {
-                    val error = V1AttException(status, "pairing required (ATT 0x${status.toString(16)})")
+                    val error = V1AttException(status, "需要配对（ATT 0x${status.toString(16)}）")
                     synchronized(gattLock) {
                         pairingActive = true
                         pairingStartedWaiter?.complete(Unit)
@@ -1219,7 +1242,7 @@ class V1BleTransport(
                     readyWaiter?.completeExceptionally(error)
                 }
                 else -> {
-                    val error = attException("CCCD write failed", status)
+                    val error = attException("CCCD 写入失败", status)
                     cccd?.completeExceptionally(error)
                     readyWaiter?.completeExceptionally(error)
                 }
@@ -1238,7 +1261,7 @@ class V1BleTransport(
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 exchange?.writeWaiter?.complete(Unit)
             } else {
-                exchange?.writeWaiter?.completeExceptionally(attException("command write failed", status))
+                exchange?.writeWaiter?.completeExceptionally(attException("命令写入失败", status))
             }
             exchange?.clearWriteValue()
         }
@@ -1272,11 +1295,16 @@ class V1BleTransport(
         val packet = try {
             V1Codec.decodeResponse(value)
         } catch (error: Throwable) {
+            Log.w(
+                TAG,
+                "invalid packet address=${identity.address} generation=${identity.generation}",
+                error,
+            )
             exchange?.responseWaiter?.completeExceptionally(error)
             emitEvent(
                 V1TransportEvent.ProtocolError(
                     identity,
-                    error.message ?: "invalid Device Link packet",
+                    "Device Link 数据包格式无效",
                 ),
             )
             retireForProtocolError()
@@ -1287,7 +1315,7 @@ class V1BleTransport(
             return
         }
         val protocolError = if (exchange == null) {
-            "unsolicited v1 response"
+            "收到非预期的 v1 响应"
         } else {
             responseCorrelationError(packet, exchange.opcode, exchange.requestId)
         }
@@ -1372,7 +1400,7 @@ class V1BleTransport(
             V1Contract.ATT_INSUFFICIENT_AUTHENTICATION,
             V1Contract.ATT_INSUFFICIENT_ENCRYPTION,
             -> {
-                V1AttException(status, "pairing required (ATT 0x${status.toString(16)})")
+                V1AttException(status, "需要配对（ATT 0x${status.toString(16)}）")
             }
             V1Contract.ATT_TX_INDICATION_PENDING,
             V1Contract.ATT_CCCD_NOT_ENABLED,

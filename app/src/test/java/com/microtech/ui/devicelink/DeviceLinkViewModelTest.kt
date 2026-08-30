@@ -10,6 +10,7 @@ import com.microtech.link.v1.V1DeviceLinkClient
 import com.microtech.link.v1.V1DisconnectReason
 import com.microtech.link.v1.V1PairingPhase
 import com.microtech.link.v1.V1PairingFailureReason
+import com.microtech.link.v1.V1Status
 import com.microtech.link.v1.V1TransportEvent
 import com.microtech.link.v1.v1EchoResponse
 import com.microtech.link.v1.v1Hex
@@ -26,6 +27,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -328,7 +330,7 @@ class DeviceLinkViewModelTest {
         advanceUntilIdle()
 
         assertTrue(!viewModel.state.value.connected)
-        assertTrue(viewModel.state.value.error?.contains("ended before setup") == true)
+        assertTrue(viewModel.state.value.error?.contains("初始化完成前已断开") == true)
         assertEquals(1, peer.connectCount)
         peer.close()
     }
@@ -342,7 +344,7 @@ class DeviceLinkViewModelTest {
 
         assertTrue(peer.closed)
         assertTrue(!viewModel.state.value.connected)
-        assertTrue(viewModel.state.value.error?.contains("ended unexpectedly") == true)
+        assertTrue(viewModel.state.value.error?.contains("意外结束") == true)
     }
 
     @Test
@@ -382,7 +384,7 @@ class DeviceLinkViewModelTest {
             V1TransportEvent.PairingFailed(
                 identity,
                 V1PairingFailureReason.TIMEOUT,
-                "System pairing confirmation timed out",
+                "系统配对确认超时",
             ),
         )
         advanceUntilIdle()
@@ -390,7 +392,7 @@ class DeviceLinkViewModelTest {
         advanceUntilIdle()
 
         assertEquals(V1PairingPhase.FAILED, viewModel.state.value.pairing.phase)
-        assertEquals("System pairing confirmation timed out", viewModel.state.value.pairing.error)
+        assertEquals("系统配对确认超时", viewModel.state.value.pairing.error)
         assertEquals(1, peer.connectCount)
         client.close()
     }
@@ -409,7 +411,7 @@ class DeviceLinkViewModelTest {
             V1TransportEvent.PairingFailed(
                 identity,
                 V1PairingFailureReason.LINK_LOSS,
-                "Bluetooth link was lost during pairing",
+                "配对期间 Bluetooth 链路断开",
             ),
         )
         peer.emit(V1TransportEvent.Disconnected(identity, V1DisconnectReason.LINK_LOSS))
@@ -417,7 +419,7 @@ class DeviceLinkViewModelTest {
 
         assertEquals(1, peer.connectCount)
         assertEquals(V1PairingPhase.FAILED, viewModel.state.value.pairing.phase)
-        assertTrue(viewModel.state.value.error?.contains("lost during pairing") == true)
+        assertTrue(viewModel.state.value.error?.contains("配对期间 Bluetooth 链路断开") == true)
         client.close()
     }
 
@@ -554,7 +556,7 @@ class DeviceLinkViewModelTest {
         viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
         advanceUntilIdle()
 
-        viewModel.startScan()
+        viewModel.startWifiScan()
         advanceUntilIdle()
 
         assertEquals(7L, viewModel.state.value.lastScan?.operationId)
@@ -726,7 +728,7 @@ class DeviceLinkViewModelTest {
 
         assertTrue(peer.requests.isEmpty())
         assertNull(viewModel.state.value.lastScan)
-        viewModel.startScan()
+        viewModel.startWifiScan()
         advanceUntilIdle()
         assertEquals(viewModel.state.value.toString(), 7L, viewModel.state.value.pendingOperationId)
 
@@ -759,7 +761,7 @@ class DeviceLinkViewModelTest {
         runCurrent()
 
         assertEquals(4, peer.connectCount)
-        assertTrue(viewModel.state.value.error?.contains("after 3 attempts") == true)
+        assertTrue(viewModel.state.value.error?.contains("自动重连 3 次后仍失败") == true)
         assertTrue(!viewModel.state.value.connected)
     }
 
@@ -785,6 +787,254 @@ class DeviceLinkViewModelTest {
 
         assertTrue(!viewModel.state.value.busy)
         assertTrue(peer.disconnectCount >= 1)
+    }
+
+    @Test
+    fun manualSessionScansAndSelectsWithoutConnecting() = runTest(dispatcher) {
+        val candidate = V1DeviceCandidate("AA:BB:CC:DD:EE:FF", "MT Device", -42, false)
+        val peer = FakeV1Transport(candidates = listOf(candidate)) { request -> readyResponse(request) }
+        val viewModel = DeviceLinkViewModel(
+            V1DeviceLinkClient(peer),
+            manualSelectionRequired = true,
+        )
+
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        advanceUntilIdle()
+        assertEquals(0, peer.connectCount)
+
+        viewModel.startDeviceScan()
+        advanceUntilIdle()
+        assertEquals(listOf(candidate), viewModel.state.value.devices)
+        assertEquals(candidate, viewModel.state.value.knownDevices[candidate.address]?.candidate)
+        assertEquals(0, peer.connectCount)
+
+        viewModel.selectDevice(candidate.address)
+        advanceUntilIdle()
+        assertEquals(candidate.address, viewModel.state.value.selectedDeviceAddress)
+        assertEquals(0, peer.connectCount)
+
+        viewModel.connectSelected()
+        advanceUntilIdle()
+        assertEquals(1, peer.connectCount)
+        assertEquals(candidate.address, peer.connectedAddresses.single())
+    }
+
+    @Test
+    fun legacyConnectEntryUsesExplicitSelectionInManualSession() = runTest(dispatcher) {
+        val candidates = listOf(
+            V1DeviceCandidate("AA:BB:CC:DD:EE:01", "First", -30, true),
+            V1DeviceCandidate("AA:BB:CC:DD:EE:02", "Second", -50, false),
+        )
+        val peer = FakeV1Transport(candidates = candidates) { request -> readyResponse(request) }
+        val viewModel = DeviceLinkViewModel(
+            V1DeviceLinkClient(peer),
+            manualSelectionRequired = true,
+        )
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        viewModel.startDeviceScan()
+        advanceUntilIdle()
+        viewModel.selectDevice(candidates[1].address)
+
+        viewModel.connect()
+        advanceUntilIdle()
+
+        assertEquals(listOf(candidates[1].address), peer.connectedAddresses)
+    }
+
+    @Test
+    fun smallMtuLeavesConnectionInFailedState() = runTest(dispatcher) {
+        val peer = FakeV1Transport(attMtu = 497) { request -> readyResponse(request) }
+        val viewModel = DeviceLinkViewModel(V1DeviceLinkClient(peer))
+
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        advanceUntilIdle()
+
+        assertFalse(viewModel.state.value.connected)
+        assertEquals(DeviceConnectionPhase.FAILED, viewModel.state.value.connectionPhase)
+        assertTrue(viewModel.state.value.error?.contains("497") == true)
+    }
+
+    @Test
+    fun disconnectCleanupFailureBecomesVisibleError() = runTest(dispatcher) {
+        val peer = FakeV1Transport { request -> readyResponse(request) }
+        val viewModel = DeviceLinkViewModel(V1DeviceLinkClient(peer))
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        advanceUntilIdle()
+        peer.disconnectFailure = V1BleException("scripted cleanup failure")
+
+        viewModel.disconnect()
+        advanceUntilIdle()
+
+        assertFalse(viewModel.state.value.connected)
+        assertTrue(viewModel.state.value.error?.contains("scripted cleanup failure") == true)
+    }
+
+    @Test
+    fun keepConnectedPreservesSessionInBackground() = runTest(dispatcher) {
+        val peer = FakeV1Transport { request -> readyResponse(request) }
+        val viewModel = DeviceLinkViewModel(V1DeviceLinkClient(peer))
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        advanceUntilIdle()
+        val disconnectsBeforeBackground = peer.disconnectCount
+
+        viewModel.setKeepConnected(true)
+        viewModel.onAppBackgrounded()
+        advanceUntilIdle()
+
+        assertTrue(viewModel.state.value.connected)
+        assertEquals(disconnectsBeforeBackground, peer.disconnectCount)
+    }
+
+    @Test
+    fun deviceWifiScanResultsAreDeduplicatedAndSelectable() = runTest(dispatcher) {
+        val peer = FakeV1Transport { request ->
+            when (request[0].toInt() and 0xff) {
+                V1Contract.SCAN -> v1EchoResponse(request, v1Hex("83010107000000"))
+                else -> readyResponse(request)
+            }
+        }
+        val viewModel = DeviceLinkViewModel(V1DeviceLinkClient(peer))
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        advanceUntilIdle()
+
+        val payload = byteArrayOf(
+            7, 0, 0, 0, 0, 2,
+            4, 'H'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(), 'e'.code.toByte(), 2, (-40).toByte(),
+            4, 'H'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(), 'e'.code.toByte(), 2, (-30).toByte(),
+        )
+        peer.emit(
+            V1TransportEvent.PacketReceived(
+                peer.requireConnection(),
+                com.microtech.link.v1.V1Packet(0xf0, 2, V1Status.OK, payload, event = true),
+            ),
+        )
+        advanceUntilIdle()
+
+        assertEquals(1, viewModel.state.value.wifiSelection.networks.size)
+        assertEquals("Home", viewModel.state.value.wifiSelection.networks.single().ssid.decodeToString())
+        assertEquals(-30, viewModel.state.value.wifiSelection.networks.single().rssiDbm)
+        viewModel.selectWifiNetwork("Home", com.microtech.link.v1.WifiSecurity.PERSONAL)
+        assertEquals("Home", viewModel.state.value.wifiSelection.selectedSsid)
+    }
+
+    @Test
+    fun wifiScanRequiresConnectedDevice() = runTest(dispatcher) {
+        val peer = FakeV1Transport { request -> readyResponse(request) }
+        val viewModel = DeviceLinkViewModel(
+            V1DeviceLinkClient(peer),
+            manualSelectionRequired = true,
+        )
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        advanceUntilIdle()
+
+        viewModel.startWifiScan()
+        advanceUntilIdle()
+
+        assertTrue(peer.requests.none { (it[0].toInt() and 0xff) == V1Contract.SCAN })
+        assertTrue(viewModel.state.value.error?.contains("连接") == true)
+    }
+
+    @Test
+    fun disconnectedUserCommandsDoNotReconnect() = runTest(dispatcher) {
+        val peer = FakeV1Transport { request -> readyResponse(request) }
+        val viewModel = DeviceLinkViewModel(V1DeviceLinkClient(peer), manualSelectionRequired = true)
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        advanceUntilIdle()
+
+        viewModel.refresh()
+        advanceUntilIdle()
+
+        assertEquals(0, peer.connectCount)
+        assertTrue(viewModel.state.value.error?.contains("连接绑定页") == true)
+    }
+
+    @Test
+    fun failedDeviceWifiScanKeepsPreviousResults() = runTest(dispatcher) {
+        val peer = FakeV1Transport { request ->
+            when (request[0].toInt() and 0xff) {
+                V1Contract.SCAN -> v1EchoResponse(request, v1Hex("83010107000000"))
+                else -> readyResponse(request)
+            }
+        }
+        val viewModel = DeviceLinkViewModel(V1DeviceLinkClient(peer))
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        advanceUntilIdle()
+
+        val connection = peer.requireConnection()
+        peer.emit(
+            V1TransportEvent.PacketReceived(
+                connection,
+                com.microtech.link.v1.V1Packet(
+                    0xf0,
+                    V1Contract.SCAN_COMPLETE,
+                    V1Status.OK,
+                    v1Hex("07000000000104486f6d6502d6"),
+                    event = true,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(1, viewModel.state.value.wifiSelection.networks.size)
+
+        peer.emit(
+            V1TransportEvent.PacketReceived(
+                connection,
+                com.microtech.link.v1.V1Packet(
+                    0xf0,
+                    V1Contract.SCAN_COMPLETE,
+                    V1Status.OK,
+                    v1Hex("070000000300"),
+                    event = true,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+
+        assertEquals(WifiScanPhase.FAILED, viewModel.state.value.wifiSelection.phase)
+        assertEquals(1, viewModel.state.value.wifiSelection.networks.size)
+    }
+
+    @Test
+    fun repeatedWifiScanIsRejectedAndCancellationReturnsToIdle() = runTest(dispatcher) {
+        val releaseScan = CompletableDeferred<Unit>()
+        val peer = FakeV1Transport { request ->
+            if ((request[0].toInt() and 0xff) == V1Contract.SCAN) {
+                releaseScan.await()
+                v1EchoResponse(request, v1Hex("83010107000000"))
+            } else {
+                readyResponse(request)
+            }
+        }
+        val viewModel = DeviceLinkViewModel(V1DeviceLinkClient(peer))
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        advanceUntilIdle()
+        peer.requests.clear()
+
+        viewModel.startWifiScan()
+        runCurrent()
+        assertEquals(WifiScanPhase.SCANNING, viewModel.state.value.wifiSelection.phase)
+        viewModel.startWifiScan()
+        runCurrent()
+        assertEquals(1, peer.requests.count { (it[0].toInt() and 0xff) == V1Contract.SCAN })
+
+        viewModel.onAppBackgrounded()
+        advanceUntilIdle()
+        assertEquals(WifiScanPhase.IDLE, viewModel.state.value.wifiSelection.phase)
+    }
+
+    @Test
+    fun invalidCredentialsAreRejectedBeforeBleRequest() = runTest(dispatcher) {
+        val peer = FakeV1Transport { request -> readyResponse(request) }
+        val viewModel = DeviceLinkViewModel(V1DeviceLinkClient(peer))
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        advanceUntilIdle()
+        peer.requests.clear()
+
+        viewModel.setCredentials("Home", "short", com.microtech.link.v1.WifiSecurity.PERSONAL)
+        advanceUntilIdle()
+
+        assertTrue(peer.requests.none { (it[0].toInt() and 0xff) == V1Contract.SET_CREDENTIALS })
+        assertTrue(viewModel.state.value.error?.contains("8") == true)
     }
 
     private fun readyResponse(request: ByteArray): ByteArray = when (request[0].toInt() and 0xff) {

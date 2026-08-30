@@ -54,20 +54,20 @@ class DeviceLinkV1Test {
     fun authenticatedCccdSecurityFailureIsClassifiedAsStaleBond() {
         assertEquals(
             V1PairingFailureReason.STALE_BOND,
-            pairingFailureAfterAuthenticatedCccd(
+            pairingFailureAfterAuthenticatedAccess(
                 bonded = true,
                 attStatus = V1Contract.ATT_INSUFFICIENT_AUTHENTICATION,
             ),
         )
         assertEquals(
             V1PairingFailureReason.STALE_BOND,
-            pairingFailureAfterAuthenticatedCccd(
+            pairingFailureAfterAuthenticatedAccess(
                 bonded = true,
                 attStatus = V1Contract.ATT_INSUFFICIENT_ENCRYPTION,
             ),
         )
-        assertNull(pairingFailureAfterAuthenticatedCccd(bonded = false, attStatus = 0x05))
-        assertNull(pairingFailureAfterAuthenticatedCccd(bonded = true, attStatus = 0x85))
+        assertNull(pairingFailureAfterAuthenticatedAccess(bonded = false, attStatus = 0x05))
+        assertNull(pairingFailureAfterAuthenticatedAccess(bonded = true, attStatus = 0x85))
     }
 
     @Test
@@ -1104,6 +1104,7 @@ internal class FakeV1Transport(
     var connectCount = 0
     var disconnectCount = 0
     var connectFailuresRemaining = 0
+    var disconnectFailure: Throwable? = null
     var connectGate: CompletableDeferred<Unit>? = null
     var emitConnectedBeforeReturn = true
     var closed = false
@@ -1137,6 +1138,7 @@ internal class FakeV1Transport(
 
     override suspend fun disconnect() {
         disconnectCount += 1
+        disconnectFailure?.let { throw it }
         currentConnection?.let {
             mutableEvents.emit(V1TransportEvent.Disconnected(it, V1DisconnectReason.REQUESTED))
         }

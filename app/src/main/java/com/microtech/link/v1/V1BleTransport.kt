@@ -158,12 +158,14 @@ internal class TransportEventHub(
     private class Subscriber {
         val signal = Channel<Unit>(Channel.CONFLATED)
         val queue = ArrayDeque<V1TransportEvent>()
+        val emergency = ArrayDeque<V1TransportEvent>(1)
     }
 
     private val lock = Any()
     private val subscribers = LinkedHashSet<Subscriber>()
     private val pending = ArrayDeque<V1TransportEvent>()
     private var pendingWifi: V1TransportEvent? = null
+    private var pendingEmergency: V1TransportEvent? = null
     private var closed = false
     private var overflowConnection: V1ConnectionIdentity? = null
     private val overflowedConnections = LinkedHashSet<V1ConnectionIdentity>()
@@ -171,17 +173,21 @@ internal class TransportEventHub(
     val events: Flow<V1TransportEvent> = flow {
         val subscriber = Subscriber()
         synchronized(lock) {
+            subscriber.queue.addAll(pending)
+            pendingWifi?.let { subscriber.queue.addLast(it) }
+            pendingEmergency?.let { subscriber.emergency.addLast(it) }
+            pending.clear()
+            pendingWifi = null
+            pendingEmergency = null
             if (closed) {
                 subscriber.signal.close()
             } else {
                 subscribers += subscriber
-                subscriber.queue.addAll(pending)
-                pendingWifi?.let { subscriber.queue.addLast(it) }
-                pending.clear()
-                pendingWifi = null
             }
         }
-        if (subscriber.queue.isNotEmpty()) subscriber.signal.trySend(Unit)
+        if (subscriber.queue.isNotEmpty() || subscriber.emergency.isNotEmpty()) {
+            subscriber.signal.trySend(Unit)
+        }
         try {
             while (true) {
                 val event = receiveNext(subscriber) ?: break
@@ -204,12 +210,12 @@ internal class TransportEventHub(
                     event.reason == V1DisconnectReason.EVENT_OVERFLOW
                 ) {
                     if (pendingWifi?.connection == event.connection) pendingWifi = null
-                    if (subscribers.isEmpty()) pending.addLast(event)
+                    if (subscribers.isEmpty()) pendingEmergency = event
                     else subscribers.forEach {
                         it.queue.removeAll { queued ->
                             queued.isWifiStatusEvent() && queued.connection == event.connection
                         }
-                        it.queue.addLast(event)
+                        if (it.emergency.isEmpty()) it.emergency.addLast(event)
                     }
                     overflowConnection = null
                     return@synchronized subscribers.toList()
@@ -263,10 +269,8 @@ internal class TransportEventHub(
         val targets = synchronized(lock) {
             if (closed) return
             closed = true
-            pending.clear()
-            pendingWifi = null
             overflowedConnections.clear()
-            subscribers.toList().also { subscribers.clear() }
+            subscribers.toList()
         }
         targets.forEach { it.signal.close() }
     }
@@ -286,11 +290,12 @@ internal class TransportEventHub(
         while (true) {
             synchronized(lock) {
                 if (subscriber.queue.isNotEmpty()) return subscriber.queue.removeFirst()
+                if (subscriber.emergency.isNotEmpty()) return subscriber.emergency.removeFirst()
                 if (closed) return null
             }
             if (subscriber.signal.receiveCatching().isClosed) {
                 synchronized(lock) {
-                    if (subscriber.queue.isEmpty()) return null
+                    if (subscriber.queue.isEmpty() && subscriber.emergency.isEmpty()) return null
                 }
             }
         }
@@ -1103,8 +1108,11 @@ class V1BleTransport(
                 newState != android.bluetooth.BluetoothProfile.STATE_CONNECTED
             ) {
                 val error = V1BleException("BLE connection state status=$status state=$newState")
+                val likelyPairing = runCatching { !isDeviceBonded(gatt.device) }.getOrDefault(false)
                 val pairingIdentity = synchronized(gattLock) {
-                    currentIdentity?.takeIf { pairingStartedWaiter?.isCompleted == true }
+                    currentIdentity?.takeIf {
+                        pairingStartedWaiter?.isCompleted == true || (cccdStarted && likelyPairing)
+                    }
                 }
                 if (pairingIdentity != null) {
                     emitPairingFailedOnce(
@@ -1112,6 +1120,8 @@ class V1BleTransport(
                         V1PairingFailureReason.LINK_LOSS,
                         "Bluetooth link was lost during pairing",
                     )
+                    failConnection(error, V1DisconnectReason.PAIRING_FAILED)
+                    return
                 }
                 failConnection(error, V1DisconnectReason.LINK_LOSS)
                 return

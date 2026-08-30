@@ -1054,8 +1054,10 @@ class V1DeviceLinkClient(
         } catch (error: CancellationException) {
             retireConnectionAfterCancellation(force = true)
             throw error
-        } catch (_: Throwable) {
-            // A disconnect is best effort; the next command creates a fresh link.
+        } catch (error: Throwable) {
+            // Keep the client state retired, but expose teardown failures so
+            // the caller can report a potentially incomplete Bluetooth cleanup.
+            throw error
         }
     }
 

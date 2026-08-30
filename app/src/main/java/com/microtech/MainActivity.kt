@@ -40,7 +40,20 @@ class MainActivity : ComponentActivity() {
 
     private val bluetoothStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val reportedState = intent.getIntExtra(
+                BluetoothAdapter.EXTRA_STATE,
+                BluetoothAdapter.ERROR,
+            )
+            if (reportedState == BluetoothAdapter.ERROR) return
+            // The receiver is exported for compatibility with vendor Bluetooth
+            // processes; never trust the broadcast as the source of truth.
+            val actualEnabled = runCatching { isBluetoothEnabled() }.getOrDefault(false)
+            val reportedEnabled = reportedState == BluetoothAdapter.STATE_ON
+            if (actualEnabled == reportedEnabled ||
+                reportedState == BluetoothAdapter.STATE_TURNING_ON ||
+                reportedState == BluetoothAdapter.STATE_TURNING_OFF
+            ) {
                 updateHostEnvironment()
             }
         }

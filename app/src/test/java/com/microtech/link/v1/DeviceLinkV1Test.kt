@@ -247,6 +247,19 @@ class DeviceLinkV1Test {
     }
 
     @Test
+    fun closePreservesEventsQueuedBeforeFirstCollector() = runTest {
+        val hub = TransportEventHub()
+        repeat(3) { hub.emit(V1TransportEvent.Authenticated(connection)) }
+
+        hub.close()
+
+        assertEquals(
+            3,
+            hub.events.take(3).toList().count { it == V1TransportEvent.Authenticated(connection) },
+        )
+    }
+
+    @Test
     fun disconnectedEventAtQueueLimitIsReplacedByEmergencyDisconnect() = runTest {
         lateinit var hub: TransportEventHub
         hub = TransportEventHub { rejected ->

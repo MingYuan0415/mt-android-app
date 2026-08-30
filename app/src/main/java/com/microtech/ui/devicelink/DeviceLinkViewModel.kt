@@ -89,6 +89,7 @@ class DeviceLinkViewModel(
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(DeviceLinkUiState())
     val state: StateFlow<DeviceLinkUiState> = mutableState.asStateFlow()
+    private val stateLock = Any()
     private val pairing = V1PairingStateMachine()
     private val connectionMutex = Mutex()
     private val sessionWorkMutex = Mutex()
@@ -247,7 +248,7 @@ class DeviceLinkViewModel(
         when (event) {
             is V1TransportEvent.Connected -> {
                 if (!acceptGeneration(event.connection)) return
-                if (event.connection !in retiredConnections &&
+                if (!isRetired(event.connection) &&
                     isSelectedAddress(event.connection.address) &&
                     (activeConnection == null || activeConnection?.generation == event.connection.generation)
                 ) {
@@ -301,7 +302,7 @@ class DeviceLinkViewModel(
     private fun handleDisconnected(event: V1TransportEvent.Disconnected) {
         client.markDisconnected(event.connection)
         if (!acceptGeneration(event.connection)) return
-        if (event.connection in retiredConnections) return
+        if (isRetired(event.connection)) return
         val relevant = activeConnection == event.connection ||
             (activeConnection == null && isSelectedAddress(event.connection.address) &&
                 (connectionJob?.isActive == true || reconnectJob?.isActive == true))
@@ -387,7 +388,15 @@ class DeviceLinkViewModel(
         val previousTeardown = teardownJob
         teardownJob = viewModelScope.launch {
             previousTeardown?.join()
-            connectionMutex.withLock { client.disconnect() }
+            try {
+                connectionMutex.withLock { client.disconnect() }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                update {
+                    copy(error = "Device Link disconnect cleanup failed: ${error.message ?: "failed"}")
+                }
+            }
         }
         scheduleAutomaticReconnect(connection.address, message)
     }
@@ -465,7 +474,7 @@ class DeviceLinkViewModel(
         update { copy(error = null) }
         val identity = client.connect(address)
         rememberGeneration(identity)
-        if (identity in retiredConnections) {
+        if (isRetired(identity)) {
             client.disconnect()
             throw V1BleException("BLE connection ended before setup completed")
         }
@@ -699,9 +708,12 @@ class DeviceLinkViewModel(
 
     private fun reconcileTerminal(connection: V1ConnectionIdentity, operationId: Long) {
         val key = TerminalKey(connection, operationId)
-        if (!foreground || !mutableState.value.hostReady || !reconcilingOperations.add(key)) return
+        val shouldStart = synchronized(stateLock) {
+            foreground && mutableState.value.hostReady && reconcilingOperations.add(key)
+        }
+        if (!shouldStart) return
         val completion = CompletableDeferred<Unit>()
-        reconciliationWaiters[key] = completion
+        synchronized(stateLock) { reconciliationWaiters[key] = completion }
         launchSession {
             beginWork("GET_STATUS")
             try {
@@ -722,8 +734,10 @@ class DeviceLinkViewModel(
                 }
             } finally {
                 endWork()
-                reconcilingOperations -= key
-                reconciliationWaiters.remove(key)
+                synchronized(stateLock) {
+                    reconcilingOperations -= key
+                    reconciliationWaiters.remove(key)
+                }
                 completion.complete(Unit)
             }
         }
@@ -857,61 +871,69 @@ class DeviceLinkViewModel(
         sessionJobs.clear()
         connectionJob = null
         reconnectJob = null
-        reconcilingOperations.clear()
-        reconciliationWaiters.values.forEach { it.complete(Unit) }
-        reconciliationWaiters.clear()
-        terminalObservations.clear()
+        synchronized(stateLock) {
+            reconcilingOperations.clear()
+            reconciliationWaiters.values.forEach { it.complete(Unit) }
+            reconciliationWaiters.clear()
+            terminalObservations.clear()
+        }
         activeCommandToken = null
         activeWork = 0
         update { copy(busy = false) }
     }
 
     private fun showDevice(address: String) {
-        val deviceState = deviceStates[deviceKey(address)] ?: DeviceProcessState()
-        update {
-            copy(
-                selectedDeviceAddress = address,
-                operation = deviceState.operation,
-                pendingOperationId = deviceState.pendingOperationId,
-                lastScan = deviceState.lastScan,
-                lastOperation = deviceState.lastOperation,
-            )
+        synchronized(stateLock) {
+            val deviceState = deviceStates[deviceKey(address)] ?: DeviceProcessState()
+            update {
+                copy(
+                    selectedDeviceAddress = address,
+                    operation = deviceState.operation,
+                    pendingOperationId = deviceState.pendingOperationId,
+                    lastScan = deviceState.lastScan,
+                    lastOperation = deviceState.lastOperation,
+                )
+            }
         }
     }
 
     private fun persistVisibleDeviceState(address: String) {
         val current = mutableState.value
-        deviceStates[deviceKey(address)] = DeviceProcessState(
-            operation = current.operation,
-            pendingOperationId = current.pendingOperationId,
-            lastScan = current.lastScan,
-            lastOperation = current.lastOperation,
-            lastScanGeneration = deviceStates[deviceKey(address)]?.lastScanGeneration ?: -1L,
-            lastOperationGeneration = deviceStates[deviceKey(address)]?.lastOperationGeneration ?: -1L,
-        )
+        synchronized(stateLock) {
+            deviceStates[deviceKey(address)] = DeviceProcessState(
+                operation = current.operation,
+                pendingOperationId = current.pendingOperationId,
+                lastScan = current.lastScan,
+                lastOperation = current.lastOperation,
+                lastScanGeneration = deviceStates[deviceKey(address)]?.lastScanGeneration ?: -1L,
+                lastOperationGeneration = deviceStates[deviceKey(address)]?.lastOperationGeneration ?: -1L,
+            )
+        }
     }
 
     private fun updateDeviceState(
         address: String,
         transform: DeviceProcessState.() -> DeviceProcessState,
     ) {
-        val key = deviceKey(address)
-        val next = (deviceStates[key] ?: DeviceProcessState()).transform()
-        deviceStates[key] = next
-        if (isSelectedAddress(address)) {
-            update {
-                copy(
-                    operation = next.operation,
-                    pendingOperationId = next.pendingOperationId,
-                    lastScan = next.lastScan,
-                    lastOperation = next.lastOperation,
-                )
+        synchronized(stateLock) {
+            val key = deviceKey(address)
+            val next = (deviceStates[key] ?: DeviceProcessState()).transform()
+            deviceStates[key] = next
+            if (isSelectedAddress(address)) {
+                update {
+                    copy(
+                        operation = next.operation,
+                        pendingOperationId = next.pendingOperationId,
+                        lastScan = next.lastScan,
+                        lastOperation = next.lastOperation,
+                    )
+                }
             }
         }
     }
 
     private fun isCurrentOrSelected(connection: V1ConnectionIdentity): Boolean =
-        acceptGeneration(connection) && connection !in retiredConnections &&
+        acceptGeneration(connection) && !isRetired(connection) &&
             (activeConnection == connection ||
                 (activeConnection == null && isSelectedAddress(connection.address)))
 
@@ -921,40 +943,55 @@ class DeviceLinkViewModel(
     private fun deviceKey(address: String): String = address.uppercase(Locale.US)
 
     private fun rememberGeneration(connection: V1ConnectionIdentity) {
-        val key = deviceKey(connection.address)
-        val previous = latestGenerationByAddress[key]
-        if (previous == null || connection.generation > previous) {
-            latestGenerationByAddress[key] = connection.generation
-        }
-        while (latestGenerationByAddress.size > MAX_TRACKED_DEVICE_ADDRESSES) {
-            latestGenerationByAddress.remove(latestGenerationByAddress.keys.first())
+        synchronized(stateLock) {
+            val key = deviceKey(connection.address)
+            val previous = latestGenerationByAddress[key]
+            if (previous == null || connection.generation > previous) {
+                latestGenerationByAddress[key] = connection.generation
+            }
+            while (latestGenerationByAddress.size > MAX_TRACKED_DEVICE_ADDRESSES) {
+                latestGenerationByAddress.remove(latestGenerationByAddress.keys.first())
+            }
         }
     }
 
     private fun acceptGeneration(connection: V1ConnectionIdentity): Boolean {
-        val latest = latestGenerationByAddress[deviceKey(connection.address)]
-        return latest == null || connection.generation >= latest
-    }
-
-    private fun retireConnection(connection: V1ConnectionIdentity) {
-        retiredConnections += connection
-        while (retiredConnections.size > MAX_RETIRED_CONNECTIONS) {
-            retiredConnections.remove(retiredConnections.first())
+        return synchronized(stateLock) {
+            val latest = latestGenerationByAddress[deviceKey(connection.address)]
+            latest == null || connection.generation >= latest
         }
     }
 
+    private fun retireConnection(connection: V1ConnectionIdentity) {
+        synchronized(stateLock) {
+            retiredConnections += connection
+            while (retiredConnections.size > MAX_RETIRED_CONNECTIONS) {
+                retiredConnections.remove(retiredConnections.first())
+            }
+        }
+    }
+
+    private fun isRetired(connection: V1ConnectionIdentity): Boolean =
+        synchronized(stateLock) { connection in retiredConnections }
+
     private fun beginWork(command: String? = null) {
-        activeWork += 1
-        update { copy(busy = true, error = null, lastCommand = command ?: lastCommand) }
+        synchronized(stateLock) {
+            activeWork += 1
+            update { copy(busy = true, error = null, lastCommand = command ?: lastCommand) }
+        }
     }
 
     private fun endWork() {
-        activeWork = (activeWork - 1).coerceAtLeast(0)
-        update { copy(busy = activeWork > 0) }
+        synchronized(stateLock) {
+            activeWork = (activeWork - 1).coerceAtLeast(0)
+            update { copy(busy = activeWork > 0) }
+        }
     }
 
     private fun update(transform: DeviceLinkUiState.() -> DeviceLinkUiState) {
-        mutableState.value = mutableState.value.transform()
+        synchronized(stateLock) {
+            mutableState.value = mutableState.value.transform()
+        }
     }
 
     class Factory(private val application: DeviceLinkApplication) : ViewModelProvider.Factory {

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
@@ -45,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.microtech.link.v1.OperationCompleteResult
@@ -52,6 +54,8 @@ import com.microtech.link.v1.OperationPhase
 import com.microtech.link.v1.ScanCompleteResult
 import com.microtech.link.v1.V1OperationRecord
 import com.microtech.link.v1.V1PairingPhase
+import com.microtech.link.v1.V1PairingFailureReason
+import com.microtech.link.v1.V1PairingState
 import com.microtech.link.v1.V1ScanNetwork
 import com.microtech.link.v1.V1WifiStatus
 import com.microtech.link.v1.WifiFailure
@@ -154,7 +158,7 @@ fun DeviceLinkHomeScreen(
             }
 
             state.pairing.takeIf { it.phase != V1PairingPhase.IDLE }?.let { pairing ->
-                PairingPanel(pairing.phase, onOpenPairingSettings)
+                PairingPanel(pairing, onOpenPairingSettings, onOpenBondSettings)
             }
 
             state.info?.let { info ->
@@ -206,12 +210,16 @@ fun DeviceLinkHomeScreen(
                         label = { Text("SSID") },
                         singleLine = true,
                         enabled = !state.busy,
+                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                         modifier = Modifier.fillMaxWidth().testTag("wifi-ssid"),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = security == WifiSecurity.OPEN,
-                            onClick = { security = WifiSecurity.OPEN },
+                            onClick = {
+                                security = WifiSecurity.OPEN
+                                password = ""
+                            },
                             enabled = !state.busy,
                             label = { Text("OPEN") },
                         )
@@ -230,6 +238,10 @@ fun DeviceLinkHomeScreen(
                             singleLine = true,
                             enabled = !state.busy,
                             visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(
+                                autoCorrectEnabled = false,
+                                keyboardType = KeyboardType.Password,
+                            ),
                             modifier = Modifier.fillMaxWidth().testTag("wifi-password"),
                         )
                     }
@@ -319,9 +331,11 @@ private fun ConnectionDot(connected: Boolean, ready: Boolean) {
 
 @Composable
 private fun PairingPanel(
-    phase: V1PairingPhase,
+    pairing: V1PairingState,
     onOpenPairingSettings: () -> Unit,
+    onOpenBondSettings: () -> Unit,
 ) {
+    val phase = pairing.phase
     OutlinedCard(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
             Text("LE Secure Connections", style = MaterialTheme.typography.titleMedium)
@@ -331,15 +345,18 @@ private fun PairingPanel(
                     V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION ->
                         "Android may show the pairing request only in the notification shade. Confirm the matching number there, then confirm the same number on the device."
                     V1PairingPhase.AUTHENTICATED -> "Secure pairing completed."
-                    V1PairingPhase.FAILED -> "Pairing failed. Clear the old bond and retry."
+                    V1PairingPhase.FAILED -> pairing.error ?: "Pairing failed."
                     V1PairingPhase.OPENING_WINDOW -> "Open the device pairing window."
                     V1PairingPhase.IDLE -> ""
                 },
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION) {
+            val needsBondReplacement = pairing.failureReason == V1PairingFailureReason.STALE_BOND
+            if (phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION ||
+                needsBondReplacement || pairing.failureReason == V1PairingFailureReason.BOND_START_FAILED
+            ) {
                 OutlinedButton(
-                    onClick = onOpenPairingSettings,
+                    onClick = if (needsBondReplacement) onOpenBondSettings else onOpenPairingSettings,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(Icons.Rounded.Bluetooth, contentDescription = null)

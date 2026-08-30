@@ -170,7 +170,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openBondSettings() {
-        deviceLinkViewModel.onAppBackgrounded()
         startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
     }
 

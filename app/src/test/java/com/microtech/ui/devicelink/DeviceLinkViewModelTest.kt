@@ -288,6 +288,52 @@ class DeviceLinkViewModelTest {
     }
 
     @Test
+    fun authenticationBeforeConnectReturnsDoesNotCancelPairingLease() = runTest(dispatcher) {
+        val peer = FakeV1Transport { request -> readyResponse(request) }
+        val gate = CompletableDeferred<Unit>()
+        peer.connectGate = gate
+        peer.emitConnectedBeforeReturn = false
+        val viewModel = DeviceLinkViewModel(V1DeviceLinkClient(peer))
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        runCurrent()
+        val identity = peer.requireConnection()
+
+        peer.pairingInProgress = true
+        viewModel.onAppBackgrounded()
+        peer.emit(V1TransportEvent.Authenticated(identity))
+        runCurrent()
+
+        assertEquals(0, peer.disconnectCount)
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertTrue(peer.disconnectCount >= 1)
+        assertTrue(!viewModel.state.value.connected)
+    }
+
+    @Test
+    fun disconnectBeforeConnectReturnsCannotResurrectConnection() = runTest(dispatcher) {
+        val peer = FakeV1Transport { request -> readyResponse(request) }
+        val gate = CompletableDeferred<Unit>()
+        peer.connectGate = gate
+        peer.emitConnectedBeforeReturn = false
+        val viewModel = DeviceLinkViewModel(V1DeviceLinkClient(peer))
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        runCurrent()
+        val identity = peer.requireConnection()
+
+        peer.emit(V1TransportEvent.Disconnected(identity, V1DisconnectReason.PAIRING_FAILED))
+        runCurrent()
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertTrue(!viewModel.state.value.connected)
+        assertTrue(viewModel.state.value.error?.contains("ended before setup") == true)
+        assertEquals(1, peer.connectCount)
+        peer.close()
+    }
+
+    @Test
     fun unexpectedTransportEventCompletionClosesClientAndSurfacesError() = runTest(dispatcher) {
         val peer = FakeV1Transport(eventsOverride = emptyFlow()) { request -> readyResponse(request) }
         val viewModel = DeviceLinkViewModel(V1DeviceLinkClient(peer))
@@ -372,6 +418,43 @@ class DeviceLinkViewModelTest {
         assertEquals(1, peer.connectCount)
         assertEquals(V1PairingPhase.FAILED, viewModel.state.value.pairing.phase)
         assertTrue(viewModel.state.value.error?.contains("lost during pairing") == true)
+        client.close()
+    }
+
+    @Test
+    fun ordinaryBackgroundClearsAuthenticatedPairingPresentation() = runTest(dispatcher) {
+        val peer = FakeV1Transport { request -> readyResponse(request) }
+        val client = V1DeviceLinkClient(peer)
+        val viewModel = DeviceLinkViewModel(client)
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        advanceUntilIdle()
+
+        peer.emit(V1TransportEvent.Authenticated(peer.requireConnection()))
+        advanceUntilIdle()
+        assertEquals(V1PairingPhase.AUTHENTICATED, viewModel.state.value.pairing.phase)
+
+        viewModel.onAppBackgrounded()
+        runCurrent()
+
+        assertEquals(V1PairingPhase.IDLE, viewModel.state.value.pairing.phase)
+        client.close()
+    }
+
+    @Test
+    fun retiredProtocolDisconnectDoesNotOverwriteRecoveryDiagnosis() = runTest(dispatcher) {
+        val peer = FakeV1Transport { request -> readyResponse(request) }
+        val client = V1DeviceLinkClient(peer)
+        val viewModel = DeviceLinkViewModel(client)
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        advanceUntilIdle()
+        val identity = peer.requireConnection()
+
+        peer.emit(V1TransportEvent.ProtocolError(identity, "malformed terminal event"))
+        runCurrent()
+        peer.emit(V1TransportEvent.Disconnected(identity, V1DisconnectReason.PROTOCOL_ERROR))
+        runCurrent()
+
+        assertTrue(viewModel.state.value.error?.contains("malformed terminal event") == true)
         client.close()
     }
 

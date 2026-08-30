@@ -604,8 +604,11 @@ object V1Codec {
         val reader = Reader(packet.payload)
         val protocolMajor = reader.u8()
         val protocolMinor = reader.u8()
-        if (protocolMajor != V1Contract.PROTOCOL_MAJOR) {
-            error(V1CodecErrorKind.MESSAGE, "unsupported protocol major $protocolMajor")
+        if (protocolMajor != V1Contract.PROTOCOL_MAJOR || protocolMinor != V1Contract.PROTOCOL_MINOR) {
+            error(
+                V1CodecErrorKind.MESSAGE,
+                "unsupported protocol version $protocolMajor.$protocolMinor",
+            )
         }
         val info = V1Info(
             protocolMajor = protocolMajor,

@@ -113,22 +113,15 @@ abstract class VerifyContractPin @Inject constructor(
         }
 
         val lockLines = lockFile.get().asFile.readLines()
-        val lockValues = lockLines.mapNotNull { line ->
-            val equalsIndex = line.indexOf('=')
-            if (equalsIndex < 1 || line.count { it == '=' } != 1) {
-                error("malformed contract lock line: $line")
-            }
-            line.substring(0, equalsIndex) to line.substring(equalsIndex + 1)
-        }.toMap()
-        val expectedLock = linkedMapOf(
-            "lock_format" to "1",
-            "contract_commit" to gitlink,
-            "profile" to "device-link/v1",
-            "schema_format" to "fixed-binary/1",
-            "schema_digest" to expectedDigest,
+        val expectedLockLines = listOf(
+            "lock_format=1",
+            "contract_commit=$gitlink",
+            "profile=device-link/v1",
+            "schema_format=fixed-binary/1",
+            "schema_digest=$expectedDigest",
         )
-        check(lockValues == expectedLock) {
-            "device-link-contract.lock does not match the pinned contract: $lockValues"
+        check(lockLines == expectedLockLines) {
+            "device-link-contract.lock must exactly match the pinned contract: $lockLines"
         }
 
         val readmeText = readmeFile.get().asFile.readText()

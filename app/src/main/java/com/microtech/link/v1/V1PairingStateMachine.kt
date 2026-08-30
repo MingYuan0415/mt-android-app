@@ -14,6 +14,7 @@ enum class V1PairingPhase {
 
 data class V1PairingState(
     val phase: V1PairingPhase = V1PairingPhase.IDLE,
+    val failureReason: V1PairingFailureReason? = null,
     val error: String? = null,
 )
 
@@ -34,9 +35,10 @@ class V1PairingStateMachine {
         mutableState.value = V1PairingState(V1PairingPhase.AUTHENTICATED)
     }
 
-    fun failed(message: String) {
+    fun failed(reason: V1PairingFailureReason, message: String) {
         mutableState.value = V1PairingState(
             phase = V1PairingPhase.FAILED,
+            failureReason = reason,
             error = message.ifBlank { "Pairing failed" },
         )
     }

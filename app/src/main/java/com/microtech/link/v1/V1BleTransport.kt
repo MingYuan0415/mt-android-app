@@ -760,9 +760,15 @@ class V1BleTransport(
                 if (continuation.isActive) continuation.resumeWithException(error)
             }
             fun record(result: ScanResult) {
+                if (completed.get()) return
                 val scanRecord = result.scanRecord ?: return
                 if (!advertisesCompleteV1Service(scanRecord.bytes)) return
-                val address = result.device.address
+                val address = try {
+                    result.device.address
+                } catch (error: SecurityException) {
+                    completeFailure(V1BleException("Bluetooth connect permission is unavailable", error))
+                    return
+                }
                 val bonded = try {
                     isDeviceBonded(result.device)
                 } catch (error: V1BleException) {

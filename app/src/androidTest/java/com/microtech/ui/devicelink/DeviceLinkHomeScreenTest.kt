@@ -14,6 +14,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.microtech.R
 import com.microtech.link.v1.V1DeviceCandidate
+import com.microtech.link.v1.V1PairingFailureReason
 import com.microtech.link.v1.V1PairingPhase
 import com.microtech.link.v1.V1PairingState
 import com.microtech.link.v1.WifiSecurity
@@ -90,6 +91,35 @@ class DeviceLinkHomeScreenTest {
     }
 
     @Test
+    fun switchingToOpenSecurityClearsHiddenPassword() {
+        composeRule.setContent {
+            DeviceLinkHomeScreen(
+                state = DeviceLinkUiState(connected = true),
+                hostState = DeviceLinkHostState(true, true),
+                onOpenHostSettings = {},
+                onOpenBondSettings = {},
+                onConnect = {},
+                onSelectDevice = {},
+                onRefresh = {},
+                onStartScan = {},
+                onConnectWifi = {},
+                onDisconnectWifi = {},
+                onForget = {},
+                onGetOperation = {},
+                onAckOperation = {},
+                onSetCredentials = { _, _, _ -> },
+                onClearError = {},
+            )
+        }
+        composeRule.onNodeWithTag("wifi-password").performTextInput("password")
+
+        composeRule.onNodeWithText("OPEN").performClick()
+        composeRule.onNodeWithText("PERSONAL").performClick()
+
+        composeRule.onNodeWithTag("wifi-password").assertTextEquals("")
+    }
+
+    @Test
     fun multipleCandidatesAreVisibleAndSelectable() {
         var selected: String? = null
         composeRule.setContent {
@@ -133,7 +163,7 @@ class DeviceLinkHomeScreenTest {
                 ),
                 hostState = DeviceLinkHostState(true, true),
                 onOpenHostSettings = {},
-                onOpenBondSettings = {},
+                onOpenBondSettings = { opened = true },
                 onOpenPairingSettings = { opened = true },
                 onConnect = {},
                 onSelectDevice = {},
@@ -157,6 +187,41 @@ class DeviceLinkHomeScreenTest {
     }
 
     @Test
+    fun staleBondFailureShowsSpecificDiagnosisAndSettingsAction() {
+        var opened = false
+        composeRule.setContent {
+            DeviceLinkHomeScreen(
+                state = DeviceLinkUiState(
+                    pairing = V1PairingState(
+                        phase = V1PairingPhase.FAILED,
+                        failureReason = V1PairingFailureReason.STALE_BOND,
+                        error = "Existing Bluetooth bond cannot authenticate",
+                    ),
+                ),
+                hostState = DeviceLinkHostState(true, true),
+                onOpenHostSettings = {},
+                onOpenBondSettings = { opened = true },
+                onOpenPairingSettings = { opened = true },
+                onConnect = {},
+                onSelectDevice = {},
+                onRefresh = {},
+                onStartScan = {},
+                onConnectWifi = {},
+                onDisconnectWifi = {},
+                onForget = {},
+                onGetOperation = {},
+                onAckOperation = {},
+                onSetCredentials = { _, _, _ -> },
+                onClearError = {},
+            )
+        }
+
+        composeRule.onNodeWithText("Existing Bluetooth bond cannot authenticate").assertIsDisplayed()
+        composeRule.onNodeWithText("Open Bluetooth settings").performClick()
+        assertTrue(opened)
+    }
+
+    @Test
     fun appDisablesBackupAndPackagesExtractionRules() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         assertFalse(context.applicationInfo.flags and ApplicationInfo.FLAG_ALLOW_BACKUP != 0)
@@ -169,5 +234,28 @@ class DeviceLinkHomeScreenTest {
         }
         assertTrue(names.contains("cloud-backup"))
         assertTrue(names.contains("device-transfer"))
+
+        val domainParser = context.resources.getXml(R.xml.data_extraction_rules)
+        val domains = buildList {
+            while (domainParser.eventType != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                if (domainParser.eventType == org.xmlpull.v1.XmlPullParser.START_TAG &&
+                    domainParser.name == "exclude"
+                ) {
+                    add(domainParser.getAttributeValue(null, "domain"))
+                }
+                domainParser.next()
+            }
+        }
+        setOf(
+            "root",
+            "file",
+            "database",
+            "sharedpref",
+            "external",
+            "device_root",
+            "device_file",
+            "device_database",
+            "device_sharedpref",
+        ).forEach { domain -> assertEquals(2, domains.count { it == domain }) }
     }
 }

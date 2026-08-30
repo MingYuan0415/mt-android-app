@@ -913,6 +913,22 @@ class DeviceLinkV1Test {
     }
 
     @Test
+    fun getInfoRejectsUnsupportedProtocolMinor() {
+        val packet = V1Codec.decodeResponse(
+            hex("810100010102030401f201"),
+            expectedOpcode = V1Contract.GET_INFO,
+            expectedRequestId = 1,
+        )
+
+        val error = assertThrows(V1CodecException::class.java) {
+            V1Codec.decodeInfo(packet)
+        }
+
+        assertEquals(V1CodecErrorKind.MESSAGE, error.kind)
+        assertTrue(error.message?.contains("1.1") == true)
+    }
+
+    @Test
     fun pairingStateMachineReachesSuccessAndFailure() {
         val pairing = V1PairingStateMachine()
         pairing.begin()
@@ -920,8 +936,9 @@ class DeviceLinkV1Test {
         assertEquals(V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION, pairing.state.value.phase)
         pairing.authenticated()
         assertEquals(V1PairingPhase.AUTHENTICATED, pairing.state.value.phase)
-        pairing.failed("mismatch")
+        pairing.failed(V1PairingFailureReason.SYSTEM_REJECTED, "mismatch")
         assertEquals(V1PairingPhase.FAILED, pairing.state.value.phase)
+        assertEquals(V1PairingFailureReason.SYSTEM_REJECTED, pairing.state.value.failureReason)
         assertEquals("mismatch", pairing.state.value.error)
     }
 
@@ -1074,6 +1091,8 @@ internal class FakeV1Transport(
     var connectCount = 0
     var disconnectCount = 0
     var connectFailuresRemaining = 0
+    var connectGate: CompletableDeferred<Unit>? = null
+    var emitConnectedBeforeReturn = true
     var closed = false
     val connectedAddresses = mutableListOf<String>()
     var currentConnection: V1ConnectionIdentity? = null
@@ -1092,7 +1111,9 @@ internal class FakeV1Transport(
         generation += 1
         val identity = V1ConnectionIdentity(address, generation)
         currentConnection = identity
-        mutableEvents.emit(V1TransportEvent.Connected(identity))
+        if (emitConnectedBeforeReturn) mutableEvents.emit(V1TransportEvent.Connected(identity))
+        connectGate?.await()
+        if (!emitConnectedBeforeReturn) mutableEvents.emit(V1TransportEvent.Connected(identity))
         return identity
     }
 

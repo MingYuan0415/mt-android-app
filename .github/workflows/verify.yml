@@ -22,6 +22,16 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install contract checker dependency
+        run: |
+          python -m pip install --disable-pip-version-check -r contracts/device_link/requirements.txt
+          python -m pip check
+
       - name: Build, test, lint, and verify contract pin
         run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest verifyContractPin
 
@@ -29,4 +39,6 @@ jobs:
         run: python contracts/device_link/tooling/check.py
 
       - name: Verify clean generated diff
-        run: git diff --check
+        run: |
+          git diff --check
+          git diff --exit-code

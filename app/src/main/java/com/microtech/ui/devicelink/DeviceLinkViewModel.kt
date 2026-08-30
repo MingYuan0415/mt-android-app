@@ -14,6 +14,7 @@ import com.microtech.link.v1.V1Contract
 import com.microtech.link.v1.V1DeviceCandidate
 import com.microtech.link.v1.V1DeviceLinkClient
 import com.microtech.link.v1.V1DisconnectReason
+import com.microtech.link.v1.V1BleException
 import com.microtech.link.v1.V1Info
 import com.microtech.link.v1.V1OperationRecord
 import com.microtech.link.v1.V1PairingPhase
@@ -96,7 +97,8 @@ class DeviceLinkViewModel(
     private val reconcilingOperations = mutableSetOf<TerminalKey>()
     private val reconciliationWaiters = mutableMapOf<TerminalKey, CompletableDeferred<Unit>>()
     private val terminalObservations = mutableMapOf<TerminalKey, Long>()
-    private val retiredConnections = mutableSetOf<V1ConnectionIdentity>()
+    private val retiredConnections = LinkedHashSet<V1ConnectionIdentity>()
+    private val latestGenerationByAddress = mutableMapOf<String, Long>()
     private var connectionJob: Job? = null
     private var reconnectJob: Job? = null
     private var teardownJob: Job? = null
@@ -188,6 +190,7 @@ class DeviceLinkViewModel(
 
     fun beginBondReplacement() {
         backgroundDisconnectPending = false
+        pairing.reset()
         preferredDeviceStore.address = null
         mutableState.value.selectedDeviceAddress?.let(::persistVisibleDeviceState)
         update {
@@ -202,6 +205,7 @@ class DeviceLinkViewModel(
                 pendingOperationId = null,
                 lastScan = null,
                 lastOperation = null,
+                pairing = this@DeviceLinkViewModel.pairing.state.value,
                 error = null,
             )
         }
@@ -242,6 +246,7 @@ class DeviceLinkViewModel(
     private fun handleTransportEvent(event: V1TransportEvent) {
         when (event) {
             is V1TransportEvent.Connected -> {
+                if (!acceptGeneration(event.connection)) return
                 if (event.connection !in retiredConnections &&
                     isSelectedAddress(event.connection.address) &&
                     (activeConnection == null || activeConnection?.generation == event.connection.generation)
@@ -255,7 +260,7 @@ class DeviceLinkViewModel(
                 if (isCurrentOrSelected(event.connection)) {
                     pairing.authenticated()
                     update { copy(pairing = this@DeviceLinkViewModel.pairing.state.value) }
-                    if (backgroundDisconnectPending && !foreground) {
+                    if (backgroundDisconnectPending && !foreground && activeConnection == event.connection) {
                         backgroundDisconnectPending = false
                         stopForegroundSession()
                     }
@@ -271,7 +276,7 @@ class DeviceLinkViewModel(
             }
             is V1TransportEvent.PairingFailed -> {
                 if (isCurrentOrSelected(event.connection)) {
-                    pairing.failed(event.message)
+                    pairing.failed(event.reason, event.message)
                     update {
                         copy(
                             pairing = this@DeviceLinkViewModel.pairing.state.value,
@@ -295,6 +300,8 @@ class DeviceLinkViewModel(
 
     private fun handleDisconnected(event: V1TransportEvent.Disconnected) {
         client.markDisconnected(event.connection)
+        if (!acceptGeneration(event.connection)) return
+        if (event.connection in retiredConnections) return
         val relevant = activeConnection == event.connection ||
             (activeConnection == null && isSelectedAddress(event.connection.address) &&
                 (connectionJob?.isActive == true || reconnectJob?.isActive == true))
@@ -302,7 +309,7 @@ class DeviceLinkViewModel(
         val address = event.connection.address
         val pairingHadFailed = pairing.state.value.phase == V1PairingPhase.FAILED
         backgroundDisconnectPending = false
-        retiredConnections += event.connection
+        retireConnection(event.connection)
         activeConnection = null
         sessionSynced = false
         updateDeviceState(address) { copy(operation = null) }
@@ -375,7 +382,7 @@ class DeviceLinkViewModel(
     }
 
     private fun invalidateAndReconnect(connection: V1ConnectionIdentity, message: String) {
-        retiredConnections += connection
+        retireConnection(connection)
         invalidateConnection(message)
         val previousTeardown = teardownJob
         teardownJob = viewModelScope.launch {
@@ -457,12 +464,16 @@ class DeviceLinkViewModel(
         showDevice(address)
         update { copy(error = null) }
         val identity = client.connect(address)
-        retiredConnections -= identity
+        rememberGeneration(identity)
+        if (identity in retiredConnections) {
+            client.disconnect()
+            throw V1BleException("BLE connection ended before setup completed")
+        }
         activeConnection = identity
         try {
             if (backgroundDisconnectPending && !foreground) {
                 pairing.authenticated()
-                retiredConnections += identity
+                retireConnection(identity)
                 sessionSynced = false
                 activeConnection = null
                 client.disconnect()
@@ -480,7 +491,7 @@ class DeviceLinkViewModel(
             }
             when (val result = client.syncAfterConnect()) {
                 is V1SyncResult.MtuTooSmall -> {
-                    retiredConnections += identity
+                    retireConnection(identity)
                     sessionSynced = false
                     update {
                         copy(
@@ -511,7 +522,7 @@ class DeviceLinkViewModel(
     }
 
     private suspend fun clearFailedConnection(identity: V1ConnectionIdentity) {
-        retiredConnections += identity
+        retireConnection(identity)
         if (activeConnection == identity) activeConnection = null
         sessionSynced = false
         update {
@@ -787,14 +798,23 @@ class DeviceLinkViewModel(
     private fun stopForegroundSession() {
         cancelSessionJobs()
         sessionSynced = false
-        activeConnection?.let { retiredConnections += it }
+        activeConnection?.let(::retireConnection)
         activeConnection = null
+        if (pairing.state.value.phase != V1PairingPhase.FAILED) pairing.reset()
         val previousTeardown = teardownJob
         teardownJob = viewModelScope.launch {
             previousTeardown?.join()
             connectionMutex.withLock { client.disconnect() }
         }
-        update { copy(connected = false, info = null, wifi = null, operation = null) }
+        update {
+            copy(
+                connected = false,
+                pairing = this@DeviceLinkViewModel.pairing.state.value,
+                info = null,
+                wifi = null,
+                operation = null,
+            )
+        }
     }
 
     private fun handleTransportStreamFailure(message: String) {
@@ -891,7 +911,7 @@ class DeviceLinkViewModel(
     }
 
     private fun isCurrentOrSelected(connection: V1ConnectionIdentity): Boolean =
-        connection !in retiredConnections &&
+        acceptGeneration(connection) && connection !in retiredConnections &&
             (activeConnection == connection ||
                 (activeConnection == null && isSelectedAddress(connection.address)))
 
@@ -899,6 +919,29 @@ class DeviceLinkViewModel(
         mutableState.value.selectedDeviceAddress?.equals(address, ignoreCase = true) == true
 
     private fun deviceKey(address: String): String = address.uppercase(Locale.US)
+
+    private fun rememberGeneration(connection: V1ConnectionIdentity) {
+        val key = deviceKey(connection.address)
+        val previous = latestGenerationByAddress[key]
+        if (previous == null || connection.generation > previous) {
+            latestGenerationByAddress[key] = connection.generation
+        }
+        while (latestGenerationByAddress.size > MAX_TRACKED_DEVICE_ADDRESSES) {
+            latestGenerationByAddress.remove(latestGenerationByAddress.keys.first())
+        }
+    }
+
+    private fun acceptGeneration(connection: V1ConnectionIdentity): Boolean {
+        val latest = latestGenerationByAddress[deviceKey(connection.address)]
+        return latest == null || connection.generation >= latest
+    }
+
+    private fun retireConnection(connection: V1ConnectionIdentity) {
+        retiredConnections += connection
+        while (retiredConnections.size > MAX_RETIRED_CONNECTIONS) {
+            retiredConnections.remove(retiredConnections.first())
+        }
+    }
 
     private fun beginWork(command: String? = null) {
         activeWork += 1
@@ -933,6 +976,8 @@ class DeviceLinkViewModel(
             V1DisconnectReason.EVENT_OVERFLOW,
         )
         val RECONNECT_BACKOFF_MILLIS = longArrayOf(500L, 1_000L, 2_000L)
+        const val MAX_RETIRED_CONNECTIONS = 128
+        const val MAX_TRACKED_DEVICE_ADDRESSES = 128
     }
 }
 

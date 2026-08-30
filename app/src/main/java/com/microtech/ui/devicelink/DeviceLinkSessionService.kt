@@ -82,7 +82,7 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
                 ) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     foregroundStarted = false
-                    stopSelf()
+                    if (configurationRetentionJob == null) stopSelf()
                 } else if (foregroundStarted) {
                     updatePersistentNotification(state)
                 }
@@ -97,7 +97,11 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
                 engine.setKeepConnected(true)
             }
             ACTION_PAIRING_ACTIVE -> startPersistentNotification()
-            ACTION_RETAIN_CONFIGURATION -> Unit
+            ACTION_RETAIN_CONFIGURATION -> {
+                if (configurationRetentionJob == null && !foregroundStarted) {
+                    stopSelfResult(startId)
+                }
+            }
         }
         return START_NOT_STICKY
     }

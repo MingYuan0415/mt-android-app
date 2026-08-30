@@ -38,13 +38,15 @@ fun DeviceLinkApp(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            CircularProgressIndicator()
+            if (sessionUnavailableMessage == null) CircularProgressIndicator()
             Text(
                 sessionUnavailableMessage ?: "正在启动 Device Link 会话…",
                 modifier = Modifier.padding(top = 16.dp, bottom = 8.dp),
                 style = MaterialTheme.typography.bodyLarge,
             )
-            Button(onClick = onRetrySession) { Text("重试") }
+            if (sessionUnavailableMessage != null) {
+                Button(onClick = onRetrySession) { Text("重试") }
+            }
         }
         return
     }

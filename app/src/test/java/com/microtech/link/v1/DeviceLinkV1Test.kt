@@ -297,6 +297,14 @@ class DeviceLinkV1Test {
     }
 
     @Test
+    fun pairingDeadlineUsesRemainingTimeInsteadOfConnectionTimeout() {
+        val deadline = 120_000L
+
+        assertEquals(100_000L, remainingPairingTimeout(20_000L, deadline))
+        assertEquals(1L, remainingPairingTimeout(120_001L, deadline))
+    }
+
+    @Test
     fun ownedGattWriteBufferIsClearedWithoutMutatingSource() {
         val source = "password".encodeToByteArray()
         val owned = V1OwnedWriteValue(source)

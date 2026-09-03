@@ -61,6 +61,7 @@ fun DeviceLinkApp(
         onOpenPairingSettings = onOpenPairingSettings,
         onConnect = session::connectSelected,
         onSelectDevice = session::selectDevice,
+        onConnectDevice = session::connect,
         onConnectWifi = session::connectWifi,
         onDisconnectWifi = session::disconnectWifi,
         onForget = session::forget,

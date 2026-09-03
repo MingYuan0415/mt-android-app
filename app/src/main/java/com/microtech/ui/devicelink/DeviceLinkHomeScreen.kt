@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.rememberScrollState
@@ -86,6 +87,7 @@ fun DeviceLinkHomeScreen(
     onOpenPairingSettings: () -> Unit = {},
     onConnect: () -> Unit,
     onSelectDevice: (String) -> Unit,
+    onConnectDevice: ((String) -> Unit)? = null,
     onStartDeviceScan: () -> Unit = {},
     onConnectSelected: () -> Unit = {},
     onRefresh: () -> Unit,
@@ -116,6 +118,10 @@ fun DeviceLinkHomeScreen(
         password = ""
     }
     val hostReady = hostState.bluetoothPermissionGranted && hostState.bluetoothEnabled
+    val connectDevice: (String) -> Unit = onConnectDevice ?: { address ->
+        onSelectDevice(address)
+        onConnectSelected()
+    }
 
     val navController = rememberNavController()
     val navigateTo: (String) -> Unit = { route ->
@@ -170,8 +176,7 @@ fun DeviceLinkHomeScreen(
                     state = state,
                     hostReady = hostReady,
                     onScan = onStartDeviceScan,
-                    onSelect = onSelectDevice,
-                    onConnect = onConnectSelected,
+                    onConnectDevice = connectDevice,
                     onDisconnect = onDisconnectSession,
                     onOpenPairingSettings = onOpenPairingSettings,
                     onOpenBondSettings = onOpenBondSettings,
@@ -179,7 +184,7 @@ fun DeviceLinkHomeScreen(
                 )
             }
             composable("devices") {
-                DeviceLinkDevicesScreen(state, onSelectDevice, onConnectSelected, onOpenBondSettings, onClearError)
+                DeviceLinkDevicesScreen(state, connectDevice, onOpenBondSettings, onClearError)
             }
             composable("wifi") {
                 DeviceLinkWifiScreen(
@@ -275,7 +280,10 @@ private fun DeviceLinkDashboard(
                 Text(if (state.connected) "已连接" else "未连接", style = MaterialTheme.typography.titleMedium)
                 Text(state.selectedDeviceAddress ?: "请在连接绑定页选择设备")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = onConnect, enabled = hostReady && !state.busy) { Text("连接") }
+                    Button(
+                        onClick = onConnect,
+                        enabled = hostReady && !state.busy && !state.connected,
+                    ) { Text(if (state.connected) "已连接" else "连接") }
                     val canDisconnect = state.connected ||
                         state.connectionPhase == DeviceConnectionPhase.CONNECTING ||
                         state.connectionPhase == DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION ||
@@ -318,8 +326,7 @@ private fun DeviceLinkBindingScreen(
     state: DeviceLinkUiState,
     hostReady: Boolean,
     onScan: () -> Unit,
-    onSelect: (String) -> Unit,
-    onConnect: () -> Unit,
+    onConnectDevice: (String) -> Unit,
     onDisconnect: () -> Unit,
     onOpenPairingSettings: () -> Unit,
     onOpenBondSettings: () -> Unit,
@@ -329,7 +336,7 @@ private fun DeviceLinkBindingScreen(
         CurrentDeviceHeader(state, hostReady)
         Text("连接与绑定", style = MaterialTheme.typography.headlineSmall)
         Text(
-            "扫描全部 Device Link v1 设备，选择目标后再手动开始连接绑定。",
+            "扫描全部 Device Link v1 设备，点击设备即可开始连接绑定。",
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Button(onClick = onScan, enabled = hostReady && !state.busy, modifier = Modifier.fillMaxWidth()) {
@@ -340,12 +347,14 @@ private fun DeviceLinkBindingScreen(
         if (state.deviceScanInProgress) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (state.devices.isNotEmpty()) {
             Text("发现 ${state.devices.size} 台设备", style = MaterialTheme.typography.labelLarge)
-            DeviceCandidateList(state.devices, state.selectedDeviceAddress, state.busy, onSelect)
-            Button(
-                onClick = onConnect,
-                enabled = hostReady && state.selectedDeviceAddress != null && !state.busy,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("连接并绑定所选设备") }
+            DeviceCandidateList(
+                candidates = state.devices,
+                selectedAddress = state.selectedDeviceAddress,
+                busy = state.busy || !hostReady,
+                connected = state.connected,
+                connectionPhase = state.connectionPhase,
+                onSelect = onConnectDevice,
+            )
         } else if (!state.deviceScanInProgress) {
             Text("暂无扫描结果", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -367,8 +376,7 @@ private fun DeviceLinkBindingScreen(
 @Composable
 private fun DeviceLinkDevicesScreen(
     state: DeviceLinkUiState,
-    onSelect: (String) -> Unit,
-    onConnect: () -> Unit,
+    onConnectDevice: (String) -> Unit,
     onOpenBondSettings: () -> Unit,
     onClearError: () -> Unit,
 ) {
@@ -388,17 +396,13 @@ private fun DeviceLinkDevicesScreen(
             DeviceCandidateList(
                 knownCandidates,
                 state.selectedDeviceAddress,
-                state.busy,
-                onSelect,
+                state.busy || !state.hostReady,
+                state.connected,
+                state.connectionPhase,
+                onConnectDevice,
                 state.knownDevices,
                 state.devices.mapTo(mutableSetOf()) { it.address.uppercase(Locale.US) },
             )
-            Button(
-                onClick = onConnect,
-                enabled = state.hostReady && state.selectedDeviceAddress != null && !state.busy,
-            ) {
-                Text("连接所选设备")
-            }
         }
         OutlinedButton(onClick = onOpenBondSettings, enabled = !state.busy, modifier = Modifier.fillMaxWidth()) {
             Text("在 Bluetooth 设置中更换已绑定设备")
@@ -526,6 +530,8 @@ private fun DeviceCandidateList(
     candidates: List<com.microtech.link.v1.V1DeviceCandidate>,
     selectedAddress: String?,
     busy: Boolean,
+    connected: Boolean = false,
+    connectionPhase: DeviceConnectionPhase = DeviceConnectionPhase.IDLE,
     onSelect: (String) -> Unit,
     metadata: Map<String, KnownDeviceMetadata> = emptyMap(),
     currentAddresses: Set<String> = emptySet(),
@@ -539,7 +545,15 @@ private fun DeviceCandidateList(
                 val stale = metadata.isNotEmpty() && normalizedAddress !in currentAddresses
                 val selected = candidate.address.equals(selectedAddress, ignoreCase = true)
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("device-candidate-$normalizedAddress")
+                        .clickable(
+                            enabled = !busy,
+                            role = Role.Button,
+                            onClick = { onSelect(candidate.address) },
+                        )
+                        .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -559,12 +573,23 @@ private fun DeviceCandidateList(
                             )
                         }
                     }
-                    OutlinedButton(
-                        onClick = { onSelect(candidate.address) },
-                        enabled = !busy && !selected,
-                    ) {
-                        Text(if (selected) "已选择" else "选择")
-                    }
+                    Text(
+                        when {
+                            selected && connectionPhase == DeviceConnectionPhase.CONNECTING -> "正在连接"
+                            selected && (connectionPhase == DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION ||
+                                connectionPhase == DeviceConnectionPhase.WAITING_FOR_DEVICE_CONFIRMATION
+                            ) -> "正在配对"
+                            selected && connected -> "当前设备"
+                            selected -> "已选择"
+                            else -> "点击连接"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (busy) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                    )
                 }
             }
         }

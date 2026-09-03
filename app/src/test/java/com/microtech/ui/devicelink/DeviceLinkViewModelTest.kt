@@ -476,11 +476,76 @@ class DeviceLinkViewModelTest {
 
         assertEquals(2, viewModel.state.value.devices.size)
         assertEquals(0, peer.connectCount)
-        viewModel.selectDevice("00:00:00:00:00:02")
+        viewModel.connect("00:00:00:00:00:02")
         advanceUntilIdle()
 
         assertEquals(listOf("00:00:00:00:00:02"), peer.connectedAddresses)
         assertEquals("00:00:00:00:00:02", store.address)
+    }
+
+    @Test
+    fun selectingDeviceDoesNotStartConnection() = runTest(dispatcher) {
+        val candidates = listOf(
+            V1DeviceCandidate("00:00:00:00:00:01", "First", -40, false),
+            V1DeviceCandidate("00:00:00:00:00:02", "Second", -50, true),
+        )
+        val peer = FakeV1Transport(candidates = candidates) { request -> readyResponse(request) }
+        val viewModel = DeviceLinkViewModel(V1DeviceLinkClient(peer))
+
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        advanceUntilIdle()
+        viewModel.selectDevice(candidates[1].address)
+        advanceUntilIdle()
+
+        assertEquals(candidates[1].address, viewModel.state.value.selectedDeviceAddress)
+        assertEquals(0, peer.connectCount)
+    }
+
+    @Test
+    fun connectingByAddressIsAtomicAndIgnoresRepeatedConnectedTap() = runTest(dispatcher) {
+        val candidate = V1DeviceCandidate("00:00:00:00:00:01", "First", -40, false)
+        val peer = FakeV1Transport(candidates = listOf(candidate)) { request -> readyResponse(request) }
+        val viewModel = DeviceLinkViewModel(
+            V1DeviceLinkClient(peer),
+            manualSelectionRequired = true,
+        )
+
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        viewModel.startDeviceScan()
+        advanceUntilIdle()
+        viewModel.connect(candidate.address)
+        advanceUntilIdle()
+        viewModel.connect(candidate.address)
+        advanceUntilIdle()
+
+        assertEquals(1, peer.connectCount)
+        assertEquals(DeviceConnectionPhase.CONNECTED, viewModel.state.value.connectionPhase)
+        assertTrue(viewModel.state.value.connected)
+        assertEquals(null, viewModel.state.value.error)
+    }
+
+    @Test
+    fun switchingDeviceTearsDownOldConnectionBeforeConnectingNewOne() = runTest(dispatcher) {
+        val first = V1DeviceCandidate("00:00:00:00:00:01", "First", -40, false)
+        val second = V1DeviceCandidate("00:00:00:00:00:02", "Second", -50, true)
+        val peer = FakeV1Transport(candidates = listOf(first, second)) { request -> readyResponse(request) }
+        val viewModel = DeviceLinkViewModel(
+            V1DeviceLinkClient(peer),
+            manualSelectionRequired = true,
+        )
+
+        viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
+        viewModel.startDeviceScan()
+        advanceUntilIdle()
+        viewModel.connect(first.address)
+        advanceUntilIdle()
+        viewModel.connect(second.address)
+        advanceUntilIdle()
+
+        assertEquals(listOf(first.address, second.address), peer.connectedAddresses)
+        assertTrue(peer.disconnectCount >= 1)
+        assertEquals(second.address, viewModel.state.value.selectedDeviceAddress)
+        assertTrue(viewModel.state.value.connected)
     }
 
     @Test
@@ -711,11 +776,11 @@ class DeviceLinkViewModelTest {
         val viewModel = DeviceLinkViewModel(V1DeviceLinkClient(peer))
         viewModel.onAppForegrounded(DeviceLinkHostState(true, true))
         advanceUntilIdle()
-        viewModel.selectDevice(first)
+        viewModel.connect(first)
         advanceUntilIdle()
         val firstConnection = peer.requireConnection()
 
-        viewModel.selectDevice(second)
+        viewModel.connect(second)
         advanceUntilIdle()
         peer.requests.clear()
         peer.emit(

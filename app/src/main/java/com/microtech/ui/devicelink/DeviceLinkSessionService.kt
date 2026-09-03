@@ -211,6 +211,7 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
     override fun onAppBackgrounded() = engine.onAppBackgrounded()
     override fun startDeviceScan() = engine.startDeviceScan()
     override fun selectDevice(address: String) = engine.selectDevice(address)
+    override fun connect(address: String) = engine.connect(address)
     override fun connectSelected() = engine.connectSelected()
     override fun connect() = engine.connect()
     override fun disconnect() = engine.disconnect()

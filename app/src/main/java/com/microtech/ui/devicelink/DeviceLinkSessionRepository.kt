@@ -30,6 +30,8 @@ interface DeviceLinkSessionRepository {
     fun onAppBackgrounded()
     fun startDeviceScan()
     fun selectDevice(address: String)
+    /** Selects and connects the requested device as one session action. */
+    fun connect(address: String)
     fun connectSelected()
     fun connect()
     fun disconnect()

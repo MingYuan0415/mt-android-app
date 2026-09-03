@@ -213,12 +213,7 @@ class DeviceLinkViewModel(
     }
 
     override fun connect() {
-        if (manualSelectionRequired) {
-            connectSelected()
-            return
-        }
-        update { copy(bondReplacementInProgress = false) }
-        ensureConnected(forceDiscovery = true)
+        connectSelected()
     }
 
     override fun startDeviceScan() {
@@ -279,9 +274,11 @@ class DeviceLinkViewModel(
         }
     }
 
-    override fun connectSelected() {
-        val address = mutableState.value.selectedDeviceAddress ?: run {
-            update { copy(error = "请先选择一台 Device Link v1 设备") }
+    override fun connect(address: String) {
+        val candidate = mutableState.value.devices.firstOrNull {
+            it.address.equals(address, ignoreCase = true)
+        } ?: mutableState.value.knownDevices[deviceKey(address)]?.candidate ?: run {
+            update { copy(error = "未找到所选 Device Link v1 设备，请重新扫描") }
             return
         }
         if (!foreground) {
@@ -292,8 +289,33 @@ class DeviceLinkViewModel(
             update { copy(error = "请先授予 Bluetooth 权限并开启 Bluetooth") }
             return
         }
+        if (mutableState.value.busy || connectionJob?.isActive == true) {
+            update { copy(error = "当前正在连接或配对，请稍候") }
+            return
+        }
+        if (mutableState.value.connected &&
+            activeConnection?.address.equals(candidate.address, ignoreCase = true)
+        ) {
+            update { copy(connectionPhase = DeviceConnectionPhase.CONNECTED, error = null) }
+            return
+        }
+        val current = mutableState.value.selectedDeviceAddress
+        if (current != null && !current.equals(candidate.address, ignoreCase = true)) {
+            persistVisibleDeviceState(current)
+            stopForegroundSession()
+        }
         update { copy(bondReplacementInProgress = false) }
-        connectAddress(address)
+        showDevice(candidate.address)
+        update { copy(connectionPhase = DeviceConnectionPhase.DEVICE_SELECTED, error = null) }
+        connectAddress(candidate.address)
+    }
+
+    override fun connectSelected() {
+        val address = mutableState.value.selectedDeviceAddress ?: run {
+            update { copy(error = "请先选择一台 Device Link v1 设备") }
+            return
+        }
+        connect(address)
     }
 
     override fun disconnect() {
@@ -317,11 +339,18 @@ class DeviceLinkViewModel(
         val current = mutableState.value.selectedDeviceAddress
         if (current != null && !current.equals(candidate.address, ignoreCase = true)) {
             persistVisibleDeviceState(current)
-            stopForegroundSession()
+            if (mutableState.value.connected || activeConnection != null || connectionJob?.isActive == true) {
+                stopForegroundSession()
+            }
         }
         showDevice(candidate.address)
-        update { copy(connectionPhase = DeviceConnectionPhase.DEVICE_SELECTED, error = null) }
-        if (!manualSelectionRequired) connectAddress(candidate.address)
+        if (mutableState.value.connected &&
+            activeConnection?.address.equals(candidate.address, ignoreCase = true)
+        ) {
+            update { copy(connectionPhase = DeviceConnectionPhase.CONNECTED) }
+        } else {
+            update { copy(connectionPhase = DeviceConnectionPhase.DEVICE_SELECTED, error = null) }
+        }
     }
 
     override fun beginBondReplacement() {
@@ -523,6 +552,8 @@ class DeviceLinkViewModel(
         if (!relevant) return
         val address = event.connection.address
         val pairingHadFailed = pairing.state.value.phase == V1PairingPhase.FAILED
+        val pairingActive = client.pairingInProgress ||
+            pairing.state.value.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
         backgroundDisconnectPending = false
         retireConnection(event.connection)
         activeConnection = null
@@ -541,7 +572,7 @@ class DeviceLinkViewModel(
                 operation = null,
             )
         }
-        if (!pairingHadFailed && event.reason in AUTO_RECONNECT_REASONS &&
+        if (!pairingHadFailed && !pairingActive && event.reason in AUTO_RECONNECT_REASONS &&
             foreground && mutableState.value.hostReady
         ) {
             val reason = disconnectReasonText(event.reason)
@@ -602,6 +633,8 @@ class DeviceLinkViewModel(
     }
 
     private fun invalidateAndReconnect(connection: V1ConnectionIdentity, message: String) {
+        val pairingActive = client.pairingInProgress ||
+            pairing.state.value.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
         retireConnection(connection)
         invalidateConnection(message)
         val previousTeardown = teardownJob
@@ -617,7 +650,7 @@ class DeviceLinkViewModel(
                 }
             }
         }
-        scheduleAutomaticReconnect(connection.address, message)
+        if (!pairingActive) scheduleAutomaticReconnect(connection.address, message)
     }
 
     private fun ensureConnected(forceDiscovery: Boolean = false) {
@@ -1100,7 +1133,9 @@ class DeviceLinkViewModel(
 
     private fun scheduleAutomaticReconnect(address: String, trigger: String) {
         if (!foreground || !mutableState.value.hostReady ||
-            mutableState.value.bondReplacementInProgress || reconnectJob?.isActive == true
+            mutableState.value.bondReplacementInProgress || reconnectJob?.isActive == true ||
+            client.pairingInProgress ||
+            pairing.state.value.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
         ) return
         val currentConnectionJob = connectionJob
         reconnectJob = launchSession {

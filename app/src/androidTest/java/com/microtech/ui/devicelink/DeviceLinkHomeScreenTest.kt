@@ -217,8 +217,74 @@ class DeviceLinkHomeScreenTest {
         composeRule.onNodeWithTag("nav-bind").performClick()
         composeRule.onNodeWithText("Kitchen").assertIsDisplayed()
         composeRule.onNodeWithText("Office").assertIsDisplayed()
-        composeRule.onAllNodesWithText("选择")[1].performClick()
+        composeRule.onNodeWithTag("device-candidate-00:00:00:00:00:02").performClick()
         assertEquals("00:00:00:00:00:02", selected)
+    }
+
+    @Test
+    fun tappingDeviceStartsConnectionImmediately() {
+        var connectCount = 0
+        composeRule.setContent {
+            DeviceLinkHomeScreen(
+                state = DeviceLinkUiState(
+                    devices = listOf(
+                        V1DeviceCandidate("00:00:00:00:00:01", "Kitchen", -41, true),
+                    ),
+                ),
+                hostState = DeviceLinkHostState(true, true),
+                onOpenHostSettings = {},
+                onOpenBondSettings = {},
+                onConnect = {},
+                onSelectDevice = {},
+                onConnectDevice = { address ->
+                    assertEquals("00:00:00:00:00:01", address)
+                    connectCount += 1
+                },
+                onRefresh = {},
+                onStartScan = {},
+                onConnectWifi = {},
+                onDisconnectWifi = {},
+                onForget = {},
+                onGetOperation = {},
+                onAckOperation = {},
+                onSetCredentials = { _, _, _ -> },
+                onClearError = {},
+            )
+        }
+
+        composeRule.onNodeWithTag("nav-bind").performClick()
+        composeRule.onNodeWithTag("device-candidate-00:00:00:00:00:01").performClick()
+
+        assertEquals(1, connectCount)
+    }
+
+    @Test
+    fun connectedDashboardDoesNotOfferAnotherConnectAction() {
+        composeRule.setContent {
+            DeviceLinkHomeScreen(
+                state = DeviceLinkUiState(
+                    connected = true,
+                    selectedDeviceAddress = "00:00:00:00:00:01",
+                ),
+                hostState = DeviceLinkHostState(true, true),
+                onOpenHostSettings = {},
+                onOpenBondSettings = {},
+                onConnect = {},
+                onSelectDevice = {},
+                onRefresh = {},
+                onStartScan = {},
+                onConnectWifi = {},
+                onDisconnectWifi = {},
+                onForget = {},
+                onGetOperation = {},
+                onAckOperation = {},
+                onSetCredentials = { _, _, _ -> },
+                onClearError = {},
+            )
+        }
+
+        composeRule.onNodeWithTag("nav-home").performClick()
+        composeRule.onNodeWithText("已连接").assertIsDisplayed().assertIsNotEnabled()
     }
 
     @Test

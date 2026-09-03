@@ -20,6 +20,7 @@ import android.content.IntentFilter
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import java.util.UUID
@@ -49,6 +50,9 @@ fun interface BondStarter {
 
 @SuppressLint("MissingPermission")
 private fun startAndroidBond(device: BluetoothDevice): Boolean = device.createBond()
+
+internal fun redactBluetoothAddress(address: String): String =
+    if (address.length <= 5) "****" else "**:**:**:" + address.takeLast(5)
 
 internal fun shouldStartBond(bondState: Int, alreadyAttempted: Boolean): Boolean =
     !alreadyAttempted && bondState == BluetoothDevice.BOND_NONE
@@ -358,6 +362,9 @@ internal suspend fun awaitReadyOrPairing(
     }
 }
 
+internal fun remainingPairingTimeout(nowMillis: Long, deadlineMillis: Long): Long =
+    (deadlineMillis - nowMillis).coerceAtLeast(1L)
+
 internal fun canReuseV1Connection(
     current: V1ConnectionIdentity?,
     requestedAddress: String,
@@ -381,6 +388,7 @@ class V1BleTransport(
     private val pairingTimeoutMillis: Long = 120_000L,
     private val commandTimeoutMillis: Long = 12_000L,
     private val bondStarter: BondStarter = BondStarter(::startAndroidBond),
+    private val elapsedRealtime: () -> Long = { SystemClock.elapsedRealtime() },
 ) : V1Transport {
     private val appContext = context.applicationContext
     private val bluetoothManager = appContext.getSystemService(BluetoothManager::class.java)
@@ -412,6 +420,7 @@ class V1BleTransport(
     private var pairingStartedWaiter: CompletableDeferred<Unit>? = null
     private var bondWaiter: CompletableDeferred<Unit>? = null
     private var cccdWaiter: CompletableDeferred<Unit>? = null
+    private var pairingDeadlineMillis: Long? = null
     private var connectionGeneration = 0L
     private var disconnectedGeneration = -1L
     private var authenticatedGeneration = -1L
@@ -426,12 +435,17 @@ class V1BleTransport(
         if (start) startCccdWrite()
     }
 
+    private fun remainingTimeout(deadlineMillis: Long): Long =
+        remainingPairingTimeout(elapsedRealtime(), deadlineMillis)
+
     override suspend fun discoverDevices(): List<V1DeviceCandidate> = operationMutex.withLock {
         check(!closed.get()) { "v1 BLE 传输层已关闭" }
         scanForDevices()
     }
 
-    override suspend fun connect(address: String): V1ConnectionIdentity = operationMutex.withLock {
+    override suspend fun connect(address: String): V1ConnectionIdentity {
+        stopScan()
+        return operationMutex.withLock {
         check(!closed.get()) { "v1 BLE 传输层已关闭" }
         val reusable = synchronized(gattLock) {
             currentIdentity?.takeIf {
@@ -464,6 +478,7 @@ class V1BleTransport(
             bondStartFailedGeneration = -1L
             pairingStartedWaiter = pairingStarted
             bondWaiter = bonded
+            pairingDeadlineMillis = null
             if (initiallyBonded) bonded.complete(Unit)
         }
         val created = try {
@@ -510,11 +525,16 @@ class V1BleTransport(
             attAuthenticationFailure = error
         }
         if (pairingDetected) {
+            val pairingDeadline = synchronized(gattLock) {
+                pairingDeadlineMillis ?: (elapsedRealtime() + pairingTimeoutMillis).also {
+                    pairingDeadlineMillis = it
+                }
+            }
             try {
-                withTimeout(pairingTimeoutMillis) {
+                withTimeout(remainingTimeout(pairingDeadline)) {
                     awaitBonded(identity)
                     if (attAuthenticationFailure != null) {
-                        enableIndicationsLocked()
+                        enableIndicationsLocked(remainingTimeout(pairingDeadline))
                     } else {
                         try {
                             connected.await()
@@ -523,7 +543,7 @@ class V1BleTransport(
                             if (att == V1Contract.ATT_INSUFFICIENT_AUTHENTICATION ||
                                 att == V1Contract.ATT_INSUFFICIENT_ENCRYPTION
                             ) {
-                                enableIndicationsLocked()
+                                enableIndicationsLocked(remainingTimeout(pairingDeadline))
                             } else {
                                 throw error
                             }
@@ -553,20 +573,23 @@ class V1BleTransport(
                     bondedNow,
                     attStatusOf(retryError),
                 )
-                val staleBond = pairingFailure == V1PairingFailureReason.STALE_BOND
-                if (staleBond) {
-                    emitPairingFailedOnce(
-                        identity,
-                        V1PairingFailureReason.STALE_BOND,
-                        "现有 Bluetooth 绑定无法通过认证，请在系统设置中将其清除",
-                    )
+                val reason = pairingFailure
+                    ?: if (retryError is V1TimeoutException) {
+                        V1PairingFailureReason.TIMEOUT
+                    } else {
+                        V1PairingFailureReason.SYSTEM_REJECTED
+                    }
+                val message = when (reason) {
+                    V1PairingFailureReason.STALE_BOND ->
+                        "设备或系统仍保留旧绑定，请先在设备端解除绑定并清除手机旧 Bond"
+                    V1PairingFailureReason.TIMEOUT -> "系统配对确认超时"
+                    V1PairingFailureReason.SYSTEM_REJECTED -> "系统配对未完成或被拒绝"
+                    V1PairingFailureReason.BOND_START_FAILED -> "无法启动 Android 系统绑定"
+                    V1PairingFailureReason.LINK_LOSS -> "配对期间 Bluetooth 连接丢失"
                 }
-                closeGatt(
-                    if (staleBond) V1DisconnectReason.PAIRING_FAILED
-                    else V1DisconnectReason.TRANSPORT_FAILURE,
-                    retryError,
-                )
-                throw V1BleException("v1 BLE 连接失败", retryError)
+                emitPairingFailedOnce(identity, reason, message)
+                closeGatt(V1DisconnectReason.PAIRING_FAILED, retryError)
+                throw V1BleException("v1 BLE 配对失败：$message", retryError)
             }
         }
         val connectedDevice = synchronized(gattLock) { gatt?.device }
@@ -585,6 +608,7 @@ class V1BleTransport(
         emitAuthenticatedOnce(identity)
         emitConnectedOnce(identity)
         identity
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -657,7 +681,12 @@ class V1BleTransport(
                         authenticationRetries < 1 -> {
                         authenticationRetries += 1
                         try {
-                            withTimeout(pairingTimeoutMillis) { awaitBonded(identity) }
+                            val pairingDeadline = synchronized(gattLock) {
+                                pairingDeadlineMillis ?: (elapsedRealtime() + pairingTimeoutMillis).also {
+                                    pairingDeadlineMillis = it
+                                }
+                            }
+                            withTimeout(remainingTimeout(pairingDeadline)) { awaitBonded(identity) }
                         } catch (timeout: TimeoutCancellationException) {
                             val bondStartFailed = synchronized(gattLock) {
                                 bondStartFailedGeneration == identity.generation
@@ -687,7 +716,7 @@ class V1BleTransport(
                             emitPairingFailedOnce(
                                 identity,
                                 V1PairingFailureReason.STALE_BOND,
-                                "现有 Bluetooth 绑定无法通过认证，请在系统设置中将其清除",
+                                "设备或系统仍保留旧绑定，请先在设备端解除绑定并清除手机旧 Bond",
                             )
                         }
                         closeGatt(
@@ -714,9 +743,9 @@ class V1BleTransport(
         error("unreachable")
     }
 
-    override suspend fun disconnect() = operationMutex.withLock {
+    override suspend fun disconnect() {
         stopScan()
-        closeGatt(V1DisconnectReason.REQUESTED)
+        operationMutex.withLock { closeGatt(V1DisconnectReason.REQUESTED) }
     }
 
     override fun close() {
@@ -734,7 +763,7 @@ class V1BleTransport(
     private fun handleEventQueueOverflow(rejected: V1TransportEvent) {
         Log.e(
             TAG,
-            "event queue overflow address=${rejected.connection.address} " +
+            "event queue overflow address=${redactBluetoothAddress(rejected.connection.address)} " +
                 "generation=${rejected.connection.generation} event=${rejected::class.java.simpleName}",
         )
         stopScan()
@@ -887,6 +916,7 @@ class V1BleTransport(
             bondStartAttemptedGeneration = -1L
             bondStartFailedGeneration = -1L
             pairingActive = false
+            pairingDeadlineMillis = null
             commandCharacteristic = null
             eventCharacteristic = null
             negotiatedMtu = V1Contract.MIN_ATT_MTU
@@ -965,6 +995,7 @@ class V1BleTransport(
                     bondWaiter = it
                 }
                 pairingActive = true
+                pairingDeadlineMillis = pairingDeadlineMillis ?: (elapsedRealtime() + pairingTimeoutMillis)
                 pairingStartedWaiter?.complete(Unit)
                 val bondState = readBondState(current)
                 val start = shouldStartBond(
@@ -977,7 +1008,12 @@ class V1BleTransport(
         }
         val waiter = waiterAndStart.first
         if (waiter == null) return
-        Log.i(TAG, "pairing phase=WAITING_FOR_SYSTEM_CONFIRMATION timeoutMs=$pairingTimeoutMillis")
+        Log.i(
+            TAG,
+            "pairing phase=WAITING_FOR_SYSTEM_CONFIRMATION address=" +
+                "${redactBluetoothAddress(identity.address)} generation=${identity.generation} " +
+                "bondState=${readBondState(current)} timeoutMs=$pairingTimeoutMillis",
+        )
         emitEvent(V1TransportEvent.PairingRequired(identity))
         if (waiterAndStart.second) {
             val started = try {
@@ -1004,7 +1040,7 @@ class V1BleTransport(
         }
     }
 
-    private suspend fun enableIndicationsLocked() {
+    private suspend fun enableIndicationsLocked(timeoutMillis: Long = connectTimeoutMillis) {
         val waiter = CompletableDeferred<Unit>()
         synchronized(gattLock) {
             cccdWaiter = waiter
@@ -1016,7 +1052,7 @@ class V1BleTransport(
         }
         synchronized(gattLock) { cccdStarted = true }
         try {
-            withTimeout(connectTimeoutMillis) { waiter.await() }
+            withTimeout(timeoutMillis.coerceAtLeast(1L)) { waiter.await() }
         } catch (error: TimeoutCancellationException) {
             throw V1TimeoutException("启用 CCCD 超时", error)
         } finally {
@@ -1079,6 +1115,8 @@ class V1BleTransport(
                     synchronized(gattLock) {
                         if (currentIdentity == identity) bondStartFailedGeneration = -1L
                         pairingActive = true
+                        pairingDeadlineMillis = pairingDeadlineMillis
+                            ?: (elapsedRealtime() + pairingTimeoutMillis)
                         pairingStartedWaiter?.complete(Unit)
                     }
                     emitEvent(V1TransportEvent.PairingRequired(identity))
@@ -1236,6 +1274,8 @@ class V1BleTransport(
                     val error = V1AttException(status, "需要配对（ATT 0x${status.toString(16)}）")
                     synchronized(gattLock) {
                         pairingActive = true
+                        pairingDeadlineMillis = pairingDeadlineMillis
+                            ?: (elapsedRealtime() + pairingTimeoutMillis)
                         pairingStartedWaiter?.complete(Unit)
                     }
                     cccd?.completeExceptionally(error)
@@ -1297,7 +1337,8 @@ class V1BleTransport(
         } catch (error: Throwable) {
             Log.w(
                 TAG,
-                "invalid packet address=${identity.address} generation=${identity.generation}",
+                "invalid packet address=${redactBluetoothAddress(identity.address)} " +
+                    "generation=${identity.generation}",
                 error,
             )
             exchange?.responseWaiter?.completeExceptionally(error)
@@ -1363,7 +1404,7 @@ class V1BleTransport(
         if (shouldEmit) {
             Log.w(
                 TAG,
-                "pairing phase=FAILED address=${identity.address} " +
+                "pairing phase=FAILED address=${redactBluetoothAddress(identity.address)} " +
                     "generation=${identity.generation} reason=$reason",
             )
             emitEvent(V1TransportEvent.PairingFailed(identity, reason, message))

@@ -121,7 +121,7 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
         manager.createNotificationChannel(
             NotificationChannel(
                 CHANNEL_ID,
-                "Device Link 连接",
+                "MicroTech 设备连接",
                 NotificationManager.IMPORTANCE_LOW,
             ),
         )
@@ -167,7 +167,7 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(com.microtech.R.drawable.ic_launcher_foreground)
-            .setContentTitle("Device Link")
+            .setContentTitle("MicroTech · 设备连接")
             .setContentText(
                 listOfNotNull(deviceLinkNotificationPhaseText(state), deviceName, suffix)
                     .joinToString(" · "),

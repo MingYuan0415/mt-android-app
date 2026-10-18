@@ -1,20 +1,28 @@
 package com.microtech.ui.devicelink
 
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.microtech.R
 
 @Composable
 fun DeviceLinkApp(
@@ -31,23 +39,12 @@ fun DeviceLinkApp(
         session?.onHostStateChanged(hostState)
     }
     val state by session?.state?.collectAsStateWithLifecycle()
-        ?: androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(DeviceLinkUiState()) }
+        ?: remember { mutableStateOf(DeviceLinkUiState()) }
     if (session == null) {
-        Column(
-            modifier = Modifier.fillMaxSize().padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            if (sessionUnavailableMessage == null) CircularProgressIndicator()
-            Text(
-                sessionUnavailableMessage ?: "正在启动 Device Link 会话…",
-                modifier = Modifier.padding(top = 16.dp, bottom = 8.dp),
-                style = MaterialTheme.typography.bodyLarge,
-            )
-            if (sessionUnavailableMessage != null) {
-                Button(onClick = onRetrySession) { Text("重试") }
-            }
-        }
+        SessionLoadingScreen(
+            message = sessionUnavailableMessage,
+            onRetry = onRetrySession,
+        )
         return
     }
     DeviceLinkHomeScreen(
@@ -82,4 +79,50 @@ fun DeviceLinkApp(
         },
         onClearError = session::clearError,
     )
+}
+
+@Composable
+private fun SessionLoadingScreen(
+    message: String?,
+    onRetry: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp)
+            .testTag("session-loading"),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Image(
+            painter = painterResource(R.drawable.ic_brand_mark),
+            contentDescription = null,
+            modifier = Modifier.size(64.dp),
+        )
+        if (message == null) {
+            CircularProgressIndicator(modifier = Modifier.padding(top = 20.dp))
+            Text(
+                "正在准备设备会话…",
+                modifier = Modifier.padding(top = 16.dp),
+                style = MaterialTheme.typography.bodyLarge,
+            )
+        } else {
+            Text(
+                "无法启动设备会话",
+                modifier = Modifier.padding(top = 20.dp),
+                style = MaterialTheme.typography.titleLarge,
+            )
+            Text(
+                message,
+                modifier = Modifier.padding(top = 8.dp, bottom = 16.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            Button(
+                onClick = onRetry,
+                modifier = Modifier.testTag("session-retry"),
+            ) { Text("重试") }
+        }
+    }
 }

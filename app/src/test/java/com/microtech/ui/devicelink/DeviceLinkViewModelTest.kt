@@ -1010,7 +1010,7 @@ class DeviceLinkViewModelTest {
         advanceUntilIdle()
 
         assertEquals(0, peer.connectCount)
-        assertTrue(viewModel.state.value.error?.contains("连接绑定页") == true)
+        assertTrue(viewModel.state.value.error?.contains("设备页") == true)
     }
 
     @Test

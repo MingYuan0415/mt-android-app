@@ -890,7 +890,7 @@ class DeviceLinkViewModel(
         if (!mutableState.value.connected || !sessionSynced || activeConnection == null) {
             cleanup()
             rejected()
-            update { copy(error = "请先在连接绑定页连接设备，再执行 $name") }
+            update { copy(error = "请先在设备页连接设备，再执行 $name") }
             return
         }
         launchSession {

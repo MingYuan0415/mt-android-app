@@ -1,0 +1,292 @@
+package com.microtech.ui.devicelink
+
+import com.microtech.link.v1.Operation
+import com.microtech.link.v1.OperationPhase
+import com.microtech.link.v1.V1DeviceCandidate
+import com.microtech.link.v1.V1OperationRecord
+import com.microtech.link.v1.V1PairingFailureReason
+import com.microtech.link.v1.V1PairingPhase
+import com.microtech.link.v1.V1PairingState
+import com.microtech.link.v1.V1WifiStatus
+import com.microtech.link.v1.WifiFailure
+import com.microtech.link.v1.WifiSecurity
+import com.microtech.link.v1.WifiState
+import com.microtech.ui.theme.DeviceStatusTone
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.util.Locale
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DeviceLinkPresentationTest {
+    private val candidate = V1DeviceCandidate("AA:BB:CC:DD:EE:FF", "Kitchen", -42, true)
+
+    @Test
+    fun connectionPresentationOffersFindDeviceWhenNothingSelected() {
+        val presentation = connectionPresentation(DeviceLinkUiState(), hostReady = true)
+        assertEquals(ConnectionPrimaryAction.FIND_DEVICE, presentation.primaryAction)
+        assertEquals("查找附近设备", presentation.primaryLabel)
+        assertEquals(DeviceStatusTone.IDLE, presentation.tone)
+    }
+
+    @Test
+    fun connectionPresentationOffersConnectForSelectedDevice() {
+        val state = DeviceLinkUiState(
+            selectedDeviceAddress = candidate.address,
+            connectionPhase = DeviceConnectionPhase.DEVICE_SELECTED,
+        )
+        val presentation = connectionPresentation(state, hostReady = true)
+        assertEquals(ConnectionPrimaryAction.CONNECT, presentation.primaryAction)
+        assertEquals(DeviceConnectionPhase.DEVICE_SELECTED, state.connectionPhase)
+    }
+
+    @Test
+    fun connectingAndPairingAreWorkingAndAttentionStates() {
+        val connecting = connectionPresentation(
+            DeviceLinkUiState(
+                selectedDeviceAddress = candidate.address,
+                connectionPhase = DeviceConnectionPhase.CONNECTING,
+            ),
+            hostReady = true,
+        )
+        assertEquals(DeviceStatusTone.WORKING, connecting.tone)
+        assertTrue(connecting.canCancel)
+
+        val pairing = connectionPresentation(
+            DeviceLinkUiState(
+                selectedDeviceAddress = candidate.address,
+                connectionPhase = DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION,
+            ),
+            hostReady = true,
+        )
+        assertEquals(DeviceStatusTone.ATTENTION, pairing.tone)
+        assertTrue(pairing.canCancel)
+        assertTrue(pairing.showPairingGuidance)
+    }
+
+    @Test
+    fun connectedOffersWifiManagementAndFailedOffersRetry() {
+        val connected = connectionPresentation(
+            DeviceLinkUiState(selectedDeviceAddress = candidate.address, connected = true),
+            hostReady = true,
+        )
+        assertEquals(ConnectionPrimaryAction.MANAGE_WIFI, connected.primaryAction)
+        assertEquals(DeviceStatusTone.CONNECTED, connected.tone)
+
+        val failed = connectionPresentation(
+            DeviceLinkUiState(
+                selectedDeviceAddress = candidate.address,
+                connectionPhase = DeviceConnectionPhase.FAILED,
+            ),
+            hostReady = true,
+        )
+        assertEquals(ConnectionPrimaryAction.RECONNECT, failed.primaryAction)
+        assertEquals(DeviceStatusTone.FAULT, failed.tone)
+        assertEquals("重新连接", failed.primaryLabel)
+    }
+
+    @Test
+    fun bondReplacementIsAttentionStateWithFindDeviceAction() {
+        val state = DeviceLinkUiState(bondReplacementInProgress = true)
+        val presentation = connectionPresentation(state, hostReady = true)
+        assertEquals(DeviceStatusTone.ATTENTION, presentation.tone)
+        assertEquals(ConnectionPrimaryAction.FIND_DEVICE, presentation.primaryAction)
+        assertEquals("扫描设备", presentation.primaryLabel)
+    }
+
+    @Test
+    fun wifiPresentationCoversIdleConfiguredAndConnected() {
+        assertNull(wifiPresentation(null).action)
+        assertEquals("正在读取网络状态", wifiPresentation(null).title)
+
+        val idle = wifiPresentation(wifi(WifiState.IDLE, WifiFailure.NONE, ""))
+        assertEquals(WifiStatusAction.SCAN_NETWORKS, idle.action)
+        assertFalse(idle.canForget)
+
+        val saved = wifiPresentation(wifi(WifiState.IDLE, WifiFailure.NONE, "Home"))
+        assertEquals(WifiStatusAction.CONNECT_SAVED, saved.action)
+        assertEquals("Home", saved.ssid)
+        assertTrue(saved.canForget)
+
+        val connected = wifiPresentation(wifi(WifiState.CONNECTED, WifiFailure.NONE, "Home"))
+        assertEquals(WifiStatusAction.MANAGE_NETWORK, connected.action)
+        assertTrue(connected.canDisconnect)
+        assertTrue(connected.canForget)
+        assertEquals(DeviceStatusTone.CONNECTED, connected.tone)
+    }
+
+    @Test
+    fun wifiPresentationCoversWorkingAndErrorStates() {
+        val scanning = wifiPresentation(wifi(WifiState.SCANNING, WifiFailure.NONE, "Home"))
+        assertTrue(scanning.isWorkingState)
+        assertNull(scanning.action)
+
+        val unavailable = wifiPresentation(wifi(WifiState.UNAVAILABLE, WifiFailure.RADIO, ""))
+        assertEquals(DeviceStatusTone.FAULT, unavailable.tone)
+        assertNull(unavailable.action)
+
+        val failed = wifiPresentation(wifi(WifiState.ERROR, WifiFailure.AUTHENTICATION, "Home"))
+        assertEquals(WifiStatusAction.RETRY_CONNECTION, failed.action)
+        assertEquals(DeviceStatusTone.FAULT, failed.tone)
+        assertTrue(failed.detail?.contains("密码") == true)
+    }
+
+    @Test
+    fun connectGuardRequiresASavedProfileAndMatchingForm() {
+        val saved = wifi(WifiState.IDLE, WifiFailure.NONE, "Home")
+        assertFalse(wifiConnectionGuard(null, "").enabled)
+        assertTrue(wifiConnectionGuard(saved, "").enabled)
+        assertTrue(wifiConnectionGuard(saved, "Home").enabled)
+        assertFalse(wifiConnectionGuard(saved, "Guest").enabled)
+        assertFalse(
+            wifiConnectionGuard(
+                wifi(WifiState.CONNECTING, WifiFailure.NONE, "Home"),
+                "",
+            ).enabled,
+        )
+    }
+
+    @Test
+    fun operationActivityPrioritizesCommandThenDeviceThenScan() {
+        val busy = DeviceLinkUiState(busy = true, lastCommand = "RECONNECT 2")
+        assertEquals("正在恢复连接…", operationActivity(busy)?.label)
+
+        val active = DeviceLinkUiState(
+            operation = V1OperationRecord(
+                operationId = 7L,
+                operation = Operation.CONNECT,
+                phase = OperationPhase.ACTIVE,
+                failure = WifiFailure.NONE,
+                networks = emptyList(),
+            ),
+        )
+        assertEquals("设备正在连接 Wi-Fi…", operationActivity(active)?.label)
+
+        val pending = DeviceLinkUiState(pendingOperationId = 7L)
+        assertEquals("设备正在处理操作…", operationActivity(pending)?.label)
+
+        val scanning = DeviceLinkUiState(
+            wifiSelection = WifiNetworkSelectionState(phase = WifiScanPhase.SCANNING),
+        )
+        assertEquals("设备正在扫描 Wi-Fi 网络…", operationActivity(scanning)?.label)
+
+        assertNull(operationActivity(DeviceLinkUiState()))
+    }
+
+    @Test
+    fun commandLabelsCoverAllCommandsShownInTheUi() {
+        assertEquals("正在扫描设备…", commandLabel("BLE_SCAN"))
+        assertEquals("正在扫描 Wi-Fi 网络…", commandLabel("SCAN"))
+        assertEquals("正在保存网络凭据…", commandLabel("SET_CREDENTIALS"))
+        assertEquals("正在连接 Wi-Fi…", commandLabel("CONNECT"))
+        assertEquals("正在断开 Wi-Fi…", commandLabel("DISCONNECT"))
+        assertEquals("正在删除网络配置…", commandLabel("FORGET"))
+        assertEquals("正在刷新状态…", commandLabel("GET_STATUS"))
+        assertEquals("正在查询操作记录…", commandLabel("GET_OPERATION"))
+        assertEquals("正在同步操作结果…", commandLabel("ACK_OPERATION"))
+    }
+
+    @Test
+    fun pairingGuidanceNeverOffersAppConfirmationAndHandlesStaleBond() {
+        val waiting = pairingPresentation(
+            V1PairingState(V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION),
+            DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION,
+        )
+        assertEquals("等待手机确认配对", waiting?.title)
+        assertEquals(DeviceStatusTone.ATTENTION, waiting?.tone)
+        assertEquals(PairingSettingsAction.OPEN_SETTINGS, waiting?.settingsAction)
+
+        val stale = pairingPresentation(
+            V1PairingState(
+                phase = V1PairingPhase.FAILED,
+                failureReason = V1PairingFailureReason.STALE_BOND,
+                error = "现有 Bluetooth 绑定无法通过认证",
+            ),
+            DeviceConnectionPhase.FAILED,
+        )
+        assertEquals("旧绑定已失效", stale?.title)
+        assertEquals(PairingSettingsAction.RECOVER_BOND, stale?.settingsAction)
+        assertTrue(stale?.body?.contains("现有 Bluetooth 绑定无法通过认证") == true)
+
+        assertNull(
+            pairingPresentation(
+                V1PairingState(V1PairingPhase.AUTHENTICATED),
+                DeviceConnectionPhase.CONNECTED,
+            ),
+        )
+        assertEquals(
+            DeviceStatusTone.CONNECTED,
+            pairingPresentation(
+                V1PairingState(V1PairingPhase.AUTHENTICATED),
+                DeviceConnectionPhase.CONNECTING,
+            )?.tone,
+        )
+    }
+
+    @Test
+    fun errorBannerIsSuppressedOnlyForThePairingFailureItShows() {
+        val pairingError = "现有 Bluetooth 绑定无法通过认证"
+        val state = DeviceLinkUiState(
+            pairing = V1PairingState(
+                phase = V1PairingPhase.FAILED,
+                failureReason = V1PairingFailureReason.STALE_BOND,
+                error = pairingError,
+            ),
+            error = pairingError,
+        )
+        assertFalse(shouldShowErrorBanner(state))
+        assertTrue(shouldShowErrorBanner(state.copy(error = "另一个错误")))
+        assertFalse(shouldShowErrorBanner(state.copy(error = "")))
+        assertFalse(shouldShowErrorBanner(state.copy(error = null)))
+    }
+
+    @Test
+    fun rssiBarsUseFourStableBoundaries() {
+        assertEquals(4, rssiBars(-40))
+        assertEquals(4, rssiBars(-55))
+        assertEquals(3, rssiBars(-56))
+        assertEquals(3, rssiBars(-65))
+        assertEquals(2, rssiBars(-66))
+        assertEquals(2, rssiBars(-75))
+        assertEquals(1, rssiBars(-76))
+    }
+
+    @Test
+    fun deviceDisplayNameFallsBackWithoutLosingAddress() {
+        assertEquals("MicroTech 设备", deviceDisplayName(null))
+        assertEquals("MicroTech 设备", deviceDisplayName(candidate.copy(name = " ")))
+        assertEquals("Kitchen", deviceDisplayName(candidate))
+        assertEquals("AA:BB:CC:DD:EE:FF", deviceKey(candidate.address))
+        assertEquals("…:DD:EE:FF", shortAddress(candidate.address))
+    }
+
+    @Test
+    fun seenTimeUsesLocalTodayYesterdayAndAbsoluteDates() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val now = ZonedDateTime.of(2026, 10, 18, 17, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val today = ZonedDateTime.of(2026, 10, 18, 10, 30, 0, 0, zone).toInstant().toEpochMilli()
+        val yesterday = ZonedDateTime.of(2026, 10, 17, 23, 5, 0, 0, zone).toInstant().toEpochMilli()
+        val earlier = ZonedDateTime.of(2026, 3, 5, 9, 0, 0, 0, zone).toInstant().toEpochMilli()
+        val pastYear = ZonedDateTime.of(2025, 12, 31, 23, 0, 0, 0, zone).toInstant().toEpochMilli()
+
+        assertEquals("今天 10:30", formatSeenTime(today, now, zone, Locale.CHINA))
+        assertEquals("昨天 23:05", formatSeenTime(yesterday, now, zone, Locale.CHINA))
+        assertEquals("3月5日 09:00", formatSeenTime(earlier, now, zone, Locale.CHINA))
+        assertEquals("2025年12月31日 23:00", formatSeenTime(pastYear, now, zone, Locale.CHINA))
+    }
+
+    @Test
+    fun wifiLabelsStayHumanReadable() {
+        assertEquals("已连接", wifiStateLabel(WifiState.CONNECTED))
+        assertEquals("认证失败，请检查密码", wifiFailureLabel(WifiFailure.AUTHENTICATION))
+        assertEquals("开放网络", wifiSecurityLabel(WifiSecurity.OPEN))
+        assertEquals("保存网络凭据", operationLabel(Operation.SET_CREDENTIALS))
+        assertEquals("连接失败", connectionPhaseLabel(DeviceConnectionPhase.FAILED))
+    }
+
+    private fun wifi(state: WifiState, failure: WifiFailure, ssid: String): V1WifiStatus =
+        V1WifiStatus(state, failure, ssid.encodeToByteArray())
+}

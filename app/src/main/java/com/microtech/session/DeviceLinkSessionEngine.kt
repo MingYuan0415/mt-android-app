@@ -367,28 +367,19 @@ internal class DeviceLinkSessionEngine(
         if (progress.running) update { copy(provisioning = progress.copy(stage = ProvisionStage.INTERRUPTED)) }
     }
 
-    override fun provisionWifi(ssid: String, password: String, security: WifiSecurity) {
+    override fun provisionWifi(ssid: String, password: String, security: WifiSecurity, allowDisconnect: Boolean): Boolean {
         val snapshot = state.value
-        val wifi = snapshot.wifi ?: return
-        if (!foreground || !sessionSynced || !snapshot.hostReady || !snapshot.connected || snapshot.busy || slotOccupied() ||
-            snapshot.provisioning?.running == true || wifi.state !in setOf(WifiState.IDLE, WifiState.ERROR, WifiState.CONNECTED)
-        ) return
-        val progress = WifiProvision(ssid, ProvisionStage.SAVING, switching = wifi.state == WifiState.CONNECTED)
-        submitCredentials(ssid, password, security, progress)
-    }
-
-    override fun setCredentials(ssid: String, password: String, security: WifiSecurity) =
-        submitCredentials(ssid, password, security, null)
-
-    private fun submitCredentials(ssid: String, password: String, security: WifiSecurity, progress: WifiProvision?) {
+        if (!foreground || !sessionSynced || !snapshot.hostReady || !snapshot.canStartWifi) return false
+        if (snapshot.wifi?.state == WifiState.CONNECTED && !allowDisconnect) return false
         val validation = validateWifiCredentials(ssid, password, security)
         if (!validation.valid) {
             update {
                 copy(error = validation.ssidError ?: validation.passwordError)
             }
-            return
+            return false
         }
-        if (progress != null) update { copy(provisioning = progress) }
+        val progress = WifiProvision(ssid, ProvisionStage.SAVING, switching = allowDisconnect)
+        update { copy(provisioning = progress) }
         val ssidBytes = ssid.encodeToByteArray()
         val passwordBytes = if (security == WifiSecurity.OPEN) ByteArray(0) else password.encodeToByteArray()
         runCommand(
@@ -399,6 +390,7 @@ internal class DeviceLinkSessionEngine(
                 passwordBytes.fill(0)
             },
         ) { client.setCredentials(ssidBytes, passwordBytes, security) }
+        return true
     }
 
     override fun clearError() = update { copy(error = null) }
@@ -983,11 +975,15 @@ internal class DeviceLinkSessionEngine(
             if (refresh) refreshStatus(identity)
             if (!foreground || activeConnection != identity || state.value.operation != record) return
             update { copy(lastCommand = "ACK_OPERATION") }
-            client.ackOperation(record.operationId)
+            val acknowledged = client.ackOperation(record.operationId)
             if (activeConnection != identity || state.value.operation != record) return
             stopPolling()
-            lastAcknowledged = TerminalKey(identity, record.operationId)
             updateDeviceState(identity.address) { clearSlot() }
+            if (!acknowledged) {
+                interruptProvision()
+                return
+            }
+            lastAcknowledged = TerminalKey(identity, record.operationId)
             val current = state.value.provisioning ?: return
             if (!current.running || !foreground) return
             val next = current.acknowledged(record, state.value.wifi)

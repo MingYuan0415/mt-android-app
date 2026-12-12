@@ -47,7 +47,7 @@ fun DeviceLinkHomeScreen(
     onForget: () -> Unit,
     onGetOperation: () -> Unit,
     onAckOperation: (Long) -> Unit,
-    onProvisionWifi: (String, String, WifiSecurity) -> Unit,
+    onProvisionWifi: (String, String, WifiSecurity, Boolean) -> Boolean,
     onDismissProvision: () -> Unit = {},
     onSelectWifiNetwork: (String, WifiSecurity) -> Unit = { _, _ -> },
     onClearWifiNetworkSelection: () -> Unit = {},
@@ -57,7 +57,8 @@ fun DeviceLinkHomeScreen(
     val entry by nav.currentBackStackEntryAsState()
     val route = entry?.destination?.route ?: "home"
     val ready = hostState.bluetoothPermissionGranted && hostState.bluetoothEnabled
-    var configureAfterPairing by rememberSaveable { mutableStateOf(false) }
+    var configureAfterPairing by rememberSaveable { mutableStateOf<String?>(null) }
+    var retrySsid by remember(state.selectedDeviceAddress) { mutableStateOf("") }
     val go: (String) -> Unit = { target -> nav.navigate(target) { launchSingleTop = true } }
     val home: () -> Unit = { nav.popBackStack("home", false) }
     val discover: () -> Unit = {
@@ -84,9 +85,11 @@ fun DeviceLinkHomeScreen(
             else -> go("wifi")
         }
     }
-    LaunchedEffect(state.connected, state.wifi, configureAfterPairing, route) {
-        if (configureAfterPairing && state.connected && route == "home" && state.wifi != null) {
-            configureAfterPairing = false
+    LaunchedEffect(state.selectedDeviceAddress, state.connected, state.wifi, configureAfterPairing, route) {
+        if (configureAfterPairing?.equals(state.selectedDeviceAddress, true) == true &&
+            state.connected && route == "home" && state.wifi != null
+        ) {
+            configureAfterPairing = null
             if (state.wifi.profileSsid.isEmpty() && state.wifi.state == WifiState.IDLE) openWifi()
         }
     }
@@ -141,7 +144,7 @@ fun DeviceLinkHomeScreen(
                 exitTransition = { fadeOut(tween(150)) }) {
                 composable("home") {
                     DeviceOverviewScreen(state, ready, discover, retry, {
-                        configureAfterPairing = false
+                        configureAfterPairing = null
                         onDisconnectSession()
                     }, onOpenPairingSettings, onOpenBondSettings, openWifi, onConnectWifi, onGetOperation) { go("info") }
                 }
@@ -149,7 +152,7 @@ fun DeviceLinkHomeScreen(
                     DeviceDiscoveryScreen(state, hostState, onOpenHostSettings, onStartDeviceScan) { address ->
                         home()
                         if (!state.connected || !address.equals(state.selectedDeviceAddress, true)) {
-                            configureAfterPairing = !state.connected
+                            configureAfterPairing = address
                             onConnectDevice(address)
                         }
                     }
@@ -159,6 +162,7 @@ fun DeviceLinkHomeScreen(
                 }
                 composable("networks") {
                     NetworkList(state, retry, onStartScan, onGetOperation, onRefresh) { network ->
+                        retrySsid = ""
                         if (network == null) onClearWifiNetworkSelection()
                         else onSelectWifiNetwork(network.ssid.decodeToString(), network.security)
                         go("credentials")
@@ -166,15 +170,18 @@ fun DeviceLinkHomeScreen(
                 }
                 composable("credentials") {
                     key(state.selectedDeviceAddress) {
-                        Credentials(state, retry) { ssid, password, security ->
-                            onProvisionWifi(ssid, password, security)
-                            nav.navigate("result") { popUpTo("home") }
+                        Credentials(state, retry, retrySsid) { ssid, password, security, switching ->
+                            val started = onProvisionWifi(ssid, password, security, switching)
+                            if (started) nav.navigate("result") { popUpTo("home") }
+                            started
                         }
                     }
                 }
                 composable("result") {
                     BackHandler(onBack = exitResult)
                     ProvisionResult(state, retry, onGetOperation, networks, exitResult, {
+                        retrySsid = state.provisioning?.ssid.orEmpty()
+                        if (state.wifiSelection.selectedSecurity == WifiSecurity.OPEN) onClearWifiNetworkSelection()
                         onDismissProvision()
                         nav.navigate("credentials") { popUpTo("home") }
                     }, review = {

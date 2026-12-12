@@ -28,7 +28,9 @@ The engine serializes work. When both mutexes are needed, session work precedes 
 
 ## Wi-Fi provisioning
 
-One user confirmation starts [provisioning](WifiProvision.kt). Save the profile first. If the user agreed to switch and the device is still connected, disconnect Wi-Fi before connecting. Each step waits for a matching successful operation, refreshed status and ACK. The reported profile can differ from a live link after saving. Only a successful CONNECT with a matching connected snapshot completes setup. A different profile reports fallback. Backgrounding, link loss or a missing record stops automatic advancement. A query can recover an outstanding operation without repeating the write.
+One user confirmation starts [provisioning](WifiProvision.kt). If the device came online before submission, require the switch warning and confirmation before saving. Save the profile first. If the user agreed to switch and the device is still connected, disconnect Wi-Fi before connecting. Each step waits for a matching successful operation, refreshed status and an OK response to ACK_OPERATION. NOT_FOUND on a query or ACK clears the local slot and stops the sequence.
+
+The reported profile can differ from a live link after saving. Only a successful CONNECT with a matching connected snapshot completes setup. A different profile reports fallback. Backgrounding or link loss stops automatic advancement. A query can recover an outstanding operation without repeating the write.
 
 ## Test boundary
 

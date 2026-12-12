@@ -27,10 +27,6 @@ import com.microtech.link.v1.WifiSecurity
 import com.microtech.link.v1.WifiState
 import com.microtech.session.*
 
-internal val DeviceLinkSessionState.canStartWifi: Boolean get() = connected && !busy &&
-    operationPhase == DeviceOperationPhase.IDLE && provisioning?.running != true &&
-    wifi?.state in setOf(WifiState.IDLE, WifiState.ERROR, WifiState.CONNECTED)
-
 @Composable
 internal fun Recovery(state: DeviceLinkSessionState, query: () -> Unit) {
     Hint(stringResource(R.string.unconfirmed), centered = true)
@@ -146,11 +142,11 @@ internal fun NetworkList(state: DeviceLinkSessionState, retry: () -> Unit, scan:
 }
 
 @Composable
-internal fun Credentials(state: DeviceLinkSessionState, retry: () -> Unit,
-    submit: (String, String, WifiSecurity) -> Unit) {
+internal fun Credentials(state: DeviceLinkSessionState, retry: () -> Unit, retrySsid: String = "",
+    submit: (String, String, WifiSecurity, Boolean) -> Boolean) {
     if (!state.connected) return Disconnected(state, retry)
     val selected = state.wifiSelection.selectedSsid
-    var ssid by remember(selected) { mutableStateOf(selected.orEmpty()) }
+    var ssid by remember(selected) { mutableStateOf(selected ?: retrySsid) }
     var security by remember(selected) { mutableStateOf(state.wifiSelection.selectedSecurity ?: WifiSecurity.PERSONAL) }
     var password by remember { mutableStateOf("") }
     var visible by remember { mutableStateOf(false) }
@@ -158,13 +154,13 @@ internal fun Credentials(state: DeviceLinkSessionState, retry: () -> Unit,
     val validation = validateWifiCredentials(ssid, password, security)
     val secure = security == WifiSecurity.PERSONAL
     val switching = state.wifi?.state == WifiState.CONNECTED
-    val focus = remember { FocusRequester() }
+    val ssidFocus = remember { FocusRequester() }
+    val passwordFocus = remember { FocusRequester() }
     val manager = LocalFocusManager.current
     val send = {
         validate = true
-        if (validation.valid && state.canStartWifi) {
+        if (validation.valid && state.canStartWifi && submit(ssid, password, security, switching)) {
             manager.clearFocus()
-            submit(ssid, password, security)
             password = ""
             visible = false
         }
@@ -172,7 +168,7 @@ internal fun Credentials(state: DeviceLinkSessionState, retry: () -> Unit,
     Page("credentials", title = selected ?: stringResource(R.string.manual)) {
         if (selected == null) {
             val issue = validation.ssidError.takeIf { validate || ssid.isNotEmpty() }
-            OutlinedTextField(ssid, { ssid = it }, Modifier.fillMaxWidth().focusRequester(focus).testTag("wifi-ssid"),
+            OutlinedTextField(ssid, { ssid = it }, Modifier.fillMaxWidth().focusRequester(ssidFocus).testTag("wifi-ssid"),
                 label = { Text(stringResource(R.string.ssid)) }, singleLine = true, shape = MaterialTheme.shapes.medium,
                 isError = issue != null, supportingText = issue?.let { { Text(it) } },
                 keyboardOptions = KeyboardOptions(imeAction = if (secure) ImeAction.Next else ImeAction.Done),
@@ -189,12 +185,12 @@ internal fun Credentials(state: DeviceLinkSessionState, retry: () -> Unit,
                 stringResource(R.string.invalid_password)
             } else null
             OutlinedTextField(password, { password = it },
-                Modifier.fillMaxWidth().then(if (selected != null) Modifier.focusRequester(focus) else Modifier).testTag("wifi-password"),
+                Modifier.fillMaxWidth().focusRequester(passwordFocus).testTag("wifi-password"),
                 label = { Text(stringResource(R.string.password)) }, shape = MaterialTheme.shapes.medium, singleLine = true,
                 isError = issue != null, supportingText = issue?.let { { Text(it) } },
                 visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { send() }),
+                keyboardActions = KeyboardActions(onDone = { if (switching) manager.clearFocus() else send() }),
                 trailingIcon = {
                     IconButton({ visible = !visible }) {
                         Icon(if (visible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
@@ -206,7 +202,10 @@ internal fun Credentials(state: DeviceLinkSessionState, retry: () -> Unit,
         if (switching) Hint(stringResource(R.string.switch_warning))
         Primary(if (switching) stringResource(R.string.switch_wifi) else stringResource(R.string.join), "wifi-submit", state.canStartWifi, send)
     }
-    LaunchedEffect(selected) { if (selected == null || secure) focus.requestFocus() }
+    LaunchedEffect(selected) {
+        if (ssid.isEmpty()) ssidFocus.requestFocus()
+        else if (secure) passwordFocus.requestFocus()
+    }
 }
 
 @Composable

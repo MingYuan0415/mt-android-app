@@ -10,6 +10,7 @@ import com.microtech.link.v1.V1ScanNetwork
 import com.microtech.link.v1.V1WifiStatus
 import com.microtech.link.v1.WifiFailure
 import com.microtech.link.v1.WifiSecurity
+import com.microtech.link.v1.WifiState
 
 data class DeviceLinkHostState(
     val bluetoothPermissionGranted: Boolean = true,
@@ -61,6 +62,12 @@ data class DeviceLinkSessionState(
     val error: String? = null,
     val lastCommand: String? = null,
 ) {
+    val canStartWifi: Boolean get() = connected && !busy && operationPhase == DeviceOperationPhase.IDLE &&
+        provisioning?.running != true && when (wifi?.state) {
+            WifiState.IDLE, WifiState.ERROR, WifiState.CONNECTED -> true
+            else -> false
+        }
+
     val operationPhase: DeviceOperationPhase get() = when {
         recoveryRequired -> DeviceOperationPhase.RECOVERY_REQUIRED
         operation != null && operation.phase != OperationPhase.ACTIVE ->

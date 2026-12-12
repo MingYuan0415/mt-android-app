@@ -31,8 +31,8 @@ interface DeviceLinkSessionActions {
     fun forget()
     fun getOperation()
     fun ackOperation(operationId: Long)
-    fun provisionWifi(ssid: String, password: String, security: WifiSecurity)
+    /** Returns whether setup started. Only a switch confirmation authorizes a disconnect. */
+    fun provisionWifi(ssid: String, password: String, security: WifiSecurity, allowDisconnect: Boolean): Boolean
     fun dismissProvision()
-    fun setCredentials(ssid: String, password: String, security: WifiSecurity)
     fun clearError()
 }

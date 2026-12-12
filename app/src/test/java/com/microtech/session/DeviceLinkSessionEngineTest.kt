@@ -1138,7 +1138,7 @@ class DeviceLinkSessionEngineTest {
         engine.openSession(DeviceLinkHostState(true, true))
         peer.requests.clear()
 
-        engine.setCredentials("Home", "short", com.microtech.link.v1.WifiSecurity.PERSONAL)
+        assertFalse(engine.provisionWifi("Home", "short", WifiSecurity.PERSONAL, allowDisconnect = false))
         advanceUntilIdle()
 
         assertTrue(peer.requests.none { (it[0].toInt() and 0xff) == V1Contract.SET_CREDENTIALS })
@@ -1550,7 +1550,7 @@ class DeviceLinkSessionEngineTest {
         assertTrue(engine.state.value.connected)
     }
 
-    private inner class ProvisionPeer(connected: Boolean = false) {
+    private inner class ProvisionPeer(connected: Boolean = false, allowDisconnect: Boolean = connected) {
         var status = if (connected) "0500034f6c64" else "020000"
         var terminal: String? = null
         var ack = "890100"
@@ -1571,11 +1571,11 @@ class DeviceLinkSessionEngineTest {
 
         init {
             engine.openSession(DeviceLinkHostState())
-            submit()
+            submit(allowDisconnect)
         }
 
-        fun submit() {
-            engine.provisionWifi("Home", "password", WifiSecurity.PERSONAL)
+        fun submit(allowDisconnect: Boolean = false) {
+            engine.provisionWifi("Home", "password", WifiSecurity.PERSONAL, allowDisconnect)
             dispatcher.scheduler.runCurrent()
         }
 
@@ -1597,6 +1597,36 @@ class DeviceLinkSessionEngineTest {
             complete(5, "050004486f6d65")
             assertEquals(ProvisionStage.CONNECTED, stage)
             assertEquals(listOf(4, 5), writes)
+        }
+    }
+
+    @Test
+    fun becomingConnectedWithoutSwitchConsentNeverDisconnects() = runTest(dispatcher) {
+        with(ProvisionPeer(connected = true, allowDisconnect = false)) {
+            assertNull(stage)
+            assertTrue(writes.isEmpty())
+            submit(allowDisconnect = true)
+            assertEquals(listOf(4), writes)
+        }
+        with(ProvisionPeer()) {
+            complete(4, "050004486f6d65")
+            assertEquals(ProvisionStage.INTERRUPTED, stage)
+            assertEquals(listOf(4), writes)
+        }
+    }
+
+    @Test
+    fun missingAckStopsAtEachProvisionStep() = runTest(dispatcher) {
+        val steps = listOf(4 to "050004486f6d65", 6 to "020004486f6d65", 5 to "050004486f6d65")
+        for (missing in steps.indices) {
+            with(ProvisionPeer(true)) {
+                steps.take(missing).forEach { (opcode, snapshot) -> complete(opcode, snapshot) }
+                ack = "890104"
+                complete(steps[missing].first, steps[missing].second)
+                assertEquals(ProvisionStage.INTERRUPTED, stage)
+                assertEquals(steps.take(missing + 1).map { it.first }, writes)
+                assertEquals(DeviceOperationPhase.IDLE, engine.state.value.operationPhase)
+            }
         }
     }
 

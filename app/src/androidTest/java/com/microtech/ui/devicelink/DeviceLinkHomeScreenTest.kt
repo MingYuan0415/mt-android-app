@@ -8,6 +8,7 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -17,6 +18,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.text.AnnotatedString
@@ -77,7 +79,7 @@ class DeviceLinkHomeScreenTest {
         var onForget: () -> Unit = {}
         var onGetOperation: () -> Unit = {}
         var onAckOperation: (Long) -> Unit = {}
-        var onProvisionWifi: (String, String, WifiSecurity) -> Unit = { _, _, _ -> }
+        var onProvisionWifi: (String, String, WifiSecurity, Boolean) -> Boolean = { _, _, _, _ -> true }
         var onSelectWifiNetwork: (String, WifiSecurity) -> Unit = { _, _ -> }
         var onClearWifiNetworkSelection: () -> Unit = {}
         var onClearError: () -> Unit = {}
@@ -161,10 +163,12 @@ class DeviceLinkHomeScreenTest {
     fun oneConfirmationSubmitsAndLeavesNoPasswordFieldOnBack() {
         val calls = mutableListOf<String>()
         render(connectedState(saved), callbacks = TestCallbacks().apply {
-            onProvisionWifi = { ssid, password, security ->
+            onProvisionWifi = { ssid, password, security, switching ->
+                assertTrue(switching)
                 assertEquals("password", password)
                 assertEquals(WifiSecurity.PERSONAL, security)
                 calls += ssid
+                true
             }
         })
         click("nav-wifi")
@@ -172,6 +176,8 @@ class DeviceLinkHomeScreenTest {
         click("manual")
         composeRule.onNodeWithTag("wifi-ssid").performTextInput("Studio")
         composeRule.onNodeWithTag("wifi-password").performTextInput("password")
+        composeRule.onNodeWithTag("wifi-password").performImeAction()
+        assertTrue(calls.isEmpty())
         composeRule.onNodeWithText("更换网络时", substring = true).performScrollTo().assertIsDisplayed()
         click("wifi-submit")
         composeRule.onNodeWithTag("wifi-password").assertDoesNotExist()
@@ -181,9 +187,54 @@ class DeviceLinkHomeScreenTest {
     }
 
     @Test
+    fun changedWifiStateKeepsInputUntilSwitchIsConfirmed() {
+        val snapshot = androidx.compose.runtime.mutableStateOf(connectedState())
+        val attempts = mutableListOf<Boolean>()
+        render(snapshot.value, callbacks = TestCallbacks().apply {
+            onProvisionWifi = { _, password, _, switching ->
+                attempts += switching
+                assertEquals("password", password)
+                snapshot.value = connectedState(saved)
+                switching
+            }
+        }) { snapshot.value }
+        manual()
+        composeRule.onNodeWithTag("wifi-ssid").performTextInput("Studio")
+        composeRule.onNodeWithTag("wifi-password").performTextInput("password")
+        click("wifi-submit")
+        composeRule.onNodeWithTag("result").assertDoesNotExist()
+        composeRule.onNodeWithText("更换网络时", substring = true).performScrollTo().assertIsDisplayed()
+        click("wifi-submit")
+        assertEquals(listOf(false, true), attempts)
+        composeRule.onNodeWithTag("result").assertIsDisplayed()
+    }
+
+    @Test
+    fun authenticationRetryKeepsManualNetworkButClearsPassword() {
+        val snapshot = androidx.compose.runtime.mutableStateOf(connectedState())
+        render(snapshot.value, callbacks = TestCallbacks().apply {
+            onProvisionWifi = { ssid, _, _, _ ->
+                snapshot.value = snapshot.value.copy(provisioning = WifiProvision(
+                    ssid, ProvisionStage.FAILED, failure = WifiFailure.AUTHENTICATION,
+                ))
+                true
+            }
+        }) { snapshot.value }
+        manual()
+        composeRule.onNodeWithTag("wifi-ssid").performTextInput("Studio")
+        composeRule.onNodeWithTag("wifi-password").performTextInput("password")
+        click("wifi-submit")
+        click("edit-password")
+        composeRule.onNodeWithTag("wifi-ssid").assert(
+            SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("Studio")),
+        )
+        composeRule.onNodeWithTag("wifi-password").assert(emptyInput).assertIsFocused()
+    }
+
+    @Test
     fun passwordIsNeverRestored() {
         val restore = StateRestorationTester(composeRule)
-        restore.setContent { MicroTechTheme { Credentials(connectedState(), {}) { _, _, _ -> } } }
+        restore.setContent { MicroTechTheme { Credentials(connectedState(), {}) { _, _, _, _ -> true } } }
         composeRule.onNodeWithTag("wifi-password").performTextInput("password")
         restore.emulateSavedInstanceStateRestore()
         composeRule.onNodeWithTag("wifi-password").assert(emptyInput)
@@ -203,7 +254,7 @@ class DeviceLinkHomeScreenTest {
     @Test
     fun invalidPasswordCannotSubmit() {
         var calls = 0
-        render(connectedState(), callbacks = TestCallbacks().apply { onProvisionWifi = { _, _, _ -> calls++ } })
+        render(connectedState(), callbacks = TestCallbacks().apply { onProvisionWifi = { _, _, _, _ -> calls++; true } })
         manual()
         composeRule.onNodeWithTag("wifi-ssid").performTextInput("Home")
         composeRule.onNodeWithTag("wifi-password").performTextInput("1234")
@@ -218,11 +269,13 @@ class DeviceLinkHomeScreenTest {
         composeRule.setContent {
             Credentials(connectedState().copy(wifiSelection = WifiNetworkSelectionState(
                 selectedSsid = "Guest", selectedSecurity = WifiSecurity.OPEN,
-            )), {}) { ssid, password, security ->
+            )), {}) { ssid, password, security, switching ->
+                assertFalse(switching)
                 assertEquals("Guest", ssid)
                 assertEquals("", password)
                 assertEquals(WifiSecurity.OPEN, security)
                 called = true
+                true
             }
         }
         composeRule.onNodeWithTag("wifi-password").assertDoesNotExist()
@@ -294,6 +347,23 @@ class DeviceLinkHomeScreenTest {
         composeRule.onNodeWithText("Study").performScrollTo().performClick()
         composeRule.onNodeWithTag("confirm").performClick()
         assertEquals(listOf(otherAddress), connected)
+    }
+
+    @Test
+    fun switchingWaitsForTheSelectedDeviceBeforeStartingSetup() {
+        val snapshot = androidx.compose.runtime.mutableStateOf(connectedState(devices = candidates))
+        val scanned = mutableListOf<String?>()
+        render(snapshot.value, callbacks = TestCallbacks().apply {
+            onStartScan = { scanned += snapshot.value.selectedDeviceAddress }
+        }) { snapshot.value }
+        click("device-switcher")
+        composeRule.onNodeWithText("Study").performScrollTo().performClick()
+        composeRule.onNodeWithTag("confirm").performClick()
+        composeRule.onNodeWithTag("device-screen").assertIsDisplayed()
+        assertTrue(scanned.isEmpty())
+        composeRule.runOnIdle { snapshot.value = snapshot.value.copy(selectedDeviceAddress = otherAddress) }
+        composeRule.onNodeWithTag("networks").assertIsDisplayed()
+        assertEquals(listOf(otherAddress), scanned)
     }
 
     @Test
@@ -459,8 +529,10 @@ class DeviceLinkHomeScreenTest {
                 snapshot.value = snapshot.value.copy(wifiSelection = snapshot.value.wifiSelection.copy(
                     selectedSsid = ssid, selectedSecurity = security))
             }
-            onProvisionWifi = { ssid, _, _ ->
+            onProvisionWifi = { ssid, _, _, switching ->
+                assertFalse(switching)
                 snapshot.value = snapshot.value.copy(provisioning = WifiProvision(ssid, ProvisionStage.SAVING))
+                true
             }
         }
         render(snapshot.value, callbacks = callbacks) { snapshot.value }

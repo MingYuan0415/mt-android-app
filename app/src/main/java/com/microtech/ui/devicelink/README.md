@@ -8,7 +8,9 @@
 
 The host requests permissions when the user adds a device. [Discovery](DeviceDiscoveryScreen.kt) scans once and only connects on selection. Switching a connected device requires confirmation. Android handles pairing. The host preserves navigation across temporary unbinding. A failed session can be retried.
 
-[Overview](DeviceOverviewScreen.kt) separates Bluetooth and device Wi-Fi. The [Wi-Fi flow](DeviceWifiScreen.kt) starts a scan on entry, labels old results, and submits credentials once to the session. Keep passwords local and clear them on submit, open security, device switch or exit. Never restore passwords. The user can return home during provisioning or query an unresolved result directly. [Settings](DeviceSettingsScreen.kt) groups background retention, device information, diagnostics and bond replacement. Clearing Wi-Fi removes all saved networks.
+[Overview](DeviceOverviewScreen.kt) separates Bluetooth and device Wi-Fi. A newly selected device without a saved network opens the [Wi-Fi flow](DeviceWifiScreen.kt) after synchronization. Scan once on entry and label old results. When switching networks, the keyboard action dismisses the keyboard. Only the switch button authorizes a disconnect. Keep the form open if the session declines to start. Clear passwords on accepted submission, open security, device switch or exit. An authentication retry reuses the network name and never restores the password.
+
+The user can return home during provisioning or query an unresolved result directly. [Settings](DeviceSettingsScreen.kt) groups background retention, device information, diagnostics and bond replacement. Clearing Wi-Fi removes all saved networks.
 
 ## Test boundary
 

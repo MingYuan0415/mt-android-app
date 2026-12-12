@@ -51,6 +51,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.microtech.link.v1.V1DeviceCandidate
 import com.microtech.link.v1.V1ScanNetwork
+import com.microtech.session.DeviceConnectionPhase
+import com.microtech.session.DeviceLinkSessionState
 import com.microtech.ui.theme.DeviceStatusTone
 import com.microtech.ui.theme.deviceStatusColors
 import java.util.Locale
@@ -199,7 +201,7 @@ fun DeviceSignalBadge(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ConnectionHero(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     presentation: ConnectionPresentation,
     candidate: V1DeviceCandidate?,
     onPrimary: () -> Unit,
@@ -256,7 +258,9 @@ fun ConnectionHero(
                             !hasDevice -> "打开设备上的配对窗口，然后开始扫描。"
                             state.connected -> "设备连接正常，可以管理它的 Wi-Fi 网络。"
                             presentation.phaseLabel == "连接失败" -> "连接没有完成，请重试或更换设备。"
-                            presentation.canCancel -> "请在手机上完成系统配对确认。"
+                            state.connectionPhase == DeviceConnectionPhase.CONNECTING ->
+                                "连接并同步设备状态后即可管理 Wi-Fi。"
+                            presentation.canCancel -> "请在手机和设备上完成配对确认。"
                             else -> "连接后可以查看设备状态并配置 Wi-Fi。"
                         },
                         style = MaterialTheme.typography.bodyMedium,

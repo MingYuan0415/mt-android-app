@@ -1,5 +1,6 @@
-package com.microtech.link.v1
+package com.microtech.session
 
+import com.microtech.link.v1.V1PairingFailureReason
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow

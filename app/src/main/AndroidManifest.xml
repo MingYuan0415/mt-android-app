@@ -33,7 +33,7 @@
             </intent-filter>
         </activity>
         <service
-            android:name=".ui.devicelink.DeviceLinkSessionService"
+            android:name=".session.DeviceLinkSessionService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice"
             android:stopWithTask="false" />

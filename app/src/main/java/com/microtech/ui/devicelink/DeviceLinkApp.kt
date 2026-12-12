@@ -23,6 +23,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.microtech.R
+import com.microtech.session.DeviceLinkHostState
+import com.microtech.session.DeviceLinkSessionRepository
+import com.microtech.session.DeviceLinkSessionState
 
 @Composable
 fun DeviceLinkApp(
@@ -39,11 +42,11 @@ fun DeviceLinkApp(
         session?.onHostStateChanged(hostState)
     }
     val state by session?.state?.collectAsStateWithLifecycle()
-        ?: remember { mutableStateOf(DeviceLinkUiState()) }
-    if (session == null) {
+        ?: remember { mutableStateOf(DeviceLinkSessionState()) }
+    if (session == null || state.sessionUnavailable) {
         SessionLoadingScreen(
-            message = sessionUnavailableMessage,
-            onRetry = onRetrySession,
+            message = if (session == null) sessionUnavailableMessage else state.error ?: "设备会话已停止",
+            onRetry = if (session == null) onRetrySession else session::retrySession,
         )
         return
     }
@@ -57,7 +60,6 @@ fun DeviceLinkApp(
         },
         onOpenPairingSettings = onOpenPairingSettings,
         onConnect = session::connectSelected,
-        onSelectDevice = session::selectDevice,
         onConnectDevice = session::connect,
         onConnectWifi = session::connectWifi,
         onDisconnectWifi = session::disconnectWifi,
@@ -65,7 +67,6 @@ fun DeviceLinkApp(
         onGetOperation = session::getOperation,
         onAckOperation = session::ackOperation,
         onStartDeviceScan = session::startDeviceScan,
-        onConnectSelected = session::connectSelected,
         onRefresh = session::refresh,
         onStartScan = session::startWifiScan,
         onSelectWifiNetwork = session::selectWifiNetwork,

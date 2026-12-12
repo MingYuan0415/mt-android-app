@@ -63,6 +63,9 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.microtech.R
 import com.microtech.link.v1.WifiSecurity
+import com.microtech.session.DeviceConnectionPhase
+import com.microtech.session.DeviceLinkHostState
+import com.microtech.session.DeviceLinkSessionState
 import com.microtech.ui.theme.DeviceStatusTone
 import com.microtech.ui.theme.MicroTechTheme
 import com.microtech.ui.theme.deviceStatusColors
@@ -82,16 +85,14 @@ private val deviceLinkDestinations = listOf(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DeviceLinkHomeScreen(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     hostState: DeviceLinkHostState,
     onOpenHostSettings: () -> Unit,
     onOpenBondSettings: () -> Unit,
     onOpenPairingSettings: () -> Unit = {},
     onConnect: () -> Unit,
-    onSelectDevice: (String) -> Unit,
-    onConnectDevice: ((String) -> Unit)? = null,
+    onConnectDevice: (String) -> Unit,
     onStartDeviceScan: () -> Unit = {},
-    onConnectSelected: () -> Unit = {},
     onRefresh: () -> Unit,
     onStartScan: () -> Unit,
     onKeepConnected: (Boolean) -> Unit = {},
@@ -112,10 +113,6 @@ fun DeviceLinkHomeScreen(
     var pickerOpen by remember { mutableStateOf(false) }
     var pickerAutoScan by remember { mutableStateOf(false) }
 
-    val connectDevice: (String) -> Unit = onConnectDevice ?: { address ->
-        onSelectDevice(address)
-        onConnectSelected()
-    }
     val openPicker: (Boolean) -> Unit = { autoScan ->
         pickerAutoScan = autoScan
         pickerOpen = true
@@ -248,7 +245,7 @@ fun DeviceLinkHomeScreen(
             onConnectDevice = { address ->
                 pickerOpen = false
                 pickerAutoScan = false
-                connectDevice(address)
+                onConnectDevice(address)
                 navigateTo("device")
             },
             onOpenBondSettings = onOpenBondSettings,
@@ -259,7 +256,7 @@ fun DeviceLinkHomeScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DeviceLinkScaffold(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     hostReady: Boolean,
     hostState: DeviceLinkHostState,
     currentRoute: String?,
@@ -358,7 +355,7 @@ private fun DeviceLinkScaffold(
 @Composable
 private fun DeviceLinkNavHost(
     navController: NavHostController,
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     hostReady: Boolean,
     onOpenPicker: (Boolean) -> Unit,
     onConnect: () -> Unit,
@@ -435,7 +432,7 @@ private fun DeviceLinkNavHost(
 
 @Composable
 private fun DeviceSwitcherChip(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     hostReady: Boolean,
     onClick: () -> Unit,
 ) {
@@ -626,12 +623,12 @@ private fun GateStep(done: Boolean, text: String) {
 private fun DeviceLinkShellPhonePreview() {
     MicroTechTheme {
         DeviceLinkHomeScreen(
-            state = DeviceLinkUiState(),
+            state = DeviceLinkSessionState(),
             hostState = DeviceLinkHostState(true, true),
             onOpenHostSettings = {},
             onOpenBondSettings = {},
             onConnect = {},
-            onSelectDevice = {},
+            onConnectDevice = {},
             onRefresh = {},
             onStartScan = {},
             onConnectWifi = {},
@@ -650,12 +647,12 @@ private fun DeviceLinkShellPhonePreview() {
 private fun DeviceLinkShellWidePreview() {
     MicroTechTheme {
         DeviceLinkHomeScreen(
-            state = DeviceLinkUiState(),
+            state = DeviceLinkSessionState(),
             hostState = DeviceLinkHostState(true, true),
             onOpenHostSettings = {},
             onOpenBondSettings = {},
             onConnect = {},
-            onSelectDevice = {},
+            onConnectDevice = {},
             onRefresh = {},
             onStartScan = {},
             onConnectWifi = {},

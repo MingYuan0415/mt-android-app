@@ -5,12 +5,16 @@ import com.microtech.link.v1.OperationPhase
 import com.microtech.link.v1.V1DeviceCandidate
 import com.microtech.link.v1.V1Info
 import com.microtech.link.v1.V1PairingFailureReason
-import com.microtech.link.v1.V1PairingPhase
-import com.microtech.link.v1.V1PairingState
 import com.microtech.link.v1.V1WifiStatus
 import com.microtech.link.v1.WifiFailure
 import com.microtech.link.v1.WifiSecurity
 import com.microtech.link.v1.WifiState
+import com.microtech.session.DeviceConnectionPhase
+import com.microtech.session.DeviceLinkSessionState
+import com.microtech.session.DeviceOperationPhase
+import com.microtech.session.V1PairingPhase
+import com.microtech.session.V1PairingState
+import com.microtech.session.WifiScanPhase
 import com.microtech.ui.theme.DeviceStatusTone
 import java.time.Instant
 import java.time.LocalDate
@@ -41,7 +45,7 @@ data class ConnectionPresentation(
  * Kept pure so the state-to-copy matrix can be unit tested without Compose.
  */
 fun connectionPresentation(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     hostReady: Boolean,
 ): ConnectionPresentation {
     val pairingVisible = state.pairing.phase != V1PairingPhase.IDLE ||
@@ -87,7 +91,11 @@ fun connectionPresentation(
             showPairingGuidance = false,
         )
         state.connectionPhase == DeviceConnectionPhase.CONNECTING -> ConnectionPresentation(
-            phaseLabel = "正在连接",
+            phaseLabel = when {
+                state.pairing.phase == V1PairingPhase.AUTHENTICATED -> "正在同步设备"
+                state.lastCommand?.startsWith("RECONNECT") == true -> "正在恢复连接"
+                else -> "正在连接"
+            },
             tone = DeviceStatusTone.WORKING,
             primaryAction = ConnectionPrimaryAction.CONNECT,
             primaryLabel = "正在连接…",
@@ -283,12 +291,16 @@ data class OperationActivity(
 )
 
 /** A single operation surface shared by the device, Wi-Fi and settings screens. */
-fun operationActivity(state: DeviceLinkUiState): OperationActivity? {
+fun operationActivity(state: DeviceLinkSessionState): OperationActivity? {
     if (state.busy) {
         return OperationActivity(
             label = commandLabel(state.lastCommand),
             waitingForDevice = false,
         )
+    }
+    if (state.recoveryRequired) return OperationActivity("操作结果待查询", waitingForDevice = false)
+    if (state.operationPhase == DeviceOperationPhase.TERMINAL_PENDING_ACK) {
+        return OperationActivity("操作已完成，等待确认", waitingForDevice = false)
     }
     val operation = state.operation
     if (operation != null && operation.phase == OperationPhase.ACTIVE) {
@@ -309,6 +321,7 @@ fun operationActivity(state: DeviceLinkUiState): OperationActivity? {
 fun commandLabel(command: String?): String = when {
     command == null -> "正在处理…"
     command.startsWith("RECONNECT") -> "正在恢复连接…"
+    command == "CONNECT_DEVICE" -> "正在连接设备…"
     command == "BLE_SCAN" -> "正在扫描设备…"
     command == "SCAN" -> "正在扫描 Wi-Fi 网络…"
     command == "SET_CREDENTIALS" -> "正在保存网络凭据…"
@@ -402,19 +415,19 @@ fun pairingPresentation(
 }
 
 /** Suppress the global banner when the pairing card already carries the same message. */
-fun shouldShowErrorBanner(state: DeviceLinkUiState): Boolean {
+fun shouldShowErrorBanner(state: DeviceLinkSessionState): Boolean {
     val error = state.error ?: return false
     if (error.isBlank()) return false
     return !(state.pairing.phase == V1PairingPhase.FAILED && error == state.pairing.error)
 }
 
-fun shouldShowPairingNotice(state: DeviceLinkUiState): Boolean =
+fun shouldShowPairingNotice(state: DeviceLinkSessionState): Boolean =
     state.pairing.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION ||
         state.pairing.phase == V1PairingPhase.FAILED ||
         state.connectionPhase == DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION ||
         state.connectionPhase == DeviceConnectionPhase.WAITING_FOR_DEVICE_CONFIRMATION
 
-fun selectedCandidate(state: DeviceLinkUiState): V1DeviceCandidate? {
+fun selectedCandidate(state: DeviceLinkSessionState): V1DeviceCandidate? {
     val address = state.selectedDeviceAddress ?: return null
     return state.knownDevices[deviceKey(address)]?.candidate
         ?: state.devices.firstOrNull { it.address.equals(address, ignoreCase = true) }

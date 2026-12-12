@@ -1,0 +1,87 @@
+package com.microtech.session
+
+import com.microtech.link.v1.OperationCompleteResult
+import com.microtech.link.v1.OperationPhase
+import com.microtech.link.v1.ScanCompleteResult
+import com.microtech.link.v1.V1DeviceCandidate
+import com.microtech.link.v1.V1Info
+import com.microtech.link.v1.V1OperationRecord
+import com.microtech.link.v1.V1ScanNetwork
+import com.microtech.link.v1.V1WifiStatus
+import com.microtech.link.v1.WifiFailure
+import com.microtech.link.v1.WifiSecurity
+
+data class DeviceLinkHostState(
+    val bluetoothPermissionGranted: Boolean = true,
+    val bluetoothEnabled: Boolean = true,
+    val shouldOpenPermissionSettings: Boolean = false,
+)
+
+enum class DeviceScanPhase { IDLE, SCANNING, COMPLETE, FAILED }
+
+enum class DeviceConnectionPhase {
+    IDLE,
+    DEVICE_SELECTED,
+    CONNECTING,
+    WAITING_FOR_SYSTEM_CONFIRMATION,
+    WAITING_FOR_DEVICE_CONFIRMATION,
+    CONNECTED,
+    DISCONNECTING,
+    FAILED,
+}
+
+data class KnownDeviceMetadata(
+    val candidate: V1DeviceCandidate,
+    val lastSeenAtMillis: Long,
+)
+
+data class DeviceLinkSessionState(
+    val sessionUnavailable: Boolean = false,
+    val recoveryRequired: Boolean = false,
+    val hostReady: Boolean = false,
+    val connected: Boolean = false,
+    val busy: Boolean = false,
+    val deviceScanInProgress: Boolean = false,
+    val scanPhase: DeviceScanPhase = DeviceScanPhase.IDLE,
+    val connectionPhase: DeviceConnectionPhase = DeviceConnectionPhase.IDLE,
+    val keepConnected: Boolean = false,
+    val devices: List<V1DeviceCandidate> = emptyList(),
+    val knownDevices: Map<String, KnownDeviceMetadata> = emptyMap(),
+    val selectedDeviceAddress: String? = null,
+    val info: V1Info? = null,
+    val wifi: V1WifiStatus? = null,
+    val operation: V1OperationRecord? = null,
+    val pendingOperationId: Long? = null,
+    val bondReplacementInProgress: Boolean = false,
+    val lastScan: ScanCompleteResult? = null,
+    val lastOperation: OperationCompleteResult? = null,
+    val wifiSelection: WifiNetworkSelectionState = WifiNetworkSelectionState(),
+    val pairing: V1PairingState = V1PairingState(),
+    val error: String? = null,
+    val lastCommand: String? = null,
+) {
+    val operationPhase: DeviceOperationPhase get() = when {
+        recoveryRequired -> DeviceOperationPhase.RECOVERY_REQUIRED
+        operation != null && operation.phase != OperationPhase.ACTIVE ->
+            DeviceOperationPhase.TERMINAL_PENDING_ACK
+        operation != null || pendingOperationId != null -> DeviceOperationPhase.ACTIVE
+        else -> DeviceOperationPhase.IDLE
+    }
+}
+
+enum class WifiScanPhase {
+    IDLE,
+    SCANNING,
+    COMPLETE,
+    FAILED,
+    INTERRUPTED,
+}
+
+data class WifiNetworkSelectionState(
+    val networks: List<V1ScanNetwork> = emptyList(),
+    val selectedSsid: String? = null,
+    val selectedSecurity: WifiSecurity? = null,
+    val phase: WifiScanPhase = WifiScanPhase.IDLE,
+    val scannedAtMillis: Long? = null,
+    val failure: WifiFailure? = null,
+)

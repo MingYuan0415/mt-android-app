@@ -1,7 +1,5 @@
-package com.microtech.ui.devicelink
+package com.microtech.session
 
-import com.microtech.link.v1.V1PairingPhase
-import com.microtech.link.v1.V1PairingState
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -11,7 +9,7 @@ class DeviceLinkSessionServiceTest {
         assertEquals(
             "正在配对",
             deviceLinkNotificationPhaseText(
-                DeviceLinkUiState(
+                DeviceLinkSessionState(
                     selectedDeviceAddress = "AA:BB:CC:DD:EE:FF",
                     pairing = V1PairingState(V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION),
                 ),
@@ -20,7 +18,7 @@ class DeviceLinkSessionServiceTest {
         assertEquals(
             "正在恢复连接",
             deviceLinkNotificationPhaseText(
-                DeviceLinkUiState(
+                DeviceLinkSessionState(
                     connectionPhase = DeviceConnectionPhase.CONNECTING,
                     lastCommand = "RECONNECT 1",
                 ),
@@ -29,7 +27,7 @@ class DeviceLinkSessionServiceTest {
         assertEquals(
             "已连接设备",
             deviceLinkNotificationPhaseText(
-                DeviceLinkUiState(
+                DeviceLinkSessionState(
                     connected = true,
                     connectionPhase = DeviceConnectionPhase.CONNECTED,
                 ),
@@ -38,13 +36,13 @@ class DeviceLinkSessionServiceTest {
         assertEquals(
             "连接失败",
             deviceLinkNotificationPhaseText(
-                DeviceLinkUiState(connectionPhase = DeviceConnectionPhase.FAILED),
+                DeviceLinkSessionState(connectionPhase = DeviceConnectionPhase.FAILED),
             ),
         )
         assertEquals(
             "正在配对",
             deviceLinkNotificationPhaseText(
-                DeviceLinkUiState(
+                DeviceLinkSessionState(
                     connected = true,
                     pairing = V1PairingState(V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION),
                 ),

@@ -5,12 +5,16 @@ import com.microtech.link.v1.OperationPhase
 import com.microtech.link.v1.V1DeviceCandidate
 import com.microtech.link.v1.V1OperationRecord
 import com.microtech.link.v1.V1PairingFailureReason
-import com.microtech.link.v1.V1PairingPhase
-import com.microtech.link.v1.V1PairingState
 import com.microtech.link.v1.V1WifiStatus
 import com.microtech.link.v1.WifiFailure
 import com.microtech.link.v1.WifiSecurity
 import com.microtech.link.v1.WifiState
+import com.microtech.session.DeviceConnectionPhase
+import com.microtech.session.DeviceLinkSessionState
+import com.microtech.session.V1PairingPhase
+import com.microtech.session.V1PairingState
+import com.microtech.session.WifiNetworkSelectionState
+import com.microtech.session.WifiScanPhase
 import com.microtech.ui.theme.DeviceStatusTone
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -26,7 +30,7 @@ class DeviceLinkPresentationTest {
 
     @Test
     fun connectionPresentationOffersFindDeviceWhenNothingSelected() {
-        val presentation = connectionPresentation(DeviceLinkUiState(), hostReady = true)
+        val presentation = connectionPresentation(DeviceLinkSessionState(), hostReady = true)
         assertEquals(ConnectionPrimaryAction.FIND_DEVICE, presentation.primaryAction)
         assertEquals("查找附近设备", presentation.primaryLabel)
         assertEquals(DeviceStatusTone.IDLE, presentation.tone)
@@ -34,7 +38,7 @@ class DeviceLinkPresentationTest {
 
     @Test
     fun connectionPresentationOffersConnectForSelectedDevice() {
-        val state = DeviceLinkUiState(
+        val state = DeviceLinkSessionState(
             selectedDeviceAddress = candidate.address,
             connectionPhase = DeviceConnectionPhase.DEVICE_SELECTED,
         )
@@ -46,7 +50,7 @@ class DeviceLinkPresentationTest {
     @Test
     fun connectingAndPairingAreWorkingAndAttentionStates() {
         val connecting = connectionPresentation(
-            DeviceLinkUiState(
+            DeviceLinkSessionState(
                 selectedDeviceAddress = candidate.address,
                 connectionPhase = DeviceConnectionPhase.CONNECTING,
             ),
@@ -56,7 +60,7 @@ class DeviceLinkPresentationTest {
         assertTrue(connecting.canCancel)
 
         val pairing = connectionPresentation(
-            DeviceLinkUiState(
+            DeviceLinkSessionState(
                 selectedDeviceAddress = candidate.address,
                 connectionPhase = DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION,
             ),
@@ -70,14 +74,14 @@ class DeviceLinkPresentationTest {
     @Test
     fun connectedOffersWifiManagementAndFailedOffersRetry() {
         val connected = connectionPresentation(
-            DeviceLinkUiState(selectedDeviceAddress = candidate.address, connected = true),
+            DeviceLinkSessionState(selectedDeviceAddress = candidate.address, connected = true),
             hostReady = true,
         )
         assertEquals(ConnectionPrimaryAction.MANAGE_WIFI, connected.primaryAction)
         assertEquals(DeviceStatusTone.CONNECTED, connected.tone)
 
         val failed = connectionPresentation(
-            DeviceLinkUiState(
+            DeviceLinkSessionState(
                 selectedDeviceAddress = candidate.address,
                 connectionPhase = DeviceConnectionPhase.FAILED,
             ),
@@ -90,7 +94,7 @@ class DeviceLinkPresentationTest {
 
     @Test
     fun bondReplacementIsAttentionStateWithFindDeviceAction() {
-        val state = DeviceLinkUiState(bondReplacementInProgress = true)
+        val state = DeviceLinkSessionState(bondReplacementInProgress = true)
         val presentation = connectionPresentation(state, hostReady = true)
         assertEquals(DeviceStatusTone.ATTENTION, presentation.tone)
         assertEquals(ConnectionPrimaryAction.FIND_DEVICE, presentation.primaryAction)
@@ -151,10 +155,10 @@ class DeviceLinkPresentationTest {
 
     @Test
     fun operationActivityPrioritizesCommandThenDeviceThenScan() {
-        val busy = DeviceLinkUiState(busy = true, lastCommand = "RECONNECT 2")
+        val busy = DeviceLinkSessionState(busy = true, lastCommand = "RECONNECT 2")
         assertEquals("正在恢复连接…", operationActivity(busy)?.label)
 
-        val active = DeviceLinkUiState(
+        val active = DeviceLinkSessionState(
             operation = V1OperationRecord(
                 operationId = 7L,
                 operation = Operation.CONNECT,
@@ -164,20 +168,25 @@ class DeviceLinkPresentationTest {
             ),
         )
         assertEquals("设备正在连接 Wi-Fi…", operationActivity(active)?.label)
+        val recovery = active.copy(recoveryRequired = true)
+        assertEquals(OperationActivity("操作结果待查询", false), operationActivity(recovery))
+        val terminal = active.copy(operation = active.operation!!.copy(phase = OperationPhase.SUCCEEDED))
+        assertEquals(OperationActivity("操作已完成，等待确认", false), operationActivity(terminal))
 
-        val pending = DeviceLinkUiState(pendingOperationId = 7L)
+        val pending = DeviceLinkSessionState(pendingOperationId = 7L)
         assertEquals("设备正在处理操作…", operationActivity(pending)?.label)
 
-        val scanning = DeviceLinkUiState(
+        val scanning = DeviceLinkSessionState(
             wifiSelection = WifiNetworkSelectionState(phase = WifiScanPhase.SCANNING),
         )
         assertEquals("设备正在扫描 Wi-Fi 网络…", operationActivity(scanning)?.label)
 
-        assertNull(operationActivity(DeviceLinkUiState()))
+        assertNull(operationActivity(DeviceLinkSessionState()))
     }
 
     @Test
     fun commandLabelsCoverAllCommandsShownInTheUi() {
+        assertEquals("正在连接设备…", commandLabel("CONNECT_DEVICE"))
         assertEquals("正在扫描设备…", commandLabel("BLE_SCAN"))
         assertEquals("正在扫描 Wi-Fi 网络…", commandLabel("SCAN"))
         assertEquals("正在保存网络凭据…", commandLabel("SET_CREDENTIALS"))
@@ -229,7 +238,7 @@ class DeviceLinkPresentationTest {
     @Test
     fun errorBannerIsSuppressedOnlyForThePairingFailureItShows() {
         val pairingError = "现有 Bluetooth 绑定无法通过认证"
-        val state = DeviceLinkUiState(
+        val state = DeviceLinkSessionState(
             pairing = V1PairingState(
                 phase = V1PairingPhase.FAILED,
                 failureReason = V1PairingFailureReason.STALE_BOND,

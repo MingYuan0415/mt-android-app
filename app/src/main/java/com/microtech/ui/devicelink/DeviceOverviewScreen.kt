@@ -37,13 +37,15 @@ import com.microtech.link.v1.V1Info
 import com.microtech.link.v1.V1WifiStatus
 import com.microtech.link.v1.WifiFailure
 import com.microtech.link.v1.WifiState
+import com.microtech.session.DeviceLinkSessionState
+import com.microtech.session.KnownDeviceMetadata
 import com.microtech.ui.theme.DeviceStatusTone
 import com.microtech.ui.theme.MicroTechTheme
 import com.microtech.ui.theme.deviceStatusColors
 
 @Composable
 fun DeviceOverviewScreen(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     hostReady: Boolean,
     onOpenPicker: (autoScan: Boolean) -> Unit,
     onConnect: () -> Unit,
@@ -165,7 +167,7 @@ private fun StepRow(number: Int, text: String, icon: androidx.compose.ui.graphic
 
 @Composable
 private fun KeepConnectedCard(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     onKeepConnected: (Boolean) -> Unit,
 ) {
     SectionCard(
@@ -248,7 +250,7 @@ private fun WifiSummaryCard(
 
 @Composable
 private fun LastScanSummary(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     onOpenDiagnostics: () -> Unit,
 ) {
     val scan = state.lastScan ?: return
@@ -277,7 +279,7 @@ private fun LastScanSummary(
 
 @Composable
 private fun RecentOperationCard(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     onOpenDiagnostics: () -> Unit,
 ) {
     val lastOperation = state.lastOperation
@@ -327,7 +329,7 @@ private fun RecentOperationCard(
 private fun DeviceOverviewEmptyPreview() {
     MicroTechTheme {
         DeviceOverviewScreen(
-            state = DeviceLinkUiState(),
+            state = DeviceLinkSessionState(),
             hostReady = true,
             onOpenPicker = {},
             onConnect = {},
@@ -345,7 +347,7 @@ private fun DeviceOverviewEmptyPreview() {
 @Composable
 private fun DeviceOverviewConnectedPreview() {
     val candidate = V1DeviceCandidate("AA:BB:CC:DD:EE:FF", "厨房设备", -42, true)
-    val state = DeviceLinkUiState(
+    val state = DeviceLinkSessionState(
         connected = true,
         selectedDeviceAddress = candidate.address,
         knownDevices = mapOf(

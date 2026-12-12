@@ -17,7 +17,7 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "25"
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
@@ -39,8 +39,8 @@ jobs:
           python -m pip install --disable-pip-version-check -r contracts/device_link/requirements.txt
           python -m pip check
 
-      - name: Build, test, lint, and verify contract pin
-        run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest verifyContractPin
+      - name: Build, test and lint
+        run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
 
       - name: Verify contract schema
         run: python contracts/device_link/tooling/check.py

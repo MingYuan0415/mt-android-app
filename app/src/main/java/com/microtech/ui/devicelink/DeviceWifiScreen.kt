@@ -44,19 +44,25 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import com.microtech.link.v1.OperationPhase
 import com.microtech.link.v1.V1ScanNetwork
 import com.microtech.link.v1.V1WifiStatus
 import com.microtech.link.v1.WifiFailure
 import com.microtech.link.v1.WifiSecurity
 import com.microtech.link.v1.WifiState
+import com.microtech.session.DeviceConnectionPhase
+import com.microtech.session.DeviceOperationPhase
+import com.microtech.session.DeviceLinkSessionState
+import com.microtech.session.WifiCredentialValidation
+import com.microtech.session.WifiNetworkSelectionState
+import com.microtech.session.WifiScanPhase
+import com.microtech.session.validateWifiCredentials
 import com.microtech.ui.theme.DeviceStatusTone
 import com.microtech.ui.theme.MicroTechTheme
 import com.microtech.ui.theme.deviceStatusColors
 
 @Composable
 fun DeviceWifiScreen(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     hostReady: Boolean,
     onOpenPicker: () -> Unit,
     onConnect: () -> Unit,
@@ -101,10 +107,9 @@ fun DeviceWifiScreen(
     val connected = hostReady && state.connected
     val presentation = wifiPresentation(state.wifi)
     val wifiUnavailable = state.wifi?.state == WifiState.UNAVAILABLE
-    val scanning = state.wifiSelection.phase == WifiScanPhase.SCANNING ||
-        (state.busy && state.lastCommand == "SCAN")
-    val operationActive = state.operation?.phase == OperationPhase.ACTIVE ||
-        state.pendingOperationId != null
+    val scanning = !state.recoveryRequired && (state.wifiSelection.phase == WifiScanPhase.SCANNING ||
+        (state.busy && state.lastCommand == "SCAN"))
+    val operationActive = state.operationPhase != DeviceOperationPhase.IDLE
     val canOperate = connected && !state.busy && !presentation.isWorkingState &&
         !wifiUnavailable && !scanning && !operationActive
     val activity = operationActivity(state)
@@ -136,6 +141,11 @@ fun DeviceWifiScreen(
             return@Column
         }
         activity?.let { OperationActivityRow(it) }
+        if (state.recoveryRequired) {
+            TextButton(onClick = onOpenDiagnostics, modifier = Modifier.testTag("wifi-recover")) {
+                Text("前往设置查询操作")
+            }
+        }
         WifiStatusCard(
             state = state,
             presentation = presentation,
@@ -210,7 +220,7 @@ fun DeviceWifiScreen(
 
 @Composable
 private fun ConnectionRequiredCard(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     hostReady: Boolean,
     onOpenPicker: () -> Unit,
     onConnect: () -> Unit,
@@ -272,7 +282,7 @@ private fun ConnectionRequiredCard(
 }
 
 @Composable
-private fun DisconnectedScanHistory(state: DeviceLinkUiState) {
+private fun DisconnectedScanHistory(state: DeviceLinkSessionState) {
     val scan = state.lastScan
     val selection = state.wifiSelection
     val networks = selection.networks.ifEmpty { scan?.networks ?: emptyList() }
@@ -308,7 +318,7 @@ private fun DisconnectedScanHistory(state: DeviceLinkUiState) {
 
 @Composable
 private fun WifiStatusCard(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     presentation: WifiPresentation,
     guard: WifiConnectionGuard,
     canOperate: Boolean,
@@ -416,7 +426,7 @@ private fun WifiStatusCard(
                 modifier = Modifier.testTag("wifi-forget"),
             ) { Text("忘记网络") }
         }
-        if (state.pendingOperationId != null) {
+        if (state.pendingOperationId != null && !state.recoveryRequired) {
             Text(
                 "设备正在处理上一个操作，请稍候。",
                 style = MaterialTheme.typography.bodySmall,
@@ -428,7 +438,7 @@ private fun WifiStatusCard(
 
 @Composable
 private fun WifiSetupCard(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     ssid: String,
     password: String,
     security: WifiSecurity,
@@ -484,9 +494,10 @@ private fun WifiSetupCard(
             }
         }
         when {
-            selection.phase == WifiScanPhase.FAILED -> {
+            selection.phase == WifiScanPhase.FAILED || selection.phase == WifiScanPhase.INTERRUPTED -> {
                 Text(
-                    "Wi-Fi 扫描失败" + selection.failure?.let { "：${wifiFailureLabel(it)}" }.orEmpty(),
+                    if (selection.phase == WifiScanPhase.INTERRUPTED) "扫描已中断，请重新扫描。"
+                    else "Wi-Fi 扫描失败" + selection.failure?.let { "：${wifiFailureLabel(it)}" }.orEmpty(),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
@@ -508,7 +519,7 @@ private fun WifiSetupCard(
                     }
                 }
             }
-            selection.phase == WifiScanPhase.SCANNING -> {
+            selection.phase == WifiScanPhase.SCANNING && scanning -> {
                 Text(
                     "设备正在扫描 Wi-Fi 网络…",
                     style = MaterialTheme.typography.bodySmall,
@@ -657,7 +668,7 @@ private fun WifiSetupCard(
 @Preview(name = "Wi-Fi 页 · 已连接", showBackground = true, widthDp = 390, heightDp = 844)
 @Composable
 private fun DeviceWifiConnectedPreview() {
-    val state = DeviceLinkUiState(
+    val state = DeviceLinkSessionState(
         connected = true,
         selectedDeviceAddress = "AA:BB:CC:DD:EE:FF",
         wifi = V1WifiStatus(

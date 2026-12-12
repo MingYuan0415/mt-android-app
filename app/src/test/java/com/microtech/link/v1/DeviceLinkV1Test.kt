@@ -1,25 +1,38 @@
 package com.microtech.link.v1
 
 import com.microtech.DeviceLinkClientFactory
-import kotlinx.coroutines.CompletableDeferred
+import com.microtech.link.ble.TransportEventHub
+import com.microtech.link.ble.V1GattProfileSnapshot
+import com.microtech.link.ble.V1OwnedWriteValue
+import com.microtech.link.ble.advertisesCompleteV1Service
+import com.microtech.link.ble.awaitReadyOrPairing
+import com.microtech.link.ble.canReuseV1Connection
+import com.microtech.link.ble.completeWaiterForClose
+import com.microtech.link.ble.pairingFailureAfterAuthenticatedAccess
+import com.microtech.link.ble.remainingPairingTimeout
+import com.microtech.link.ble.responseCorrelationError
+import com.microtech.link.ble.shouldStartBond
+import com.microtech.link.ble.validateV1GattProfile
+import com.microtech.session.V1PairingPhase
+import com.microtech.session.V1PairingStateMachine
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
-import kotlinx.coroutines.yield
-import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
-import java.util.UUID
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -344,16 +357,27 @@ class DeviceLinkV1Test {
     }
 
     @Test
+    fun disconnectedCommandsNeverDiscoverOrConnectImplicitly() = runTest {
+        val peer = FakeV1Transport { error("Unexpected exchange") }
+        val client = V1DeviceLinkClient(peer)
+        assertThrows(V1BleException::class.java) { kotlinx.coroutines.runBlocking { client.getStatus() } }
+        assertEquals(0, peer.connectCount)
+        client.close()
+    }
+
+    @Test
     fun mtuFailureRetiresConnectionBeforeNextCommand() = runTest {
         val peer = FakeV1Transport(attMtu = 497) { request ->
             response(request, V1Status.OK, getStatusPayload())
         }
         val client = V1DeviceLinkClient(peer)
+        client.connect(peer.candidates.single().address)
 
         assertThrows(V1CodecException::class.java) { kotlinx.coroutines.runBlocking { client.getStatus() } }
         assertEquals(1, peer.disconnectCount)
 
         peer.attMtu = V1Contract.REQUIRED_ATT_MTU
+        client.connect(peer.candidates.single().address)
         client.getStatus()
         assertEquals(2, peer.connectCount)
         client.close()
@@ -374,6 +398,7 @@ class DeviceLinkV1Test {
             })
         }
         val client = V1DeviceLinkClient(peer)
+        client.connect(peer.candidates.single().address)
 
         val failure = try {
             client.syncAfterConnect()
@@ -594,6 +619,7 @@ class DeviceLinkV1Test {
     fun busySurfacesWithoutRetiringConnection() = runTest {
         val peer = FakeV1Transport { request -> response(request, V1Status.BUSY) }
         val client = V1DeviceLinkClient(peer)
+        client.connect(peer.candidates.single().address)
 
         val failure = try {
             client.scan()
@@ -612,6 +638,7 @@ class DeviceLinkV1Test {
     fun mtuTooSmallSurfacesAsRemoteException() = runTest {
         val peer = FakeV1Transport { request -> response(request, V1Status.MTU_TOO_SMALL) }
         val client = V1DeviceLinkClient(peer)
+        client.connect(peer.candidates.single().address)
 
         val failure = try {
             client.getStatus()
@@ -630,6 +657,7 @@ class DeviceLinkV1Test {
             byteArrayOf(0x80.toByte(), request[1], V1Status.UNSUPPORTED.wireValue.toByte(), 0x0a)
         }
         val client = V1DeviceLinkClient(peer)
+        client.connect(peer.candidates.single().address)
 
         val failure = try {
             client.getStatus()
@@ -648,6 +676,7 @@ class DeviceLinkV1Test {
             response(request, V1Status.ACCEPTED, u32(1))
         }
         val client = V1DeviceLinkClient(peer)
+        client.connect(peer.candidates.single().address)
         val received = async { client.events.first() }
 
         assertEquals(1L, client.scan())
@@ -677,6 +706,7 @@ class DeviceLinkV1Test {
             }
         }
         val client = V1DeviceLinkClient(peer)
+        client.connect(peer.candidates.single().address)
 
         val firstFailure = try {
             client.getStatus()
@@ -685,6 +715,7 @@ class DeviceLinkV1Test {
             error
         }
         assertTrue(firstFailure is V1CodecException)
+        client.connect(peer.candidates.single().address)
         client.getStatus()
 
         assertEquals(2, peer.connectCount)
@@ -704,6 +735,7 @@ class DeviceLinkV1Test {
             }
         }
         val client = V1DeviceLinkClient(peer)
+        client.connect(peer.candidates.single().address)
 
         val snapshot = (client.syncAfterConnect() as V1SyncResult.Ready).snapshot
         assertEquals(V1Info(1, 0, 2, 3, 4, true, 498), snapshot.info)
@@ -724,6 +756,7 @@ class DeviceLinkV1Test {
     fun getOperationReturnsNullOnNotFound() = runTest {
         val peer = FakeV1Transport { request -> echoResponse(request, hex("880b04")) }
         val client = V1DeviceLinkClient(peer)
+        client.connect(peer.candidates.single().address)
 
         assertNull(client.getOperation())
         assertEquals(1, peer.connectCount)
@@ -741,6 +774,7 @@ class DeviceLinkV1Test {
             }
         }
         val client = V1DeviceLinkClient(peer)
+        client.connect(peer.candidates.single().address)
 
         val snapshot = (client.syncAfterConnect() as V1SyncResult.Ready).snapshot
         assertEquals(Operation.SCAN, snapshot.operation?.operation)
@@ -762,6 +796,7 @@ class DeviceLinkV1Test {
             }
         }
         val client = V1DeviceLinkClient(peer)
+        client.connect(peer.candidates.single().address)
 
         val result = client.syncAfterConnect()
 
@@ -770,6 +805,7 @@ class DeviceLinkV1Test {
         assertEquals(1, peer.disconnectCount)
 
         peer.attMtu = V1Contract.REQUIRED_ATT_MTU
+        client.connect(peer.candidates.single().address)
         client.getStatus()
         assertEquals(2, peer.connectCount)
         client.close()
@@ -791,6 +827,7 @@ class DeviceLinkV1Test {
             }
         }
         val client = V1DeviceLinkClient(peer)
+        client.connect(peer.candidates.single().address)
         val syncing = async { client.syncAfterConnect() }
         runCurrent()
 
@@ -798,6 +835,7 @@ class DeviceLinkV1Test {
         syncing.join()
 
         assertEquals(1, peer.disconnectCount)
+        client.connect(peer.candidates.single().address)
         client.getInfo()
         assertEquals(2, peer.connectCount)
         client.close()
@@ -851,9 +889,11 @@ class DeviceLinkV1Test {
             throw V1AttException(V1Contract.ATT_TX_INDICATION_PENDING)
         }
         val client = V1DeviceLinkClient(peer)
+        client.connect(peer.candidates.single().address)
 
         assertThrows(V1AttException::class.java) { kotlinx.coroutines.runBlocking { client.getStatus() } }
         assertEquals(1, writes)
+        client.connect(peer.candidates.single().address)
         try {
             client.getStatus()
         } catch (_: V1AttException) {
@@ -868,6 +908,7 @@ class DeviceLinkV1Test {
             throw V1AttException(V1Contract.ATT_INSUFFICIENT_AUTHENTICATION)
         }
         val client = V1DeviceLinkClient(peer)
+        client.connect(peer.candidates.single().address)
 
         val error = try {
             client.getStatus()
@@ -876,6 +917,7 @@ class DeviceLinkV1Test {
             failure
         }
         assertEquals(V1Contract.ATT_INSUFFICIENT_AUTHENTICATION, error.attStatus)
+        client.connect(peer.candidates.single().address)
         try {
             client.getStatus()
         } catch (_: V1AttException) {
@@ -888,6 +930,7 @@ class DeviceLinkV1Test {
     fun ackBusyThrows() = runTest {
         val peer = FakeV1Transport { request -> echoResponse(request, hex("890c02")) }
         val client = V1DeviceLinkClient(peer)
+        client.connect(peer.candidates.single().address)
 
         val failure = try {
             client.ackOperation(1)
@@ -1115,7 +1158,9 @@ internal class FakeV1Transport(
     var disconnectFailure: Throwable? = null
     var connectGate: CompletableDeferred<Unit>? = null
     var emitConnectedBeforeReturn = true
-    var closed = false
+    var closeCount = 0
+        private set
+    val closed get() = closeCount != 0
     val connectedAddresses = mutableListOf<String>()
     var currentConnection: V1ConnectionIdentity? = null
         private set
@@ -1154,7 +1199,7 @@ internal class FakeV1Transport(
     }
 
     override fun close() {
-        closed = true
+        closeCount++
     }
 
     suspend fun emit(event: V1TransportEvent) {

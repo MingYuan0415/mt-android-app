@@ -39,12 +39,15 @@ import com.microtech.link.v1.V1DeviceCandidate
 import com.microtech.link.v1.V1Info
 import com.microtech.link.v1.V1OperationRecord
 import com.microtech.link.v1.WifiFailure
+import com.microtech.session.DeviceConnectionPhase
+import com.microtech.session.DeviceLinkSessionState
+import com.microtech.session.KnownDeviceMetadata
 import com.microtech.ui.theme.DeviceStatusTone
 import com.microtech.ui.theme.MicroTechTheme
 
 @Composable
 fun DeviceSettingsScreen(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     hostReady: Boolean,
     onOpenPicker: () -> Unit,
     onOpenHostSettings: () -> Unit,
@@ -60,11 +63,8 @@ fun DeviceSettingsScreen(
     var technicalExpanded by remember { mutableStateOf(false) }
     val candidate = selectedCandidate(state)
     val pairing = pairingPresentation(state.pairing, state.connectionPhase)
-    val operationActive = state.operation?.phase == OperationPhase.ACTIVE ||
-        state.pendingOperationId != null
-    val canOperate = hostReady && state.connected && !state.busy && !operationActive
-    val canAck = hostReady && state.connected && !state.busy &&
-        state.operation?.phase != OperationPhase.ACTIVE
+    val canOperate = hostReady && state.connected && !state.busy
+    val canAck = canOperate && state.operation?.phase != OperationPhase.ACTIVE
     val operation = state.operation
     val activity = operationActivity(state)
 
@@ -147,7 +147,7 @@ fun DeviceSettingsScreen(
             icon = Icons.Rounded.TaskAlt,
         ) {
             activity?.let { OperationActivityRow(it) }
-            if (state.operation == null && state.pendingOperationId == null) {
+            if (!state.recoveryRequired && state.operation == null && state.pendingOperationId == null) {
                 Text(
                     if (state.connected) "当前没有正在执行的操作。" else "连接设备后可查询操作记录。",
                     style = MaterialTheme.typography.bodySmall,
@@ -294,7 +294,7 @@ fun DeviceSettingsScreen(
 @Composable
 private fun DeviceSettingsConnectedPreview() {
     val candidate = V1DeviceCandidate("AA:BB:CC:DD:EE:FF", "厨房设备", -42, true)
-    val state = DeviceLinkUiState(
+    val state = DeviceLinkSessionState(
         connected = true,
         selectedDeviceAddress = candidate.address,
         knownDevices = mapOf(

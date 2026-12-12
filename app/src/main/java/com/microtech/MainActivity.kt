@@ -5,10 +5,10 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.ComponentName
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.Bundle
@@ -16,18 +16,18 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.core.net.toUri
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import com.microtech.session.DeviceLinkHostState
+import com.microtech.session.DeviceLinkSessionRepository
+import com.microtech.session.DeviceLinkSessionService
 import com.microtech.ui.devicelink.DeviceLinkApp
-import com.microtech.ui.devicelink.DeviceLinkHostState
 import com.microtech.ui.theme.MicroTechTheme
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import com.microtech.ui.devicelink.DeviceLinkSessionRepository
-import com.microtech.ui.devicelink.DeviceLinkSessionService
 
 class MainActivity : ComponentActivity() {
     private var hostState by mutableStateOf(DeviceLinkHostState())

@@ -1,21 +1,28 @@
 package com.microtech.ui.devicelink
 
 import android.content.pm.ApplicationInfo
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.text.AnnotatedString
 import androidx.test.core.app.ApplicationProvider
+import com.microtech.FailureScreenshot
 import com.microtech.R
 import com.microtech.link.v1.Operation
 import com.microtech.link.v1.OperationPhase
@@ -23,13 +30,18 @@ import com.microtech.link.v1.ScanCompleteResult
 import com.microtech.link.v1.V1DeviceCandidate
 import com.microtech.link.v1.V1OperationRecord
 import com.microtech.link.v1.V1PairingFailureReason
-import com.microtech.link.v1.V1PairingPhase
-import com.microtech.link.v1.V1PairingState
 import com.microtech.link.v1.V1ScanNetwork
 import com.microtech.link.v1.V1WifiStatus
 import com.microtech.link.v1.WifiFailure
 import com.microtech.link.v1.WifiSecurity
 import com.microtech.link.v1.WifiState
+import com.microtech.session.DeviceConnectionPhase
+import com.microtech.session.DeviceLinkHostState
+import com.microtech.session.DeviceLinkSessionState
+import com.microtech.session.V1PairingPhase
+import com.microtech.session.V1PairingState
+import com.microtech.session.WifiNetworkSelectionState
+import com.microtech.session.WifiScanPhase
 import com.microtech.ui.theme.MicroTechTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -38,8 +50,13 @@ import org.junit.Rule
 import org.junit.Test
 
 class DeviceLinkHomeScreenTest {
-    @get:Rule
+    private val emptyInput = SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString(""))
+
+    @get:Rule(order = 0)
     val composeRule = createComposeRule()
+
+    @get:Rule(order = 1)
+    val screenshots = FailureScreenshot { composeRule.onRoot().captureToImage().asAndroidBitmap() }
 
     private val address = "AA:BB:CC:DD:EE:01"
     private val otherAddress = "AA:BB:CC:DD:EE:02"
@@ -49,10 +66,8 @@ class DeviceLinkHomeScreenTest {
         var onOpenBondSettings: () -> Unit = {}
         var onOpenPairingSettings: () -> Unit = {}
         var onConnect: () -> Unit = {}
-        var onSelectDevice: (String) -> Unit = {}
-        var onConnectDevice: ((String) -> Unit)? = null
+        var onConnectDevice: (String) -> Unit = {}
         var onStartDeviceScan: () -> Unit = {}
-        var onConnectSelected: () -> Unit = {}
         var onRefresh: () -> Unit = {}
         var onStartScan: () -> Unit = {}
         var onKeepConnected: (Boolean) -> Unit = {}
@@ -69,7 +84,7 @@ class DeviceLinkHomeScreenTest {
     }
 
     private fun render(
-        state: DeviceLinkUiState,
+        state: DeviceLinkSessionState,
         hostState: DeviceLinkHostState = DeviceLinkHostState(true, true),
         callbacks: TestCallbacks = TestCallbacks(),
     ) {
@@ -82,10 +97,8 @@ class DeviceLinkHomeScreenTest {
                     onOpenBondSettings = callbacks.onOpenBondSettings,
                     onOpenPairingSettings = callbacks.onOpenPairingSettings,
                     onConnect = callbacks.onConnect,
-                    onSelectDevice = callbacks.onSelectDevice,
                     onConnectDevice = callbacks.onConnectDevice,
                     onStartDeviceScan = callbacks.onStartDeviceScan,
-                    onConnectSelected = callbacks.onConnectSelected,
                     onRefresh = callbacks.onRefresh,
                     onStartScan = callbacks.onStartScan,
                     onKeepConnected = callbacks.onKeepConnected,
@@ -107,12 +120,29 @@ class DeviceLinkHomeScreenTest {
     private fun connectedState(
         wifi: V1WifiStatus? = null,
         devices: List<V1DeviceCandidate> = emptyList(),
-    ): DeviceLinkUiState = DeviceLinkUiState(
+    ): DeviceLinkSessionState = DeviceLinkSessionState(
         connected = true,
         selectedDeviceAddress = address,
         devices = devices,
         wifi = wifi,
     )
+
+    @Test
+    fun unavailableServiceExplainsFailureAndOffersRetry() {
+        var retries = 0
+        composeRule.setContent {
+            MicroTechTheme {
+                DeviceLinkApp(
+                    session = null,
+                    sessionUnavailableMessage = "服务连接中断",
+                    onRetrySession = { retries++ },
+                )
+            }
+        }
+        composeRule.onNodeWithText("服务连接中断").assertIsDisplayed()
+        composeRule.onNodeWithTag("session-retry").performClick()
+        assertEquals(1, retries)
+    }
 
     @Test
     fun passwordIsClearedImmediatelyAfterSubmission() {
@@ -128,7 +158,7 @@ class DeviceLinkHomeScreenTest {
         composeRule.onNodeWithTag("wifi-save").performScrollTo().performClick()
 
         assertEquals("password", submittedPassword)
-        composeRule.onNodeWithTag("wifi-password").assertTextEquals("")
+        composeRule.onNodeWithTag("wifi-password").assert(emptyInput)
     }
 
     @Test
@@ -142,7 +172,7 @@ class DeviceLinkHomeScreenTest {
                     onOpenHostSettings = {},
                     onOpenBondSettings = {},
                     onConnect = {},
-                    onSelectDevice = {},
+                    onConnectDevice = {},
                     onRefresh = {},
                     onStartScan = {},
                     onConnectWifi = {},
@@ -164,8 +194,8 @@ class DeviceLinkHomeScreenTest {
         if (composeRule.onAllNodesWithTag("wifi-ssid").fetchSemanticsNodes().isEmpty()) {
             composeRule.onNodeWithTag("nav-wifi").performClick()
         }
-        composeRule.onNodeWithTag("wifi-ssid").assertTextEquals("")
-        composeRule.onNodeWithTag("wifi-password").assertTextEquals("")
+        composeRule.onNodeWithTag("wifi-ssid").assert(emptyInput)
+        composeRule.onNodeWithTag("wifi-password").assert(emptyInput)
     }
 
     @Test
@@ -177,7 +207,7 @@ class DeviceLinkHomeScreenTest {
         composeRule.onNodeWithTag("wifi-security-open").performScrollTo().performClick()
         composeRule.onNodeWithTag("wifi-security-personal").performScrollTo().performClick()
 
-        composeRule.onNodeWithTag("wifi-password").assertTextEquals("")
+        composeRule.onNodeWithTag("wifi-password").assert(emptyInput)
     }
 
     @Test
@@ -190,7 +220,7 @@ class DeviceLinkHomeScreenTest {
     @Test
     fun disconnectedWifiHistoryIsReadOnlyAndOffersConnection() {
         render(
-            state = DeviceLinkUiState(
+            state = DeviceLinkSessionState(
                 lastScan = ScanCompleteResult(7, WifiFailure.NONE, emptyList()),
             ),
         )
@@ -230,7 +260,7 @@ class DeviceLinkHomeScreenTest {
             onConnectDevice = { connectedAddress = it }
         }
         render(
-            state = DeviceLinkUiState(
+            state = DeviceLinkSessionState(
                 devices = listOf(
                     V1DeviceCandidate(address, "Kitchen", -41, true),
                     V1DeviceCandidate(otherAddress, "Office", -62, false),
@@ -254,7 +284,7 @@ class DeviceLinkHomeScreenTest {
             onConnectDevice = { connectCount += 1 }
         }
         render(
-            state = DeviceLinkUiState(
+            state = DeviceLinkSessionState(
                 devices = listOf(V1DeviceCandidate(address, "Kitchen", -41, true)),
             ),
             callbacks = callbacks,
@@ -269,7 +299,7 @@ class DeviceLinkHomeScreenTest {
     @Test
     fun connectedDashboardDoesNotOfferAnotherConnectAction() {
         render(
-            state = DeviceLinkUiState(
+            state = DeviceLinkSessionState(
                 connected = true,
                 selectedDeviceAddress = address,
             ),
@@ -286,7 +316,7 @@ class DeviceLinkHomeScreenTest {
             onOpenPairingSettings = { pairingSettingsOpened = true }
         }
         render(
-            state = DeviceLinkUiState(
+            state = DeviceLinkSessionState(
                 selectedDeviceAddress = address,
                 connectionPhase = DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION,
                 pairing = V1PairingState(V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION),
@@ -308,7 +338,7 @@ class DeviceLinkHomeScreenTest {
             onOpenBondSettings = { bondSettingsOpened = true }
         }
         render(
-            state = DeviceLinkUiState(
+            state = DeviceLinkSessionState(
                 selectedDeviceAddress = address,
                 connectionPhase = DeviceConnectionPhase.FAILED,
                 pairing = V1PairingState(
@@ -334,7 +364,7 @@ class DeviceLinkHomeScreenTest {
             onOpenHostSettings = { settingsOpened = true }
         }
         render(
-            state = DeviceLinkUiState(),
+            state = DeviceLinkSessionState(),
             hostState = DeviceLinkHostState(
                 bluetoothPermissionGranted = false,
                 bluetoothEnabled = false,
@@ -356,7 +386,7 @@ class DeviceLinkHomeScreenTest {
             onClearError = { dismissed = true }
         }
         render(
-            state = DeviceLinkUiState(error = "测试错误"),
+            state = DeviceLinkSessionState(error = "测试错误"),
             callbacks = callbacks,
         )
 
@@ -373,7 +403,7 @@ class DeviceLinkHomeScreenTest {
             onConnectDevice = { connectedAddress = it }
         }
         render(
-            state = DeviceLinkUiState(
+            state = DeviceLinkSessionState(
                 connected = true,
                 selectedDeviceAddress = address,
                 devices = listOf(
@@ -387,6 +417,7 @@ class DeviceLinkHomeScreenTest {
         composeRule.onNodeWithTag("device-switcher").performClick()
         composeRule.onNodeWithTag("device-candidate-$otherAddress").performClick()
         composeRule.onNodeWithTag("confirm-dialog").assertIsDisplayed()
+        composeRule.onNodeWithText("已提交的设备操作可能继续执行", substring = true).assertIsDisplayed()
         composeRule.onNodeWithTag("dialog-cancel").performClick()
         assertEquals(null, connectedAddress)
 
@@ -418,7 +449,7 @@ class DeviceLinkHomeScreenTest {
 
     @Test
     fun keepConnectedSwitchIsOnlyShownWhileConnected() {
-        render(state = DeviceLinkUiState())
+        render(state = DeviceLinkSessionState())
         composeRule.onAllNodesWithTag("keep-connected-switch").assertCountEquals(0)
     }
 
@@ -440,7 +471,7 @@ class DeviceLinkHomeScreenTest {
         val callbacks = TestCallbacks().apply {
             onStartDeviceScan = { scanCount += 1 }
         }
-        render(state = DeviceLinkUiState(), callbacks = callbacks)
+        render(state = DeviceLinkSessionState(), callbacks = callbacks)
 
         composeRule.onNodeWithTag("primary-action").performClick()
 
@@ -454,7 +485,7 @@ class DeviceLinkHomeScreenTest {
         val callbacks = TestCallbacks().apply {
             onStartDeviceScan = { scanCount += 1 }
         }
-        render(state = DeviceLinkUiState(), callbacks = callbacks)
+        render(state = DeviceLinkSessionState(), callbacks = callbacks)
 
         composeRule.onNodeWithTag("device-switcher").performClick()
 
@@ -465,7 +496,7 @@ class DeviceLinkHomeScreenTest {
     @Test
     fun pairingNoticeIsVisibleOnWifiAndNavigatesToDevice() {
         render(
-            state = DeviceLinkUiState(
+            state = DeviceLinkSessionState(
                 selectedDeviceAddress = address,
                 connectionPhase = DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION,
                 pairing = V1PairingState(V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION),
@@ -479,8 +510,43 @@ class DeviceLinkHomeScreenTest {
     }
 
     @Test
+    fun activeOperationAllowsDiagnosticsButBlocksNewScan() {
+        var queries = 0
+        render(
+            connectedState().copy(
+                pendingOperationId = 7L,
+                operation = V1OperationRecord(7, Operation.SCAN, OperationPhase.ACTIVE, WifiFailure.NONE, emptyList()),
+            ),
+            callbacks = TestCallbacks().apply { onGetOperation = { queries++ } },
+        )
+        composeRule.onNodeWithTag("nav-wifi").performClick()
+        composeRule.onNodeWithTag("wifi-scan").assertIsNotEnabled()
+        composeRule.onNodeWithTag("nav-settings").performClick()
+        composeRule.onNodeWithTag("refresh-status").assertIsEnabled()
+        composeRule.onNodeWithTag("query-operation").performScrollTo().assertIsEnabled().performClick()
+        assertEquals(1, queries)
+        composeRule.onAllNodesWithTag("ack-operation").assertCountEquals(0)
+    }
+
+    @Test
+    fun interruptedScanAllowsRescan() {
+        render(connectedState().copy(wifiSelection = WifiNetworkSelectionState(phase = WifiScanPhase.INTERRUPTED)))
+        composeRule.onNodeWithTag("nav-wifi").performClick()
+        composeRule.onNodeWithText("扫描已中断，请重新扫描。").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("wifi-scan").assertIsEnabled()
+    }
+
+    @Test
+    fun unresolvedOperationLinksToManualQuery() {
+        render(connectedState().copy(recoveryRequired = true, pendingOperationId = 7))
+        composeRule.onNodeWithTag("nav-wifi").performClick()
+        composeRule.onNodeWithTag("wifi-recover").performScrollTo().performClick()
+        composeRule.onNodeWithTag("query-operation").assertIsEnabled()
+    }
+
+    @Test
     fun settingsDiagnosticsAreDisabledWithoutConnection() {
-        render(state = DeviceLinkUiState())
+        render(state = DeviceLinkSessionState())
         composeRule.onNodeWithTag("nav-settings").performClick()
 
         composeRule.onNodeWithTag("refresh-status").assertIsNotEnabled()

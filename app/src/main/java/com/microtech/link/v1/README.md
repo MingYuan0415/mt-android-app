@@ -1,0 +1,17 @@
+**English** | [简体中文](README_ZH.md)
+
+# Device Link v1
+
+This package owns Kotlin wire types, codec and command transactions. [BLE](../ble/README.md) owns Android transport and [Session](../../session/README.md) owns product policy.
+
+## Interface and dependencies
+
+[V1Codec](V1Codec.kt) validates complete packets against [v1 constants](V1Contract.kt) and returns [typed values](V1Models.kt) or a codec error. [V1DeviceLinkClient](V1DeviceLinkClient.kt) works through [V1Transport](V1Transport.kt) using Kotlin coroutines without Android dependencies. Remote status errors and transport failures remain distinguishable.
+
+## State and invariants
+
+Call connect(address) before issuing commands and again after a link is retired. Commands never discover or connect to a device implicitly. The client serializes exchanges with a mutex and correlates opcode and request ID. A negotiated MTU below the required size allows only GET_INFO. Reconnect synchronization returns a snapshot or a limited-MTU result. The caller stores outcomes and decides when to acknowledge. Closing the client closes its transport.
+
+## Test boundary
+
+DeviceLinkV1Test consumes the shared golden vectors and exercises request ordering, malformed values and recovery. See [verification](../../../../../../../../doc/verification.md) for on-air limits.

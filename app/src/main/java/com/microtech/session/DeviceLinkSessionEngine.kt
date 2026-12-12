@@ -1,134 +1,69 @@
-package com.microtech.ui.devicelink
+package com.microtech.session
 
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
-import androidx.lifecycle.viewModelScope
-import com.microtech.DeviceLinkApplication
-import com.microtech.PreferredDeviceStore
 import com.microtech.link.v1.Operation
 import com.microtech.link.v1.OperationCompleteResult
 import com.microtech.link.v1.OperationPhase
 import com.microtech.link.v1.ScanCompleteResult
+import com.microtech.link.v1.V1BleException
 import com.microtech.link.v1.V1ConnectionIdentity
 import com.microtech.link.v1.V1Contract
 import com.microtech.link.v1.V1DeviceCandidate
 import com.microtech.link.v1.V1DeviceLinkClient
 import com.microtech.link.v1.V1DisconnectReason
-import com.microtech.link.v1.V1BleException
-import com.microtech.link.v1.V1Info
 import com.microtech.link.v1.V1OperationRecord
-import com.microtech.link.v1.V1PairingPhase
-import com.microtech.link.v1.V1PairingState
-import com.microtech.link.v1.V1PairingStateMachine
 import com.microtech.link.v1.V1RemoteException
-import com.microtech.link.v1.V1ScanNetwork
-import com.microtech.link.v1.V1SyncResult
 import com.microtech.link.v1.V1Status
+import com.microtech.link.v1.V1SyncResult
 import com.microtech.link.v1.V1TransportEvent
 import com.microtech.link.v1.V1WifiStatus
 import com.microtech.link.v1.WifiFailure
 import com.microtech.link.v1.WifiSecurity
+import com.microtech.storage.PreferredDeviceStore
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-
-data class DeviceLinkHostState(
-    val bluetoothPermissionGranted: Boolean = true,
-    val bluetoothEnabled: Boolean = true,
-    val shouldOpenPermissionSettings: Boolean = false,
-)
-
-enum class DeviceScanPhase { IDLE, SCANNING, COMPLETE, FAILED }
-
-enum class DeviceConnectionPhase {
-    IDLE,
-    DEVICE_SELECTED,
-    CONNECTING,
-    WAITING_FOR_SYSTEM_CONFIRMATION,
-    WAITING_FOR_DEVICE_CONFIRMATION,
-    CONNECTED,
-    DISCONNECTING,
-    FAILED,
-}
-
-data class KnownDeviceMetadata(
-    val candidate: V1DeviceCandidate,
-    val lastSeenAtMillis: Long,
-)
-
-data class DeviceLinkUiState(
-    val hostReady: Boolean = false,
-    val connected: Boolean = false,
-    val busy: Boolean = false,
-    val deviceScanInProgress: Boolean = false,
-    val scanPhase: DeviceScanPhase = DeviceScanPhase.IDLE,
-    val connectionPhase: DeviceConnectionPhase = DeviceConnectionPhase.IDLE,
-    val keepConnected: Boolean = false,
-    val devices: List<V1DeviceCandidate> = emptyList(),
-    val knownDevices: Map<String, KnownDeviceMetadata> = emptyMap(),
-    val selectedDeviceAddress: String? = null,
-    val info: V1Info? = null,
-    val wifi: V1WifiStatus? = null,
-    val operation: V1OperationRecord? = null,
-    val pendingOperationId: Long? = null,
-    val bondReplacementInProgress: Boolean = false,
-    val lastScan: ScanCompleteResult? = null,
-    val lastOperation: OperationCompleteResult? = null,
-    val wifiSelection: WifiNetworkSelectionState = WifiNetworkSelectionState(),
-    val pairing: V1PairingState = V1PairingState(),
-    val error: String? = null,
-    val lastCommand: String? = null,
-)
-
-typealias DeviceLinkSessionState = DeviceLinkUiState
-
-private data class DeviceProcessState(
-    val operation: V1OperationRecord? = null,
-    val pendingOperationId: Long? = null,
-    val lastScan: ScanCompleteResult? = null,
-    val lastOperation: OperationCompleteResult? = null,
-    val lastScanGeneration: Long = -1L,
-    val lastOperationGeneration: Long = -1L,
-    val wifiSelection: WifiNetworkSelectionState = WifiNetworkSelectionState(),
-)
 
 private data class TerminalKey(
     val connection: V1ConnectionIdentity,
     val operationId: Long,
 )
 
-private data class CommandOutcome(
-    val connection: V1ConnectionIdentity,
-    val token: Long,
-    val value: Any?,
-)
-
-class DeviceLinkViewModel(
+internal class DeviceLinkSessionEngine(
     private val client: V1DeviceLinkClient,
-    private val preferredDeviceStore: PreferredDeviceStore = InMemoryPreferredDeviceStore(),
-    private val manualSelectionRequired: Boolean = false,
-) : ViewModel(), DeviceLinkSessionRepository {
-    private val mutableState = MutableStateFlow(DeviceLinkUiState())
-    override val state: StateFlow<DeviceLinkUiState> = mutableState.asStateFlow()
+    private val preferredDeviceStore: PreferredDeviceStore,
+    dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+) : DeviceLinkSessionActions, AutoCloseable {
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+    private val mutableState = MutableStateFlow(DeviceLinkSessionState())
+    override val state: StateFlow<DeviceLinkSessionState> = mutableState.asStateFlow()
     private val stateLock = Any()
     private val pairing = V1PairingStateMachine()
     private val connectionMutex = Mutex()
     private val sessionWorkMutex = Mutex()
     private val sessionJobs = LinkedHashSet<Job>()
-    private val deviceStates = mutableMapOf<String, DeviceProcessState>()
-    private val reconcilingOperations = mutableSetOf<TerminalKey>()
-    private val reconciliationWaiters = mutableMapOf<TerminalKey, CompletableDeferred<Unit>>()
-    private val terminalObservations = mutableMapOf<TerminalKey, Long>()
+    private val deviceStates = mutableMapOf<String, DeviceOperationState>()
+    private var recoveryTimer: Job? = null
+    private var recoveryWork: Job? = null
+    private var recoveryDeadline = 0L
+    private var pollAttempt = 0
+    private var lastAcknowledged: TerminalKey? = null
+    private var terminalRevision = 0L
     private val retiredConnections = LinkedHashSet<V1ConnectionIdentity>()
     private val latestGenerationByAddress = mutableMapOf<String, Long>()
     private var connectionJob: Job? = null
@@ -139,13 +74,9 @@ class DeviceLinkViewModel(
     private var backgroundDisconnectPending = false
     private var sessionSynced = false
     private var activeWork = 0
-    private var nextCommandToken = 0L
-    private var activeCommandToken: Long? = null
-
-    private val eventCollectorJob: Job
 
     init {
-        eventCollectorJob = viewModelScope.launch {
+        scope.launch {
             try {
                 client.events.collect { event ->
                     try {
@@ -171,49 +102,37 @@ class DeviceLinkViewModel(
 
     override fun onHostStateChanged(host: DeviceLinkHostState) {
         val ready = host.bluetoothPermissionGranted && host.bluetoothEnabled
-        val wasReady = mutableState.value.hostReady
+        if (!scope.isActive) return
         update { copy(hostReady = ready) }
         if (!ready) {
             backgroundDisconnectPending = false
             update { copy(keepConnected = false) }
             stopForegroundSession()
-        } else if (!manualSelectionRequired && foreground &&
-            !mutableState.value.bondReplacementInProgress && !wasReady
-        ) {
-            ensureConnected()
         }
     }
 
     override fun onAppForegrounded(host: DeviceLinkHostState) {
+        val returning = !foreground
         foreground = true
         backgroundDisconnectPending = false
-        val ready = host.bluetoothPermissionGranted && host.bluetoothEnabled
-        update { copy(hostReady = ready) }
-        if (ready && !manualSelectionRequired && !mutableState.value.bondReplacementInProgress) {
-            ensureConnected()
+        onHostStateChanged(host)
+        if (returning && sessionSynced && state.value.hostReady && slotOccupied()) {
+            startRecovery(query = state.value.operationPhase != DeviceOperationPhase.TERMINAL_PENDING_ACK)
         }
     }
 
     override fun onAppBackgrounded() {
         foreground = false
-        if (mutableState.value.keepConnected) {
-            backgroundDisconnectPending = false
-            reconnectJob?.cancel()
-            reconnectJob = null
-        } else if (client.pairingInProgress ||
-            pairing.state.value.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
-        ) {
-            backgroundDisconnectPending = true
-            reconnectJob?.cancel()
-            reconnectJob = null
-        } else {
-            backgroundDisconnectPending = false
-            stopForegroundSession()
+        stopPolling()
+        // A reconnect can itself be waiting for Android's pairing dialog.
+        // stopForegroundSession cancels the backoff when no lease applies.
+        backgroundDisconnectPending = false
+        when {
+            client.pairingInProgress || pairing.state.value.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION ->
+                backgroundDisconnectPending = !state.value.keepConnected
+            state.value.keepConnected && sessionSynced -> Unit
+            else -> stopForegroundSession()
         }
-    }
-
-    override fun connect() {
-        connectSelected()
     }
 
     override fun startDeviceScan() {
@@ -301,7 +220,6 @@ class DeviceLinkViewModel(
         }
         val current = mutableState.value.selectedDeviceAddress
         if (current != null && !current.equals(candidate.address, ignoreCase = true)) {
-            persistVisibleDeviceState(current)
             stopForegroundSession()
         }
         update { copy(bondReplacementInProgress = false) }
@@ -338,10 +256,7 @@ class DeviceLinkViewModel(
         } ?: mutableState.value.knownDevices[deviceKey(address)]?.candidate ?: return
         val current = mutableState.value.selectedDeviceAddress
         if (current != null && !current.equals(candidate.address, ignoreCase = true)) {
-            persistVisibleDeviceState(current)
-            if (mutableState.value.connected || activeConnection != null || connectionJob?.isActive == true) {
-                stopForegroundSession()
-            }
+            stopForegroundSession()
         }
         showDevice(candidate.address)
         if (mutableState.value.connected &&
@@ -358,7 +273,6 @@ class DeviceLinkViewModel(
         pairing.reset()
         preferredDeviceStore.address = null
         val replacingDeviceKey = mutableState.value.selectedDeviceAddress?.let(::deviceKey)
-        mutableState.value.selectedDeviceAddress?.let(::persistVisibleDeviceState)
         update {
             copy(
                 bondReplacementInProgress = true,
@@ -372,10 +286,11 @@ class DeviceLinkViewModel(
                 wifi = null,
                 operation = null,
                 pendingOperationId = null,
+                recoveryRequired = false,
                 lastScan = null,
                 lastOperation = null,
                 wifiSelection = WifiNetworkSelectionState(),
-                pairing = this@DeviceLinkViewModel.pairing.state.value,
+                pairing = this@DeviceLinkSessionEngine.pairing.state.value,
                 error = null,
             )
         }
@@ -389,7 +304,7 @@ class DeviceLinkViewModel(
             update { copy(error = "请先选择并连接一台 Device Link v1 设备") }
             return
         }
-        if (mutableState.value.busy || mutableState.value.wifiSelection.phase == WifiScanPhase.SCANNING) {
+        if (mutableState.value.busy || slotOccupied() || mutableState.value.wifiSelection.phase == WifiScanPhase.SCANNING) {
             update { copy(error = "当前已有操作正在执行，请稍候") }
             return
         }
@@ -408,9 +323,6 @@ class DeviceLinkViewModel(
             rejected = { updateWifiScanCancelled(address) },
         ) { client.scan() }
     }
-
-    @Deprecated("Use startWifiScan")
-    override fun startScan() = startWifiScan()
 
     override fun selectWifiNetwork(ssid: String, security: WifiSecurity) {
         val address = mutableState.value.selectedDeviceAddress ?: return
@@ -435,10 +347,13 @@ class DeviceLinkViewModel(
     override fun connectWifi() = runCommand("CONNECT") { client.connectWifi() }
     override fun disconnectWifi() = runCommand("DISCONNECT") { client.disconnectWifi() }
     override fun forget() = runCommand("FORGET") { client.forget() }
-    override fun getOperation() = runCommand("GET_OPERATION") { client.getOperation() }
+    override fun getOperation() = startRecovery(query = true)
 
     override fun ackOperation(operationId: Long) {
-        runCommand("ACK_OPERATION", operationId = operationId) { client.ackOperation(operationId) }
+        val record = state.value.operation ?: return
+        if (record.operationId == operationId && record.phase != OperationPhase.ACTIVE) {
+            startRecovery(query = false)
+        }
     }
 
     override fun setCredentials(ssid: String, password: String, security: WifiSecurity) {
@@ -462,17 +377,12 @@ class DeviceLinkViewModel(
 
     override fun clearError() = update { copy(error = null) }
 
-    /** Called by the session service when its process-owned session ends. */
-    fun closeSession() {
-        eventCollectorJob.cancel()
-        teardownJob?.cancel()
+    // Service destruction and terminal stream failure share this main-thread cleanup.
+    override fun close() {
+        if (!scope.isActive) return
+        scope.cancel()
         cancelSessionJobs()
         client.close()
-    }
-
-    override fun onCleared() {
-        closeSession()
-        super.onCleared()
     }
 
     private fun handleTransportEvent(event: V1TransportEvent) {
@@ -484,7 +394,8 @@ class DeviceLinkViewModel(
                     (activeConnection == null || activeConnection?.generation == event.connection.generation)
                 ) {
                     activeConnection = event.connection
-                    update { copy(connected = true, connectionPhase = DeviceConnectionPhase.CONNECTED) }
+                    // GATT readiness precedes the initial protocol snapshot.
+                    if (!sessionSynced) update { copy(connectionPhase = DeviceConnectionPhase.CONNECTING) }
                 }
             }
             is V1TransportEvent.Disconnected -> handleDisconnected(event)
@@ -493,8 +404,9 @@ class DeviceLinkViewModel(
                     pairing.authenticated()
                     update {
                         copy(
-                            pairing = this@DeviceLinkViewModel.pairing.state.value,
-                            connectionPhase = DeviceConnectionPhase.CONNECTING,
+                            pairing = this@DeviceLinkSessionEngine.pairing.state.value,
+                            connectionPhase = if (sessionSynced) DeviceConnectionPhase.CONNECTED
+                                else DeviceConnectionPhase.CONNECTING,
                         )
                     }
                     if (backgroundDisconnectPending && !foreground && activeConnection == event.connection) {
@@ -510,7 +422,7 @@ class DeviceLinkViewModel(
                     }
                     update {
                         copy(
-                            pairing = this@DeviceLinkViewModel.pairing.state.value,
+                            pairing = this@DeviceLinkSessionEngine.pairing.state.value,
                             connectionPhase = DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION,
                         )
                     }
@@ -522,7 +434,7 @@ class DeviceLinkViewModel(
                     update {
                         copy(
                             keepConnected = false,
-                            pairing = this@DeviceLinkViewModel.pairing.state.value,
+                            pairing = this@DeviceLinkSessionEngine.pairing.state.value,
                             connectionPhase = DeviceConnectionPhase.FAILED,
                             error = event.message,
                         )
@@ -558,23 +470,25 @@ class DeviceLinkViewModel(
         retireConnection(event.connection)
         activeConnection = null
         sessionSynced = false
-        updateDeviceState(address) { copy(operation = null) }
+        stopPolling()
+        val retry = !pairingHadFailed && !pairingActive && event.reason in AUTO_RECONNECT_REASONS &&
+            foreground && state.value.hostReady
+        updateDeviceState(address) { clearSlot() }
         if (pairing.state.value.phase != V1PairingPhase.FAILED) pairing.reset()
         update {
             copy(
                 connected = false,
+                keepConnected = keepConnected && retry,
                 connectionPhase = if (event.reason == V1DisconnectReason.REQUESTED) {
                     DeviceConnectionPhase.IDLE
                 } else DeviceConnectionPhase.FAILED,
-                pairing = this@DeviceLinkViewModel.pairing.state.value,
+                pairing = this@DeviceLinkSessionEngine.pairing.state.value,
                 info = null,
                 wifi = null,
                 operation = null,
             )
         }
-        if (!pairingHadFailed && !pairingActive && event.reason in AUTO_RECONNECT_REASONS &&
-            foreground && mutableState.value.hostReady
-        ) {
+        if (retry) {
             val reason = disconnectReasonText(event.reason)
             update { copy(error = "BLE 连接已断开（$reason）") }
             scheduleAutomaticReconnect(address, reason)
@@ -604,29 +518,30 @@ class DeviceLinkViewModel(
             is V1WifiStatus -> if (activeConnection == event.connection) {
                 update { copy(wifi = decoded) }
             }
-            is ScanCompleteResult -> {
-                observeTerminal(event.connection, decoded.operationId)
-                saveTerminal(event.connection, scan = decoded)
-                updateWifiScanResult(event.connection, decoded)
-                if (activeConnection == event.connection) reconcileTerminal(event.connection, decoded.operationId)
-            }
-            is OperationCompleteResult -> {
-                observeTerminal(event.connection, decoded.operationId)
-                saveTerminal(event.connection, operationResult = decoded)
-                if (activeConnection == event.connection) reconcileTerminal(event.connection, decoded.operationId)
-            }
+            is ScanCompleteResult -> receiveTerminal(event.connection, V1OperationRecord(
+                decoded.operationId, Operation.SCAN, terminalPhase(decoded.failure), decoded.failure, decoded.networks,
+            ))
+            is OperationCompleteResult -> receiveTerminal(event.connection, V1OperationRecord(
+                decoded.operationId, decoded.operation, terminalPhase(decoded.failure), decoded.failure, emptyList(),
+            ))
         }
     }
 
-    private fun invalidateConnection(message: String) {
+    private fun terminalPhase(failure: WifiFailure) =
+        if (failure == WifiFailure.NONE) OperationPhase.SUCCEEDED else OperationPhase.FAILED
+
+    private fun invalidateConnection(message: String, retry: Boolean) {
+        stopPolling()
         sessionSynced = false
         activeConnection = null
+        state.value.selectedDeviceAddress?.let { address -> updateDeviceState(address) { clearSlot() } }
         update {
             copy(
                 connected = false,
+                connectionPhase = DeviceConnectionPhase.FAILED,
                 info = null,
                 wifi = null,
-                operation = null,
+                keepConnected = keepConnected && retry,
                 error = message,
             )
         }
@@ -636,9 +551,10 @@ class DeviceLinkViewModel(
         val pairingActive = client.pairingInProgress ||
             pairing.state.value.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
         retireConnection(connection)
-        invalidateConnection(message)
+        val retry = foreground && state.value.hostReady && !pairingActive && !state.value.bondReplacementInProgress
+        invalidateConnection(message, retry)
         val previousTeardown = teardownJob
-        teardownJob = viewModelScope.launch {
+        teardownJob = scope.launch {
             previousTeardown?.join()
             try {
                 connectionMutex.withLock { client.disconnect() }
@@ -650,76 +566,15 @@ class DeviceLinkViewModel(
                 }
             }
         }
-        if (!pairingActive) scheduleAutomaticReconnect(connection.address, message)
-    }
-
-    private fun ensureConnected(forceDiscovery: Boolean = false) {
-        if (!foreground || !mutableState.value.hostReady || connectionJob?.isActive == true) return
-        connectionJob = launchSession {
-            beginWork()
-            update { copy(connectionPhase = DeviceConnectionPhase.CONNECTING, error = null) }
-            try {
-                sessionWorkMutex.withLock {
-                    teardownJob?.join()
-                    val address = if (!forceDiscovery && sessionSynced) {
-                        mutableState.value.selectedDeviceAddress
-                    } else {
-                        discoverTarget()
-                    }
-                    if (address != null) connectAndSynchronize(address)
-                }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Throwable) {
-                update {
-                    copy(
-                        connectionPhase = DeviceConnectionPhase.FAILED,
-                        error = error.message ?: "Device Link 连接失败",
-                    )
-                }
-            } finally {
-                endWork()
-                connectionJob = null
-            }
-        }
-    }
-
-    private suspend fun discoverTarget(): String? {
-        val discovered = connectionMutex.withLock { client.discoverDevices() }
-        val preferredAddress = preferredDeviceStore.address
-        val candidates = discovered.sortedWith(
-            compareByDescending<V1DeviceCandidate> {
-                preferredAddress?.equals(it.address, ignoreCase = true) == true
-            }.thenByDescending { it.bonded }.thenByDescending { it.rssiDbm },
-        )
-        update {
-            val known = knownDevices.toMutableMap()
-            val discoveredAt = System.currentTimeMillis()
-            candidates.forEach {
-                known[deviceKey(it.address)] = KnownDeviceMetadata(it, discoveredAt)
-            }
-            copy(devices = candidates, knownDevices = known, error = null)
-        }
-        if (candidates.isEmpty()) {
-            update { copy(selectedDeviceAddress = null, error = "未发现 Device Link v1 设备") }
-            return null
-        }
-        val preferred = preferredDeviceStore.address?.let { address ->
-            candidates.firstOrNull { it.address.equals(address, ignoreCase = true) }
-        }
-        val target = preferred ?: candidates.singleOrNull()
-        if (target == null) {
-            update { copy(selectedDeviceAddress = null, error = "请选择一台 Device Link v1 设备") }
-            return null
-        }
-        showDevice(target.address)
-        return target.address
+        if (retry) scheduleAutomaticReconnect(connection.address, message)
     }
 
     private fun connectAddress(address: String) {
         if (!foreground || !mutableState.value.hostReady || connectionJob?.isActive == true) return
+        reconnectJob?.cancel()
+        reconnectJob = null
         connectionJob = launchSession {
-            beginWork()
+            beginWork("CONNECT_DEVICE")
             update { copy(connectionPhase = DeviceConnectionPhase.CONNECTING, error = null) }
             try {
                 sessionWorkMutex.withLock {
@@ -731,6 +586,7 @@ class DeviceLinkViewModel(
             } catch (error: Throwable) {
                 update {
                     copy(
+                        keepConnected = false,
                         connectionPhase = DeviceConnectionPhase.FAILED,
                         error = error.message ?: "Device Link 连接失败",
                     )
@@ -766,7 +622,7 @@ class DeviceLinkViewModel(
                 update {
                     copy(
                         connected = false,
-                        pairing = this@DeviceLinkViewModel.pairing.state.value,
+                        pairing = this@DeviceLinkSessionEngine.pairing.state.value,
                         info = null,
                         wifi = null,
                         operation = null,
@@ -775,7 +631,12 @@ class DeviceLinkViewModel(
                 backgroundDisconnectPending = false
                 return
             }
-            when (val result = client.syncAfterConnect()) {
+            var revision = terminalRevision
+            val result = client.syncAfterConnect { record ->
+                if (activeConnection == identity && terminalRevision == revision) applyOperation(identity, record)
+                revision = terminalRevision
+            }
+            when (result) {
                 is V1SyncResult.MtuTooSmall -> {
                     retireConnection(identity)
                     sessionSynced = false
@@ -794,14 +655,22 @@ class DeviceLinkViewModel(
                     client.disconnect()
                 }
                 is V1SyncResult.Ready -> {
-                    applyReconnectSnapshot(identity, result)
+                    if (activeConnection != identity || isRetired(identity)) {
+                        throw V1BleException("同步期间连接已断开")
+                    }
+                    val snapshot = result.snapshot
+                    update { copy(info = snapshot.info, wifi = snapshot.wifi) }
                     sessionSynced = true
+                    if (state.value.operationPhase == DeviceOperationPhase.ACTIVE) scheduleQuery(identity)
+                    confirmTerminal(identity, refresh = terminalRevision != revision)
+                    if (activeConnection != identity || isRetired(identity)) {
+                        throw V1BleException("同步期间连接已断开")
+                    }
                     preferredDeviceStore.address = address
                     update {
                         copy(
                             connected = true,
                             connectionPhase = DeviceConnectionPhase.CONNECTED,
-                            error = error?.takeIf { it.startsWith("终态操作") },
                         )
                     }
                 }
@@ -817,8 +686,11 @@ class DeviceLinkViewModel(
 
     private suspend fun clearFailedConnection(identity: V1ConnectionIdentity) {
         retireConnection(identity)
-        if (activeConnection == identity) activeConnection = null
+        if (activeConnection != identity) return
+        activeConnection = null
         sessionSynced = false
+        stopPolling()
+        updateDeviceState(identity.address) { clearSlot() }
         update {
             copy(
                 connected = false,
@@ -837,42 +709,12 @@ class DeviceLinkViewModel(
         }
     }
 
-    private suspend fun applyReconnectSnapshot(
-        identity: V1ConnectionIdentity,
-        result: V1SyncResult.Ready,
-    ) {
-        val snapshot = result.snapshot
-        val record = snapshot.operation
-        update { copy(info = snapshot.info, wifi = snapshot.wifi) }
-        when {
-            record == null -> updateDeviceState(identity.address) {
-                copy(operation = null, pendingOperationId = null)
-            }
-            record.phase == OperationPhase.ACTIVE -> updateDeviceState(identity.address) {
-                copy(operation = record, pendingOperationId = record.operationId)
-            }
-            else -> {
-                saveTerminalRecord(identity, record)
-                try {
-                    acknowledgeTerminal(identity, record.operationId)
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Throwable) {
-                    update {
-                        copy(error = "终态操作 ${record.operationId} 的 ACK 失败：${error.message ?: "未知错误"}")
-                    }
-                }
-            }
-        }
-    }
-
     private fun runCommand(
         name: String,
         cleanup: () -> Unit = {},
         failure: (Throwable) -> Unit = {},
         cancelled: () -> Unit = {},
         rejected: () -> Unit = {},
-        operationId: Long? = null,
         block: suspend () -> Any?,
     ) {
         if (!foreground || !mutableState.value.hostReady) {
@@ -893,43 +735,50 @@ class DeviceLinkViewModel(
             update { copy(error = "请先在设备页连接设备，再执行 $name") }
             return
         }
+        val identity = activeConnection ?: return cleanup()
         launchSession {
-            val address = mutableState.value.selectedDeviceAddress
-            val reconciliationActive = address != null && synchronized(stateLock) {
-                reconciliationWaiters.keys.any {
-                    it.connection.address.equals(address, ignoreCase = true)
-                }
-            }
-            if (!tryBeginWork(name, allowBusy = reconciliationActive)) {
+            val recovery = recoveryWork
+            if (!tryBeginWork(name, allowBusy = recovery?.isActive == true)) {
+                cleanup()
                 rejected()
                 update { copy(error = "当前已有操作正在执行，请稍候") }
                 return@launchSession
             }
             try {
-                teardownJob?.join()
-                val selectedAddress = mutableState.value.selectedDeviceAddress
-                    ?: throw IllegalStateException("请选择一台 Device Link v1 设备")
-                awaitPendingReconciliations(selectedAddress)
-                val outcome = sessionWorkMutex.withLock {
-                    val address = mutableState.value.selectedDeviceAddress
-                        ?: throw IllegalStateException("请选择一台 Device Link v1 设备")
+                recovery?.join()
+                sessionWorkMutex.withLock {
                     connectionMutex.withLock {
-                        val identity = activeConnection
-                            ?: throw IllegalStateException("Device Link 连接尚未就绪")
-                        val token = ++nextCommandToken
-                        activeCommandToken = token
-                        try {
-                            CommandOutcome(identity, token, block())
-                        } finally {
-                            activeCommandToken = null
+                        if (activeConnection != identity || !sessionSynced || !foreground) {
+                            rejected()
+                            return@launchSession
+                        }
+                        if (name != "GET_STATUS" && slotOccupied()) {
+                            rejected()
+                            update { copy(error = "请先查询并完成上一项操作") }
+                            return@launchSession
+                        }
+                        val revision = terminalRevision
+                        val result = block()
+                        if (activeConnection != identity) return@launchSession
+                        when (result) {
+                            is V1WifiStatus -> update { copy(wifi = result) }
+                            is Long -> if (revision == terminalRevision) {
+                                updateDeviceState(identity.address) { copy(pendingOperationId = result) }
+                                scheduleQuery(identity, accepted = true)
+                            }
                         }
                     }
                 }
-                reduceCommandResult(name, operationId, outcome)
             } catch (error: CancellationException) {
                 cancelled()
                 throw error
             } catch (error: V1RemoteException) {
+                if (name != "GET_STATUS" && error.status == V1Status.BUSY && activeConnection == identity) {
+                    rejected()
+                    updateDeviceState(identity.address) { copy(recoveryRequired = true) }
+                    startRecovery(query = true)
+                    return@launchSession
+                }
                 failure(error)
                 update { copy(error = "$name：${statusText(error.status)}") }
             } catch (error: Throwable) {
@@ -939,84 +788,6 @@ class DeviceLinkViewModel(
                 cleanup()
                 endWork()
             }
-        }
-    }
-
-    private fun reduceCommandResult(name: String, operationId: Long?, outcome: CommandOutcome) {
-        val address = outcome.connection.address
-        when (val result = outcome.value) {
-            is V1WifiStatus -> if (activeConnection == outcome.connection) update { copy(wifi = result) }
-            is V1OperationRecord -> {
-                if (result.phase == OperationPhase.ACTIVE) {
-                    updateDeviceState(address) {
-                        copy(operation = result, pendingOperationId = result.operationId)
-                    }
-                } else {
-                    saveTerminalRecord(outcome.connection, result)
-                    if (activeConnection == outcome.connection) {
-                        reconcileTerminal(outcome.connection, result.operationId)
-                    }
-                }
-            }
-            null -> if (name == "GET_OPERATION") updateDeviceState(address) {
-                copy(operation = null, pendingOperationId = null)
-            }
-            is Long -> {
-                val terminalKey = TerminalKey(outcome.connection, result)
-                val terminalAlreadySeen = terminalObservations.remove(terminalKey) == outcome.token
-                if (!terminalAlreadySeen) updateDeviceState(address) { copy(pendingOperationId = result) }
-            }
-            is Boolean -> if (name == "ACK_OPERATION") clearMatchingOperation(address, operationId)
-        }
-        terminalObservations.entries.removeAll { it.value == outcome.token }
-    }
-
-    private fun observeTerminal(connection: V1ConnectionIdentity, operationId: Long) {
-        activeCommandToken?.let { terminalObservations[TerminalKey(connection, operationId)] = it }
-    }
-
-    private fun saveTerminalRecord(connection: V1ConnectionIdentity, record: V1OperationRecord) {
-        if (record.operation == Operation.SCAN) {
-            val result = ScanCompleteResult(record.operationId, record.failure, record.networks)
-            saveTerminal(
-                connection,
-                scan = result,
-            )
-            updateWifiScanResult(connection, result)
-        } else {
-            saveTerminal(
-                connection,
-                operationResult = OperationCompleteResult(record.operationId, record.operation, record.failure),
-            )
-        }
-    }
-
-    private fun updateWifiScanResult(
-        connection: V1ConnectionIdentity,
-        result: ScanCompleteResult,
-    ) {
-        if (!acceptGeneration(connection) || isRetired(connection)) return
-        if (result.failure != WifiFailure.NONE) {
-            updateDeviceState(connection.address) {
-                copy(wifiSelection = wifiSelection.copy(
-                    phase = WifiScanPhase.FAILED,
-                    failure = result.failure,
-                ))
-            }
-            return
-        }
-        val deduplicated = result.networks
-            .groupBy { it.ssid.decodeToString() to it.security }
-            .values
-            .mapNotNull { group -> group.maxByOrNull { it.rssiDbm } }
-            .sortedByDescending { it.rssiDbm }
-        updateDeviceState(connection.address) {
-            copy(wifiSelection = wifiSelection.copy(
-                networks = deduplicated,
-                phase = WifiScanPhase.COMPLETE,
-                scannedAtMillis = System.currentTimeMillis(),
-                failure = null,
-            ))
         }
     }
 
@@ -1035,99 +806,151 @@ class DeviceLinkViewModel(
         }
     }
 
-    private fun saveTerminal(
-        connection: V1ConnectionIdentity,
-        scan: ScanCompleteResult? = null,
-        operationResult: OperationCompleteResult? = null,
-    ) {
-        val operationId = scan?.operationId ?: checkNotNull(operationResult).operationId
-        val activeForAddress = activeConnection?.takeIf {
-            it.address.equals(connection.address, ignoreCase = true)
-        }
-        val mayClearActive = activeForAddress == null || activeForAddress == connection
-        updateDeviceState(connection.address) {
-            copy(
-                lastScan = if (scan != null && connection.generation >= lastScanGeneration) scan else lastScan,
-                lastOperation = if (operationResult != null &&
-                    connection.generation >= lastOperationGeneration
-                ) operationResult else lastOperation,
-                lastScanGeneration = if (scan != null &&
-                    connection.generation >= lastScanGeneration
-                ) connection.generation else lastScanGeneration,
-                lastOperationGeneration = if (operationResult != null &&
-                    connection.generation >= lastOperationGeneration
-                ) connection.generation else lastOperationGeneration,
-                pendingOperationId = if (mayClearActive) {
-                    pendingOperationId?.takeUnless { it == operationId }
-                } else pendingOperationId,
-                operation = if (mayClearActive) {
-                    operation?.takeUnless { it.operationId == operationId }
-                } else operation,
-            )
-        }
+    private fun slotOccupied() = state.value.operationPhase != DeviceOperationPhase.IDLE
+
+    private fun stopPolling() {
+        recoveryTimer?.cancel()
+        recoveryTimer = null
+        recoveryDeadline = 0L
+        pollAttempt = 0
     }
 
-    private fun reconcileTerminal(connection: V1ConnectionIdentity, operationId: Long) {
-        val key = TerminalKey(connection, operationId)
-        val shouldStart = synchronized(stateLock) {
-            foreground && mutableState.value.hostReady && reconcilingOperations.add(key)
+    // Only the delay is cancelled on backgrounding. Cancelling an exchange retires GATT.
+    private fun scheduleQuery(identity: V1ConnectionIdentity, accepted: Boolean = false) {
+        if (!foreground || activeConnection != identity || !sessionSynced) return
+        recoveryTimer?.cancel()
+        val now = elapsedMillis()
+        if (recoveryDeadline == 0L) recoveryDeadline = now + RECOVERY_WINDOW_MILLIS
+        val wait = if (accepted) 5_000L else when (pollAttempt++) {
+            0 -> 1_000L
+            1 -> 2_000L
+            else -> 5_000L
         }
-        if (!shouldStart) return
-        val completion = CompletableDeferred<Unit>()
-        synchronized(stateLock) { reconciliationWaiters[key] = completion }
-        launchSession {
-            beginWork("GET_STATUS")
-            try {
-                sessionWorkMutex.withLock {
-                    connectionMutex.withLock {
-                        if (activeConnection != connection) return@withLock
-                        val status = client.getStatus()
-                        if (activeConnection != connection) return@withLock
-                        update { copy(wifi = status, lastCommand = "ACK_OPERATION") }
-                        acknowledgeTerminal(connection, operationId)
-                    }
-                }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Throwable) {
-                update {
-                    copy(error = "终态操作 $operationId 同步失败：${error.message ?: "未知错误"}")
-                }
-            } finally {
-                endWork()
-                synchronized(stateLock) {
-                    reconcilingOperations -= key
-                    reconciliationWaiters.remove(key)
-                }
-                completion.complete(Unit)
+        recoveryTimer = launchSession {
+            delay(minOf(wait, recoveryDeadline - now))
+            recoveryTimer = null
+            if (activeConnection != identity || !foreground) return@launchSession
+            if (elapsedMillis() >= recoveryDeadline) {
+                requireRecovery(identity, "设备操作尚未确认，请重新查询操作")
+            } else {
+                startRecovery(query = true, automatic = true)
             }
         }
     }
 
-    private suspend fun awaitPendingReconciliations(address: String) {
-        while (true) {
-            val pending = reconciliationWaiters
-                .filterKeys { it.connection.address.equals(address, ignoreCase = true) }
-                .values
-                .firstOrNull()
-                ?: return
-            pending.await()
+    private fun requireRecovery(identity: V1ConnectionIdentity, message: String) {
+        if (activeConnection != identity) return
+        stopPolling()
+        updateDeviceState(identity.address) { copy(recoveryRequired = true) }
+        update { copy(error = message) }
+    }
+
+    /** Merge manual queries, timeout queries and indications for this connection. */
+    private fun startRecovery(query: Boolean, automatic: Boolean = false) {
+        val identity = activeConnection ?: return
+        if (!foreground || !sessionSynced || !state.value.hostReady || recoveryWork?.isActive == true) return
+        if (!automatic && query) stopPolling()
+        val work = scope.launch(start = CoroutineStart.LAZY) {
+            beginWork(if (query) "GET_OPERATION" else "GET_STATUS")
+            try {
+                sessionWorkMutex.withLock {
+                    connectionMutex.withLock {
+                        if (!foreground || activeConnection != identity || !sessionSynced) return@launch
+                        if (query && state.value.operationPhase != DeviceOperationPhase.TERMINAL_PENDING_ACK) {
+                            val revision = terminalRevision
+                            val record = client.getOperation()
+                            if (activeConnection != identity) return@launch
+                            if (revision == terminalRevision) {
+                                val missing = record == null && slotOccupied()
+                                // Resume the query on return so a stale SCANNING status cannot block new work.
+                                if (missing && !foreground) return@launch
+                                applyOperation(identity, record)
+                                if (missing) refreshStatus(identity)
+                            }
+                        }
+                        confirmTerminal(identity, refresh = true)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                requireRecovery(identity, "操作记录同步失败：${error.message ?: "未知错误"}")
+            } finally {
+                endWork()
+            }
+        }
+        recoveryWork = work
+        sessionJobs += work
+        work.invokeOnCompletion {
+            sessionJobs -= work
+            if (recoveryWork === work) recoveryWork = null
+        }
+        work.start()
+    }
+
+    private fun applyOperation(identity: V1ConnectionIdentity, record: V1OperationRecord?) {
+        when {
+            record == null -> {
+                stopPolling()
+                updateDeviceState(identity.address) { clearSlot() }
+            }
+            record.phase == OperationPhase.ACTIVE -> {
+                updateDeviceState(identity.address) { active(record) }
+                scheduleQuery(identity)
+            }
+            else -> saveTerminal(identity, record, current = true)
         }
     }
 
-    private suspend fun acknowledgeTerminal(connection: V1ConnectionIdentity, operationId: Long) {
-        if (activeConnection != connection) return
-        client.ackOperation(operationId)
-        clearMatchingOperation(connection.address, operationId)
+    private fun receiveTerminal(identity: V1ConnectionIdentity, record: V1OperationRecord) {
+        val current = identity == activeConnection && !isRetired(identity)
+        if (current) {
+            if (lastAcknowledged == TerminalKey(identity, record.operationId)) return
+            val expected = state.value.operation?.operationId ?: state.value.pendingOperationId
+            if (expected != null && expected != record.operationId) return
+            if (state.value.operation == record) return
+        }
+        saveTerminal(identity, record, current)
+        if (current) startRecovery(query = false)
     }
 
-    private fun clearMatchingOperation(address: String, operationId: Long?) {
-        if (operationId == null) return
-        updateDeviceState(address) {
-            copy(
-                operation = operation?.takeUnless { it.operationId == operationId },
-                pendingOperationId = pendingOperationId?.takeUnless { it == operationId },
-            )
+    private fun saveTerminal(identity: V1ConnectionIdentity, record: V1OperationRecord, current: Boolean) {
+        if (current) {
+            // BUSY on ACK must still count against the original recovery window.
+            recoveryTimer?.cancel()
+            recoveryTimer = null
+            terminalRevision++
+        }
+        updateDeviceState(identity.address) {
+            terminal(record, identity.generation, current, System.currentTimeMillis())
+        }
+    }
+
+    private suspend fun refreshStatus(identity: V1ConnectionIdentity) {
+        val status = client.getStatus()
+        if (activeConnection == identity) update { copy(wifi = status) }
+    }
+
+    private suspend fun confirmTerminal(identity: V1ConnectionIdentity, refresh: Boolean) {
+        val record = state.value.operation ?: return
+        if (!foreground || record.phase == OperationPhase.ACTIVE || activeConnection != identity) return
+        try {
+            if (refresh) refreshStatus(identity)
+            if (!foreground || activeConnection != identity || state.value.operation != record) return
+            update { copy(lastCommand = "ACK_OPERATION") }
+            client.ackOperation(record.operationId)
+            if (activeConnection != identity || state.value.operation != record) return
+            stopPolling()
+            lastAcknowledged = TerminalKey(identity, record.operationId)
+            updateDeviceState(identity.address) { clearSlot() }
+        } catch (error: V1RemoteException) {
+            if (activeConnection != identity) return
+            if (error.opcode == V1Contract.ACK_OPERATION && error.status == V1Status.BUSY) {
+                updateDeviceState(identity.address) { copy(operation = null, pendingOperationId = record.operationId) }
+                scheduleQuery(identity)
+            } else {
+                requireRecovery(identity, "终态操作 ${record.operationId} 同步失败：${error.message ?: "未知错误"}")
+            }
         }
     }
 
@@ -1146,6 +969,7 @@ class DeviceLinkViewModel(
                 if (!foreground || !mutableState.value.hostReady ||
                     mutableState.value.bondReplacementInProgress || !isSelectedAddress(address)
                 ) return@launchSession
+                update { copy(connectionPhase = DeviceConnectionPhase.CONNECTING) }
                 beginWork("RECONNECT ${attempt + 1}")
                 try {
                     sessionWorkMutex.withLock {
@@ -1156,6 +980,10 @@ class DeviceLinkViewModel(
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Throwable) {
+                    if (!foreground || pairing.state.value.phase == V1PairingPhase.FAILED) {
+                        update { copy(keepConnected = false, connectionPhase = DeviceConnectionPhase.FAILED) }
+                        return@launchSession
+                    }
                     lastError = error
                 } finally {
                     endWork()
@@ -1163,6 +991,8 @@ class DeviceLinkViewModel(
             }
             update {
                 copy(
+                    keepConnected = false,
+                    connectionPhase = DeviceConnectionPhase.FAILED,
                     error = "自动重连 3 次后仍失败（$trigger）：" +
                         (lastError?.message ?: "未知错误"),
                 )
@@ -1174,9 +1004,7 @@ class DeviceLinkViewModel(
 
     private fun stopForegroundSession() {
         mutableState.value.selectedDeviceAddress?.let { address ->
-            updateDeviceState(address) {
-                copy(wifiSelection = wifiSelection.copy(phase = WifiScanPhase.IDLE))
-            }
+            updateDeviceState(address) { clearSlot() }
         }
         cancelSessionJobs()
         sessionSynced = false
@@ -1184,7 +1012,7 @@ class DeviceLinkViewModel(
         activeConnection = null
         if (pairing.state.value.phase != V1PairingPhase.FAILED) pairing.reset()
         val previousTeardown = teardownJob
-        teardownJob = viewModelScope.launch {
+        teardownJob = scope.launch {
             previousTeardown?.join()
             try {
                 connectionMutex.withLock { client.disconnect() }
@@ -1200,7 +1028,8 @@ class DeviceLinkViewModel(
             copy(
                 connected = false,
                 connectionPhase = DeviceConnectionPhase.IDLE,
-                pairing = this@DeviceLinkViewModel.pairing.state.value,
+                keepConnected = false,
+                pairing = this@DeviceLinkSessionEngine.pairing.state.value,
                 info = null,
                 wifi = null,
                 operation = null,
@@ -1211,15 +1040,16 @@ class DeviceLinkViewModel(
     private fun handleTransportStreamFailure(message: String) {
         backgroundDisconnectPending = false
         stopForegroundSession()
-        client.close()
+        close()
         update {
             copy(
+                sessionUnavailable = true,
                 connected = false,
-                keepConnected = false,
                 busy = false,
                 info = null,
                 wifi = null,
                 operation = null,
+                keepConnected = false,
                 error = message,
             )
         }
@@ -1238,7 +1068,7 @@ class DeviceLinkViewModel(
     }
 
     private fun launchSession(block: suspend () -> Unit): Job {
-        val job = viewModelScope.launch { block() }
+        val job = scope.launch { block() }
         sessionJobs += job
         job.invokeOnCompletion { sessionJobs -= job }
         return job
@@ -1249,25 +1079,21 @@ class DeviceLinkViewModel(
         sessionJobs.clear()
         connectionJob = null
         reconnectJob = null
-        synchronized(stateLock) {
-            reconcilingOperations.clear()
-            reconciliationWaiters.values.forEach { it.complete(Unit) }
-            reconciliationWaiters.clear()
-            terminalObservations.clear()
-        }
-        activeCommandToken = null
+        stopPolling()
+        recoveryWork = null
         activeWork = 0
         update { copy(busy = false) }
     }
 
     private fun showDevice(address: String) {
         synchronized(stateLock) {
-            val deviceState = deviceStates[deviceKey(address)] ?: DeviceProcessState()
+            val deviceState = deviceStates[deviceKey(address)] ?: DeviceOperationState()
             update {
                 copy(
                     selectedDeviceAddress = address,
                     operation = deviceState.operation,
                     pendingOperationId = deviceState.pendingOperationId,
+                    recoveryRequired = deviceState.recoveryRequired,
                     lastScan = deviceState.lastScan,
                     lastOperation = deviceState.lastOperation,
                     wifiSelection = deviceState.wifiSelection,
@@ -1276,34 +1102,20 @@ class DeviceLinkViewModel(
         }
     }
 
-    private fun persistVisibleDeviceState(address: String) {
-        val current = mutableState.value
-        synchronized(stateLock) {
-            deviceStates[deviceKey(address)] = DeviceProcessState(
-                operation = current.operation,
-                pendingOperationId = current.pendingOperationId,
-                lastScan = current.lastScan,
-                lastOperation = current.lastOperation,
-                wifiSelection = current.wifiSelection,
-                lastScanGeneration = deviceStates[deviceKey(address)]?.lastScanGeneration ?: -1L,
-                lastOperationGeneration = deviceStates[deviceKey(address)]?.lastOperationGeneration ?: -1L,
-            )
-        }
-    }
-
     private fun updateDeviceState(
         address: String,
-        transform: DeviceProcessState.() -> DeviceProcessState,
+        transform: DeviceOperationState.() -> DeviceOperationState,
     ) {
         synchronized(stateLock) {
             val key = deviceKey(address)
-            val next = (deviceStates[key] ?: DeviceProcessState()).transform()
+            val next = (deviceStates[key] ?: DeviceOperationState()).transform()
             deviceStates[key] = next
             if (isSelectedAddress(address)) {
                 update {
                     copy(
                         operation = next.operation,
                         pendingOperationId = next.pendingOperationId,
+                        recoveryRequired = next.recoveryRequired,
                         lastScan = next.lastScan,
                         lastOperation = next.lastOperation,
                         wifiSelection = next.wifiSelection,
@@ -1378,20 +1190,9 @@ class DeviceLinkViewModel(
         }
     }
 
-    private fun update(transform: DeviceLinkUiState.() -> DeviceLinkUiState) {
+    private fun update(transform: DeviceLinkSessionState.() -> DeviceLinkSessionState) {
         synchronized(stateLock) {
             mutableState.value = mutableState.value.transform()
-        }
-    }
-
-    class Factory(private val application: DeviceLinkApplication) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            require(modelClass.isAssignableFrom(DeviceLinkViewModel::class.java))
-            return DeviceLinkViewModel(
-                application.deviceLinkClientFactory.create(),
-                application.preferredDeviceStore,
-            ) as T
         }
     }
 
@@ -1402,14 +1203,11 @@ class DeviceLinkViewModel(
             V1DisconnectReason.TRANSPORT_FAILURE,
             V1DisconnectReason.EVENT_OVERFLOW,
         )
+        const val RECOVERY_WINDOW_MILLIS = 420_000L
         val RECONNECT_BACKOFF_MILLIS = longArrayOf(500L, 1_000L, 2_000L)
         const val MAX_RETIRED_CONNECTIONS = 128
         const val MAX_TRACKED_DEVICE_ADDRESSES = 128
     }
-}
-
-private class InMemoryPreferredDeviceStore : PreferredDeviceStore {
-    override var address: String? = null
 }
 
 private fun disconnectReasonText(reason: V1DisconnectReason): String = when (reason) {

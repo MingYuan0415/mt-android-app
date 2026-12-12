@@ -1,4 +1,4 @@
-package com.microtech.ui.devicelink
+package com.microtech.session
 
 import com.microtech.link.v1.WifiSecurity
 import org.junit.Assert.assertFalse

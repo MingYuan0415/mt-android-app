@@ -1,4 +1,4 @@
-package com.microtech.ui.devicelink
+package com.microtech.session
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -21,7 +21,6 @@ import androidx.core.content.ContextCompat
 import com.microtech.DeviceLinkApplication
 import com.microtech.MainActivity
 import com.microtech.link.v1.WifiSecurity
-import com.microtech.link.v1.V1PairingPhase
 import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,13 +28,19 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /** Owns the single BLE client independently from Activity recreation. */
 class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
-    private lateinit var engine: DeviceLinkViewModel
+    private lateinit var engine: DeviceLinkSessionEngine
     private val binder = LocalBinder()
+    private val sessionState = MutableStateFlow(DeviceLinkSessionState())
+    override val state = sessionState.asStateFlow()
+    private var observation: Job? = null
+    private var uiForeground = false
+    private var foregroundRequested = false
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var foregroundStarted = false
     private var configurationRetentionJob: Job? = null
@@ -54,49 +59,65 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
 
     override fun onCreate() {
         super.onCreate()
-        val application = application as DeviceLinkApplication
-        engine = DeviceLinkViewModel(
-            application.deviceLinkClientFactory.create(),
-            application.preferredDeviceStore,
-            manualSelectionRequired = true,
-        )
         ContextCompat.registerReceiver(
             this,
             bluetoothStateReceiver,
             IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
             ContextCompat.RECEIVER_EXPORTED,
         )
-        engine.onHostStateChanged(readHostState())
-        serviceScope.launch {
-            engine.state.collectLatest { state ->
-                if (state.pairing.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION &&
-                    !foregroundStarted
-                ) {
-                    ContextCompat.startForegroundService(
-                        this@DeviceLinkSessionService,
-                        Intent(this@DeviceLinkSessionService, DeviceLinkSessionService::class.java)
-                            .setAction(ACTION_PAIRING_ACTIVE),
-                    )
-                } else if (foregroundStarted && !state.keepConnected &&
-                    state.pairing.phase != V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
-                ) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    foregroundStarted = false
-                    if (configurationRetentionJob == null) stopSelf()
-                } else if (foregroundStarted) {
-                    updatePersistentNotification(state)
-                }
+        createEngine()
+    }
+
+    private fun createEngine() {
+        val app = application as DeviceLinkApplication
+        engine = DeviceLinkSessionEngine(app.deviceLinkClientFactory.create(), app.preferredDeviceStore)
+        val host = readHostState()
+        if (uiForeground) engine.onAppForegrounded(host) else engine.onHostStateChanged(host)
+        observation = serviceScope.launch {
+            engine.state.collect { snapshot ->
+                sessionState.value = snapshot
+                reconcileNotification(snapshot)
+            }
+        }
+    }
+
+    override fun retrySession() {
+        if (!engine.state.value.sessionUnavailable) return
+        observation?.cancel()
+        engine.close()
+        createEngine()
+    }
+
+    private fun reconcileNotification(snapshot: DeviceLinkSessionState) {
+        val pairing = snapshot.pairing.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
+        when {
+            !snapshot.keepConnected && !pairing -> {
+                if (!foregroundStarted) return
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                foregroundStarted = false
+                if (configurationRetentionJob == null) stopSelf()
+            }
+            foregroundStarted -> updatePersistentNotification(snapshot)
+            !foregroundRequested -> {
+                foregroundRequested = true
+                ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, DeviceLinkSessionService::class.java)
+                        .setAction(if (pairing) ACTION_PAIRING_ACTIVE else ACTION_KEEP_CONNECTED),
+                )
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_KEEP_CONNECTED -> {
+            ACTION_KEEP_CONNECTED, ACTION_PAIRING_ACTIVE -> {
+                // Satisfy Android's promotion deadline even for a late start. The intent
+                // never changes user preference or resurrects a finished pairing lease.
+                foregroundRequested = false
                 startPersistentNotification()
-                engine.setKeepConnected(true)
+                reconcileNotification(engine.state.value)
             }
-            ACTION_PAIRING_ACTIVE -> startPersistentNotification()
             ACTION_RETAIN_CONFIGURATION -> {
                 if (configurationRetentionJob == null && !foregroundStarted) {
                     stopSelfResult(startId)
@@ -112,7 +133,7 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
         configurationRetentionJob?.cancel()
         runCatching { unregisterReceiver(bluetoothStateReceiver) }
         serviceScope.cancel()
-        engine.closeSession()
+        engine.close()
         super.onDestroy()
     }
 
@@ -134,10 +155,8 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
         configurationRetentionJob = serviceScope.launch {
             delay(CONFIGURATION_RETENTION_MILLIS)
             configurationRetentionJob = null
-            if (!foregroundStarted) {
-                engine.onAppBackgrounded()
-                stopSelf()
-            }
+            onAppBackgrounded()
+            if (!foregroundStarted) stopSelf()
         }
     }
 
@@ -148,12 +167,12 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
         if (retained && !foregroundStarted) stopSelf()
     }
 
-    private fun updatePersistentNotification(state: DeviceLinkUiState) {
+    private fun updatePersistentNotification(state: DeviceLinkSessionState) {
         val manager = getSystemService(NotificationManager::class.java)
         manager.notify(NOTIFICATION_ID, buildNotification(state))
     }
 
-    private fun buildNotification(state: DeviceLinkUiState): Notification {
+    private fun buildNotification(state: DeviceLinkSessionState): Notification {
         val address = state.selectedDeviceAddress
         val suffix = address?.takeLast(5)?.replace(":", "")
         val deviceName = address?.let {
@@ -204,36 +223,26 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
         private const val CONFIGURATION_RETENTION_MILLIS = 5_000L
     }
 
-    override val state get() = engine.state
-
     override fun onHostStateChanged(host: DeviceLinkHostState) = engine.onHostStateChanged(host)
-    override fun onAppForegrounded(host: DeviceLinkHostState) = engine.onAppForegrounded(host)
-    override fun onAppBackgrounded() = engine.onAppBackgrounded()
+    override fun onAppForegrounded(host: DeviceLinkHostState) {
+        uiForeground = true
+        engine.onAppForegrounded(host)
+    }
+
+    override fun onAppBackgrounded() {
+        uiForeground = false
+        engine.onAppBackgrounded()
+    }
+
     override fun startDeviceScan() = engine.startDeviceScan()
     override fun selectDevice(address: String) = engine.selectDevice(address)
     override fun connect(address: String) = engine.connect(address)
     override fun connectSelected() = engine.connectSelected()
-    override fun connect() = engine.connect()
     override fun disconnect() = engine.disconnect()
-    override fun setKeepConnected(enabled: Boolean) {
-        engine.setKeepConnected(enabled)
-        if (engine.state.value.keepConnected) {
-            ContextCompat.startForegroundService(
-                this,
-                Intent(this, DeviceLinkSessionService::class.java)
-                    .setAction(ACTION_KEEP_CONNECTED),
-            )
-        } else {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            foregroundStarted = false
-            stopSelf()
-        }
-    }
+    override fun setKeepConnected(enabled: Boolean) = engine.setKeepConnected(enabled)
     override fun beginBondReplacement() = engine.beginBondReplacement()
     override fun refresh() = engine.refresh()
     override fun startWifiScan() = engine.startWifiScan()
-    @Deprecated("Use startWifiScan")
-    override fun startScan() = engine.startWifiScan()
     override fun selectWifiNetwork(ssid: String, security: WifiSecurity) =
         engine.selectWifiNetwork(ssid, security)
     override fun clearWifiNetworkSelection() = engine.clearWifiNetworkSelection()
@@ -247,7 +256,7 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
     override fun clearError() = engine.clearError()
 }
 
-internal fun deviceLinkNotificationPhaseText(state: DeviceLinkUiState): String = when {
+internal fun deviceLinkNotificationPhaseText(state: DeviceLinkSessionState): String = when {
     state.pairing.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION -> "正在配对"
     state.connectionPhase == DeviceConnectionPhase.CONNECTING &&
         state.lastCommand?.startsWith("RECONNECT") == true -> "正在恢复连接"

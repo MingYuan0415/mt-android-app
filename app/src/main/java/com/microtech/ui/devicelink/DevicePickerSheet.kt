@@ -35,12 +35,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.microtech.link.v1.V1DeviceCandidate
+import com.microtech.session.DeviceLinkSessionState
+import com.microtech.session.DeviceScanPhase
 import com.microtech.ui.theme.DeviceStatusTone
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DevicePickerSheet(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     hostReady: Boolean,
     autoScanOnOpen: Boolean,
     onDismiss: () -> Unit,
@@ -90,7 +92,7 @@ fun DevicePickerSheet(
     pendingSwitch?.let { candidate ->
         ConfirmDialog(
             title = "切换设备？",
-            message = "当前连接将断开，未完成的设备操作会取消。确认连接“${deviceDisplayName(candidate)}”吗？",
+            message = "当前连接将断开，已提交的设备操作可能继续执行。重新连接后可查看结果。确认连接“${deviceDisplayName(candidate)}”吗？",
             confirmLabel = "切换并连接",
             onConfirm = {
                 pendingSwitch = null
@@ -118,7 +120,7 @@ fun DevicePickerSheet(
 
 @Composable
 private fun DevicePickerContent(
-    state: DeviceLinkUiState,
+    state: DeviceLinkSessionState,
     hostReady: Boolean,
     onScan: () -> Unit,
     onSelect: (V1DeviceCandidate) -> Unit,

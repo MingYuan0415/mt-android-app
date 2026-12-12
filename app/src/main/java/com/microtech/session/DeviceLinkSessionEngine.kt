@@ -18,6 +18,7 @@ import com.microtech.link.v1.V1TransportEvent
 import com.microtech.link.v1.V1WifiStatus
 import com.microtech.link.v1.WifiFailure
 import com.microtech.link.v1.WifiSecurity
+import com.microtech.link.v1.WifiState
 import com.microtech.storage.PreferredDeviceStore
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -123,6 +124,7 @@ internal class DeviceLinkSessionEngine(
 
     override fun onAppBackgrounded() {
         foreground = false
+        interruptProvision()
         stopPolling()
         // A reconnect can itself be waiting for Android's pairing dialog.
         // stopForegroundSession cancels the backoff when no lease applies.
@@ -356,7 +358,29 @@ internal class DeviceLinkSessionEngine(
         }
     }
 
-    override fun setCredentials(ssid: String, password: String, security: WifiSecurity) {
+    override fun dismissProvision() {
+        if (state.value.provisioning?.running != true) update { copy(provisioning = null) }
+    }
+
+    private fun interruptProvision() {
+        val progress = state.value.provisioning ?: return
+        if (progress.running) update { copy(provisioning = progress.copy(stage = ProvisionStage.INTERRUPTED)) }
+    }
+
+    override fun provisionWifi(ssid: String, password: String, security: WifiSecurity) {
+        val snapshot = state.value
+        val wifi = snapshot.wifi ?: return
+        if (!foreground || !sessionSynced || !snapshot.hostReady || !snapshot.connected || snapshot.busy || slotOccupied() ||
+            snapshot.provisioning?.running == true || wifi.state !in setOf(WifiState.IDLE, WifiState.ERROR, WifiState.CONNECTED)
+        ) return
+        val progress = WifiProvision(ssid, ProvisionStage.SAVING, switching = wifi.state == WifiState.CONNECTED)
+        submitCredentials(ssid, password, security, progress)
+    }
+
+    override fun setCredentials(ssid: String, password: String, security: WifiSecurity) =
+        submitCredentials(ssid, password, security, null)
+
+    private fun submitCredentials(ssid: String, password: String, security: WifiSecurity, progress: WifiProvision?) {
         val validation = validateWifiCredentials(ssid, password, security)
         if (!validation.valid) {
             update {
@@ -364,10 +388,12 @@ internal class DeviceLinkSessionEngine(
             }
             return
         }
+        if (progress != null) update { copy(provisioning = progress) }
         val ssidBytes = ssid.encodeToByteArray()
         val passwordBytes = if (security == WifiSecurity.OPEN) ByteArray(0) else password.encodeToByteArray()
         runCommand(
             name = "SET_CREDENTIALS",
+            progress = progress,
             cleanup = {
                 ssidBytes.fill(0)
                 passwordBytes.fill(0)
@@ -468,6 +494,7 @@ internal class DeviceLinkSessionEngine(
             pairing.state.value.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
         backgroundDisconnectPending = false
         retireConnection(event.connection)
+        interruptProvision()
         activeConnection = null
         sessionSynced = false
         stopPolling()
@@ -532,6 +559,7 @@ internal class DeviceLinkSessionEngine(
 
     private fun invalidateConnection(message: String, retry: Boolean) {
         stopPolling()
+        interruptProvision()
         sessionSynced = false
         activeConnection = null
         state.value.selectedDeviceAddress?.let { address -> updateDeviceState(address) { clearSlot() } }
@@ -687,6 +715,7 @@ internal class DeviceLinkSessionEngine(
     private suspend fun clearFailedConnection(identity: V1ConnectionIdentity) {
         retireConnection(identity)
         if (activeConnection != identity) return
+        interruptProvision()
         activeConnection = null
         sessionSynced = false
         stopPolling()
@@ -711,12 +740,18 @@ internal class DeviceLinkSessionEngine(
 
     private fun runCommand(
         name: String,
+        progress: WifiProvision? = null,
         cleanup: () -> Unit = {},
         failure: (Throwable) -> Unit = {},
         cancelled: () -> Unit = {},
         rejected: () -> Unit = {},
         block: suspend () -> Any?,
     ) {
+        if (progress == null && name != "GET_STATUS" && state.value.provisioning?.running == true) {
+            cleanup()
+            rejected()
+            return
+        }
         if (!foreground || !mutableState.value.hostReady) {
             cleanup()
             rejected()
@@ -741,6 +776,7 @@ internal class DeviceLinkSessionEngine(
             if (!tryBeginWork(name, allowBusy = recovery?.isActive == true)) {
                 cleanup()
                 rejected()
+                if (progress != null) interruptProvision()
                 update { copy(error = "当前已有操作正在执行，请稍候") }
                 return@launchSession
             }
@@ -752,6 +788,7 @@ internal class DeviceLinkSessionEngine(
                             rejected()
                             return@launchSession
                         }
+                        if (progress != null && state.value.provisioning != progress) return@launchSession
                         if (name != "GET_STATUS" && slotOccupied()) {
                             rejected()
                             update { copy(error = "请先查询并完成上一项操作") }
@@ -760,6 +797,9 @@ internal class DeviceLinkSessionEngine(
                         val revision = terminalRevision
                         val result = block()
                         if (activeConnection != identity) return@launchSession
+                        if (result is Long && progress != null && state.value.provisioning == progress) {
+                            update { copy(provisioning = progress.copy(operationId = result)) }
+                        }
                         when (result) {
                             is V1WifiStatus -> update { copy(wifi = result) }
                             is Long -> if (revision == terminalRevision) {
@@ -773,6 +813,9 @@ internal class DeviceLinkSessionEngine(
                 cancelled()
                 throw error
             } catch (error: V1RemoteException) {
+                if (progress != null && state.value.provisioning == progress && error.status == V1Status.STORAGE) {
+                    update { copy(provisioning = progress.copy(stage = ProvisionStage.FAILED, failure = WifiFailure.STORAGE)) }
+                }
                 if (name != "GET_STATUS" && error.status == V1Status.BUSY && activeConnection == identity) {
                     rejected()
                     updateDeviceState(identity.address) { copy(recoveryRequired = true) }
@@ -785,6 +828,7 @@ internal class DeviceLinkSessionEngine(
                 failure(error)
                 update { copy(error = "$name：${error.message ?: "执行失败"}") }
             } finally {
+                if (progress != null && state.value.provisioning == progress) interruptProvision()
                 cleanup()
                 endWork()
             }
@@ -892,6 +936,7 @@ internal class DeviceLinkSessionEngine(
         when {
             record == null -> {
                 stopPolling()
+                interruptProvision()
                 updateDeviceState(identity.address) { clearSlot() }
             }
             record.phase == OperationPhase.ACTIVE -> {
@@ -943,6 +988,16 @@ internal class DeviceLinkSessionEngine(
             stopPolling()
             lastAcknowledged = TerminalKey(identity, record.operationId)
             updateDeviceState(identity.address) { clearSlot() }
+            val current = state.value.provisioning ?: return
+            if (!current.running || !foreground) return
+            val next = current.acknowledged(record, state.value.wifi)
+            update { copy(provisioning = next) }
+            // The next command waits for this recovery job to release both locks.
+            when (next.stage) {
+                ProvisionStage.DISCONNECTING -> runCommand("DISCONNECT", next) { client.disconnectWifi() }
+                ProvisionStage.CONNECTING -> runCommand("CONNECT", next) { client.connectWifi() }
+                else -> Unit
+            }
         } catch (error: V1RemoteException) {
             if (activeConnection != identity) return
             if (error.opcode == V1Contract.ACK_OPERATION && error.status == V1Status.BUSY) {
@@ -1003,6 +1058,7 @@ internal class DeviceLinkSessionEngine(
     }
 
     private fun stopForegroundSession() {
+        update { copy(provisioning = null) }
         mutableState.value.selectedDeviceAddress?.let { address ->
             updateDeviceState(address) { clearSlot() }
         }
@@ -1091,6 +1147,7 @@ internal class DeviceLinkSessionEngine(
             update {
                 copy(
                     selectedDeviceAddress = address,
+                    provisioning = if (address == selectedDeviceAddress) provisioning else null,
                     operation = deviceState.operation,
                     pendingOperationId = deviceState.pendingOperationId,
                     recoveryRequired = deviceState.recoveryRequired,

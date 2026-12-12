@@ -1,708 +1,257 @@
 package com.microtech.ui.devicelink
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Bluetooth
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material.icons.rounded.Wifi
-import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import com.microtech.R
 import com.microtech.link.v1.V1ScanNetwork
-import com.microtech.link.v1.V1WifiStatus
 import com.microtech.link.v1.WifiFailure
 import com.microtech.link.v1.WifiSecurity
 import com.microtech.link.v1.WifiState
-import com.microtech.session.DeviceConnectionPhase
-import com.microtech.session.DeviceOperationPhase
-import com.microtech.session.DeviceLinkSessionState
-import com.microtech.session.WifiCredentialValidation
-import com.microtech.session.WifiNetworkSelectionState
-import com.microtech.session.WifiScanPhase
-import com.microtech.session.validateWifiCredentials
-import com.microtech.ui.theme.DeviceStatusTone
-import com.microtech.ui.theme.MicroTechTheme
-import com.microtech.ui.theme.deviceStatusColors
+import com.microtech.session.*
+
+internal val DeviceLinkSessionState.canStartWifi: Boolean get() = connected && !busy &&
+    operationPhase == DeviceOperationPhase.IDLE && provisioning?.running != true &&
+    wifi?.state in setOf(WifiState.IDLE, WifiState.ERROR, WifiState.CONNECTED)
 
 @Composable
-fun DeviceWifiScreen(
-    state: DeviceLinkSessionState,
-    hostReady: Boolean,
-    onOpenPicker: () -> Unit,
-    onConnect: () -> Unit,
-    onCancelConnection: () -> Unit,
-    onRefresh: () -> Unit,
-    onStartScan: () -> Unit,
-    onConnectWifi: () -> Unit,
-    onDisconnectWifi: () -> Unit,
-    onForget: () -> Unit,
-    onSetCredentials: (ssid: String, password: String, security: WifiSecurity) -> Unit,
-    onSelectWifiNetwork: (String, WifiSecurity) -> Unit,
-    onClearWifiNetworkSelection: () -> Unit,
-    onOpenDiagnostics: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    var ssid by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var security by remember { mutableStateOf(WifiSecurity.PERSONAL) }
-    var showPassword by remember { mutableStateOf(false) }
-    var setupExpanded by remember {
-        mutableStateOf(state.wifi?.profileSsid?.decodeToString()?.isNotBlank() != true)
-    }
-    var showValidation by remember { mutableStateOf(false) }
-    var confirmForget by remember { mutableStateOf(false) }
-
-    LaunchedEffect(state.selectedDeviceAddress) {
-        ssid = ""
-        password = ""
-        security = WifiSecurity.PERSONAL
-        showPassword = false
-        showValidation = false
-    }
-    LaunchedEffect(state.wifiSelection.selectedSsid, state.wifiSelection.selectedSecurity) {
-        state.wifiSelection.selectedSsid?.let { ssid = it }
-        state.wifiSelection.selectedSecurity?.let { security = it }
-        password = ""
-    }
-    LaunchedEffect(state.connected) {
-        if (state.connected && state.wifi == null) setupExpanded = true
-    }
-
-    val connected = hostReady && state.connected
-    val presentation = wifiPresentation(state.wifi)
-    val wifiUnavailable = state.wifi?.state == WifiState.UNAVAILABLE
-    val scanning = !state.recoveryRequired && (state.wifiSelection.phase == WifiScanPhase.SCANNING ||
-        (state.busy && state.lastCommand == "SCAN"))
-    val operationActive = state.operationPhase != DeviceOperationPhase.IDLE
-    val canOperate = connected && !state.busy && !presentation.isWorkingState &&
-        !wifiUnavailable && !scanning && !operationActive
-    val activity = operationActivity(state)
-    val validation = validateWifiCredentials(ssid, password, security)
-    val guard = wifiConnectionGuard(state.wifi, ssid)
-
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .testTag("wifi-screen")
-            .imePadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        ScreenHeader(
-            title = "Wi-Fi 网络",
-            subtitle = "管理设备连接的网络，配置保存在设备上。",
-        )
-        if (!state.connected) {
-            ConnectionRequiredCard(
-                state = state,
-                hostReady = hostReady,
-                onOpenPicker = onOpenPicker,
-                onConnect = onConnect,
-                onCancelConnection = onCancelConnection,
-            )
-            DisconnectedScanHistory(state = state)
-            return@Column
-        }
-        activity?.let { OperationActivityRow(it) }
-        if (state.recoveryRequired) {
-            TextButton(onClick = onOpenDiagnostics, modifier = Modifier.testTag("wifi-recover")) {
-                Text("前往设置查询操作")
-            }
-        }
-        WifiStatusCard(
-            state = state,
-            presentation = presentation,
-            guard = guard,
-            canOperate = canOperate,
-            onRefresh = onRefresh,
-            onConnect = onConnectWifi,
-            onDisconnect = onDisconnectWifi,
-            onForget = { confirmForget = true },
-            onConfigure = { setupExpanded = true },
-        )
-        WifiSetupCard(
-            state = state,
-            ssid = ssid,
-            password = password,
-            security = security,
-            showPassword = showPassword,
-            showValidation = showValidation,
-            scanning = scanning,
-            canOperate = canOperate,
-            validation = validation,
-            guard = guard,
-            expanded = setupExpanded,
-            onToggleExpanded = { setupExpanded = !setupExpanded },
-            onSsidChange = {
-                if (it != state.wifiSelection.selectedSsid) onClearWifiNetworkSelection()
-                ssid = it
-            },
-            onPasswordChange = { password = it },
-            onSecurityChange = { next ->
-                if (next != state.wifiSelection.selectedSecurity) onClearWifiNetworkSelection()
-                security = next
-                if (next == WifiSecurity.OPEN) password = ""
-            },
-            onTogglePassword = { showPassword = !showPassword },
-            onStartScan = onStartScan,
-            onSelectNetwork = { networkSsid, networkSecurity ->
-                onSelectWifiNetwork(networkSsid, networkSecurity)
-                setupExpanded = true
-            },
-            onClearNetworkSelection = {
-                onClearWifiNetworkSelection()
-                ssid = ""
-                password = ""
-            },
-            onSave = {
-                showValidation = true
-                if (validation.valid) {
-                    onSetCredentials(ssid, password, security)
-                    password = ""
-                    showPassword = false
-                }
-            },
-            onConnect = onConnectWifi,
-            onOpenDiagnostics = onOpenDiagnostics,
-        )
-    }
-
-    if (confirmForget) {
-        ConfirmDialog(
-            title = "忘记这个网络？",
-            message = "设备将删除已保存的 Wi-Fi 配置，之后需要重新输入密码。",
-            confirmLabel = "忘记网络",
-            onConfirm = {
-                confirmForget = false
-                onForget()
-            },
-            onDismiss = { confirmForget = false },
-        )
-    }
+internal fun Recovery(state: DeviceLinkSessionState, query: () -> Unit) {
+    Hint(stringResource(R.string.unconfirmed), centered = true)
+    Primary(stringResource(R.string.query), "wifi-recover", !state.busy, query)
 }
 
 @Composable
-private fun ConnectionRequiredCard(
-    state: DeviceLinkSessionState,
-    hostReady: Boolean,
-    onOpenPicker: () -> Unit,
-    onConnect: () -> Unit,
-    onCancelConnection: () -> Unit,
-) {
-    val pending = state.connectionPhase == DeviceConnectionPhase.CONNECTING ||
-        state.connectionPhase == DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION ||
-        state.connectionPhase == DeviceConnectionPhase.WAITING_FOR_DEVICE_CONFIRMATION
-    SectionCard(
-        title = if (pending) "正在连接设备" else "先连接设备",
-        icon = Icons.Rounded.Bluetooth,
-    ) {
-        Text(
-            when {
-                !hostReady -> "请先允许蓝牙权限并开启蓝牙。"
-                pending -> "设备连接完成后才能管理 Wi-Fi。"
-                else -> "连接设备后才能查看和管理它的 Wi-Fi 网络。"
-            },
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        if (pending) {
-            OperationActivityRow(
-                OperationActivity(
-                    label = when (state.connectionPhase) {
-                        DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION,
-                        DeviceConnectionPhase.WAITING_FOR_DEVICE_CONFIRMATION,
-                        -> "等待配对确认…"
-                        else -> "正在连接设备…"
-                    },
-                    waitingForDevice = true,
-                ),
-            )
-            OutlinedButton(
-                onClick = onCancelConnection,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("取消连接") }
-        } else {
-            Button(
-                onClick = if (state.selectedDeviceAddress == null) onOpenPicker else onConnect,
-                enabled = hostReady && !state.busy,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("connect-device-from-wifi"),
-            ) {
-                Text(if (state.selectedDeviceAddress == null) "连接设备" else "重新连接")
-            }
-            if (state.selectedDeviceAddress != null) {
-                OutlinedButton(
-                    onClick = onOpenPicker,
-                    enabled = hostReady && !state.busy,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("change-device-from-wifi"),
-                ) { Text("更换设备") }
-            }
+private fun Disconnected(state: DeviceLinkSessionState, retry: () -> Unit) {
+    Page("offline", Scene.TROUBLE, stringResource(R.string.offline), stringResource(R.string.offline_hint)) {
+        Primary(stringResource(R.string.reconnect), "reconnect", !state.busy, retry)
+        val history = state.wifiSelection.networks.ifEmpty { state.lastScan?.networks.orEmpty() }
+        if (history.isNotEmpty()) {
+            GroupTitle(stringResource(R.string.previous))
+            Panel { history.forEach { Item(it.ssid.decodeToString(), Icons.Rounded.Wifi, wifiSecurityLabel(it.security)) } }
         }
     }
 }
 
 @Composable
-private fun DisconnectedScanHistory(state: DeviceLinkSessionState) {
-    val scan = state.lastScan
-    val selection = state.wifiSelection
-    val networks = selection.networks.ifEmpty { scan?.networks ?: emptyList() }
-    if (scan == null && networks.isEmpty()) return
-    SectionCard(
-        title = "上次扫描结果（可能已过期）",
-        icon = Icons.Rounded.Wifi,
-    ) {
-        val failure = scan?.failure ?: selection.failure
-        if (failure != null && failure != WifiFailure.NONE) {
-            Text(
-                "扫描失败：${wifiFailureLabel(failure)}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
-        if (networks.isEmpty()) {
-            Text(
-                "未发现网络。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        } else {
-            networks.forEach { network ->
-                Text(
-                    "${network.ssid.decodeToString()}  ${wifiSecurityLabel(network.security)}  ${network.rssiDbm} dBm",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun WifiStatusCard(
-    state: DeviceLinkSessionState,
-    presentation: WifiPresentation,
-    guard: WifiConnectionGuard,
-    canOperate: Boolean,
-    onRefresh: () -> Unit,
-    onConnect: () -> Unit,
-    onDisconnect: () -> Unit,
-    onForget: () -> Unit,
-    onConfigure: () -> Unit,
-) {
-    val colors = deviceStatusColors(presentation.tone)
-    SectionCard(
-        modifier = Modifier.testTag("wifi-status"),
-        title = "当前网络",
-        icon = Icons.Rounded.Wifi,
-        action = {
-            TextButton(
-                onClick = onRefresh,
-                enabled = !state.busy,
-                modifier = Modifier.testTag("wifi-refresh"),
-            ) {
-                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("刷新")
-            }
-        },
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            androidx.compose.material3.Surface(
-                shape = MaterialTheme.shapes.medium,
-                color = colors.container,
-                contentColor = colors.onContainer,
-            ) {
-                Text(
-                    presentation.title,
-                    style = MaterialTheme.typography.labelLarge,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                )
-            }
-            presentation.ssid?.let {
-                Spacer(Modifier.width(10.dp))
-                Text(it, style = MaterialTheme.typography.titleMedium, maxLines = 1)
-            }
-        }
-        presentation.detail?.let {
-            Text(
-                it,
-                style = MaterialTheme.typography.bodySmall,
-                color = if (presentation.tone == DeviceStatusTone.FAULT) {
-                    MaterialTheme.colorScheme.error
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-            )
-        }
-        if (presentation.action == WifiStatusAction.CONNECT_SAVED ||
-            presentation.action == WifiStatusAction.RETRY_CONNECTION
-        ) {
-            Text(
-                guard.hint,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            when (presentation.action) {
-                WifiStatusAction.SCAN_NETWORKS,
-                WifiStatusAction.CONFIGURE_NETWORK,
-                -> Button(
-                    onClick = onConfigure,
-                    enabled = canOperate,
-                    modifier = Modifier.weight(1f),
-                ) { Text(if (presentation.action == WifiStatusAction.SCAN_NETWORKS) "配置网络" else "重新配置") }
-                WifiStatusAction.CONNECT_SAVED,
-                WifiStatusAction.RETRY_CONNECTION,
-                -> Button(
-                    onClick = onConnect,
-                    enabled = canOperate && guard.enabled,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("wifi-connect"),
-                ) { Text(if (presentation.action == WifiStatusAction.RETRY_CONNECTION) "重试连接" else "连接 Wi-Fi") }
-                WifiStatusAction.MANAGE_NETWORK -> Button(
-                    onClick = onConfigure,
-                    enabled = canOperate,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("wifi-manage"),
-                ) { Text("更换网络") }
-                null -> Unit
-            }
-            if (presentation.canDisconnect) {
-                OutlinedButton(
-                    onClick = onDisconnect,
-                    enabled = canOperate,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("wifi-disconnect"),
-                ) { Text("断开 Wi-Fi") }
-            }
-        }
-        if (presentation.canForget) {
-            TextButton(
-                onClick = onForget,
-                enabled = canOperate,
-                modifier = Modifier.testTag("wifi-forget"),
-            ) { Text("忘记网络") }
-        }
-        if (state.pendingOperationId != null && !state.recoveryRequired) {
-            Text(
-                "设备正在处理上一个操作，请稍候。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-@Composable
-private fun WifiSetupCard(
-    state: DeviceLinkSessionState,
-    ssid: String,
-    password: String,
-    security: WifiSecurity,
-    showPassword: Boolean,
-    showValidation: Boolean,
-    scanning: Boolean,
-    canOperate: Boolean,
-    validation: WifiCredentialValidation,
-    guard: WifiConnectionGuard,
-    expanded: Boolean,
-    onToggleExpanded: () -> Unit,
-    onSsidChange: (String) -> Unit,
-    onPasswordChange: (String) -> Unit,
-    onSecurityChange: (WifiSecurity) -> Unit,
-    onTogglePassword: () -> Unit,
-    onStartScan: () -> Unit,
-    onSelectNetwork: (String, WifiSecurity) -> Unit,
-    onClearNetworkSelection: () -> Unit,
-    onSave: () -> Unit,
-    onConnect: () -> Unit,
-    onOpenDiagnostics: () -> Unit,
-) {
-    val selection = state.wifiSelection
-    SectionCard(
-        title = "设置网络",
-        icon = Icons.Rounded.Wifi,
-        action = {
-            TextButton(
-                onClick = onToggleExpanded,
-                modifier = Modifier.testTag("wifi-setup-toggle"),
-            ) { Text(if (expanded) "收起" else "添加/更换网络") }
-        },
-    ) {
-        if (!expanded) {
-            Text(
-                "扫描设备附近的网络，或手动输入隐藏网络。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            return@SectionCard
-        }
-        Text("① 选择网络", style = MaterialTheme.typography.titleSmall)
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedButton(
-                onClick = onStartScan,
-                enabled = canOperate && !scanning,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("wifi-scan"),
-            ) { Text(if (scanning) "正在扫描…" else "扫描附近网络") }
-            if (scanning) {
-                LinearProgressIndicator(Modifier.weight(1f))
-            }
-        }
+internal fun WifiDetails(state: DeviceLinkSessionState, retry: () -> Unit, refresh: () -> Unit,
+    connect: () -> Unit, disconnect: () -> Unit, forget: () -> Unit, query: () -> Unit, choose: () -> Unit) {
+    if (!state.connected) return Disconnected(state, retry)
+    var confirm by remember { mutableStateOf(false) }
+    val wifi = wifiPresentation(state.wifi)
+    Page("wifi-screen", Scene.NETWORK, wifi.title, wifi.ssid?.let { stringResource(R.string.saved, it) }) {
         when {
-            selection.phase == WifiScanPhase.FAILED || selection.phase == WifiScanPhase.INTERRUPTED -> {
-                Text(
-                    if (selection.phase == WifiScanPhase.INTERRUPTED) "扫描已中断，请重新扫描。"
-                    else "Wi-Fi 扫描失败" + selection.failure?.let { "：${wifiFailureLabel(it)}" }.orEmpty(),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-                if (selection.networks.isNotEmpty()) {
-                    Text(
-                        "上次扫描结果（可能已过期）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    selection.networks.forEachIndexed { index, network ->
-                        WifiNetworkRow(
-                            network = network,
-                            selected = selection.selectedSsid == network.ssid.decodeToString() &&
-                                selection.selectedSecurity == network.security,
-                            enabled = canOperate,
-                            onSelect = { onSelectNetwork(network.ssid.decodeToString(), network.security) },
-                            modifier = Modifier.testTag("wifi-network-$index"),
-                        )
-                    }
-                }
-            }
-            selection.phase == WifiScanPhase.SCANNING && scanning -> {
-                Text(
-                    "设备正在扫描 Wi-Fi 网络…",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            selection.phase == WifiScanPhase.COMPLETE -> {
-                selection.scannedAtMillis?.let {
-                    Text(
-                        "扫描时间：${formatSeenTime(it)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (selection.networks.isEmpty()) {
-                    Text(
-                        "未发现网络，可手动输入隐藏网络。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                } else {
-                    selection.networks.forEachIndexed { index, network ->
-                        WifiNetworkRow(
-                            network = network,
-                            selected = selection.selectedSsid == network.ssid.decodeToString() &&
-                                selection.selectedSecurity == network.security,
-                            enabled = canOperate,
-                            onSelect = { onSelectNetwork(network.ssid.decodeToString(), network.security) },
-                            modifier = Modifier.testTag("wifi-network-$index"),
-                        )
-                    }
-                }
+            state.recoveryRequired -> Recovery(state, query)
+            state.operationPhase != DeviceOperationPhase.IDLE || state.busy -> {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Hint(stringResource(R.string.updating))
             }
             else -> {
-                Text(
-                    "扫描会读取设备附近最多 5 个网络；也可以直接输入隐藏网络。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                wifi.detail?.let { Hint(it, centered = true) }
+                if (wifi.action == WifiStatusAction.CONNECT_SAVED || wifi.action == WifiStatusAction.RETRY_CONNECTION) {
+                    Primary(stringResource(R.string.connect_saved), "connect-saved", state.canStartWifi, connect)
+                }
+                if (state.canStartWifi) {
+                    if (wifi.canDisconnect || wifi.ssid == null) {
+                        Primary(if (wifi.canDisconnect) stringResource(R.string.change) else stringResource(R.string.setup_wifi), "wifi-change", onClick = choose)
+                    } else Link(stringResource(R.string.change), "wifi-change", onClick = choose)
+                }
+                Panel {
+                    Item(stringResource(R.string.refresh), Icons.Rounded.Refresh, tag = "refresh", onClick = refresh)
+                    if (wifi.canDisconnect) Item(stringResource(R.string.disconnect_wifi), Icons.Rounded.LinkOff,
+                        tag = "disconnect-wifi", onClick = disconnect)
+                    if (wifi.canForget) Item(stringResource(R.string.clear_wifi), Icons.Rounded.DeleteOutline,
+                        tag = "forget", danger = true) { confirm = true }
+                }
             }
         }
-        if (selection.selectedSsid != null) {
-            TextButton(onClick = onClearNetworkSelection) { Text("清除选择") }
-        }
-        Text("② 网络信息", style = MaterialTheme.typography.titleSmall)
-        OutlinedTextField(
-            value = ssid,
-            onValueChange = onSsidChange,
-            label = { Text("SSID") },
-            singleLine = true,
-            enabled = canOperate,
-            isError = (showValidation || ssid.isNotEmpty()) && validation.ssidError != null,
-            supportingText = if ((showValidation || ssid.isNotEmpty()) && validation.ssidError != null) {
-                { Text(validation.ssidError) }
-            } else {
-                null
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("wifi-ssid"),
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(
-                selected = security == WifiSecurity.OPEN,
-                onClick = { onSecurityChange(WifiSecurity.OPEN) },
-                enabled = canOperate,
-                label = { Text("开放网络") },
-                modifier = Modifier.testTag("wifi-security-open"),
-            )
-            FilterChip(
-                selected = security == WifiSecurity.PERSONAL,
-                onClick = { onSecurityChange(WifiSecurity.PERSONAL) },
-                enabled = canOperate,
-                label = { Text("个人网络") },
-                modifier = Modifier.testTag("wifi-security-personal"),
-            )
-        }
-        if (security == WifiSecurity.PERSONAL) {
-            OutlinedTextField(
-                value = password,
-                onValueChange = onPasswordChange,
-                label = { Text("密码") },
-                singleLine = true,
-                enabled = canOperate,
-                isError = (showValidation || password.isNotEmpty()) && validation.passwordError != null,
-                supportingText = if ((showValidation || password.isNotEmpty()) && validation.passwordError != null) {
-                    { Text(validation.passwordError) }
-                } else {
-                    null
-                },
-                visualTransformation = if (showPassword) {
-                    VisualTransformation.None
-                } else {
-                    PasswordVisualTransformation()
-                },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                trailingIcon = {
-                    IconButton(onClick = onTogglePassword) {
-                        Icon(
-                            if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                            contentDescription = if (showPassword) "隐藏密码" else "显示密码",
-                        )
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("wifi-password"),
-            )
-        }
-        Text(
-            "密码只发送到设备，不会保存在手机上；提交后会立即从输入框清除。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Text("③ 保存并连接", style = MaterialTheme.typography.titleSmall)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                onClick = onSave,
-                enabled = canOperate && validation.valid,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("wifi-save"),
-            ) { Text("保存到设备") }
-            OutlinedButton(
-                onClick = onConnect,
-                enabled = canOperate && guard.enabled && state.wifi?.state != WifiState.CONNECTED,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("wifi-connect-setup"),
-            ) { Text("连接已保存网络") }
-        }
-        if (selection.selectedSsid == null && ssid.isNotEmpty()) {
-            Text(
-                "手动输入的网络不会被扫描结果选中，保存时会直接使用当前 SSID。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        TextButton(
-            onClick = onOpenDiagnostics,
-            modifier = Modifier.testTag("wifi-diagnostics"),
-        ) { Text("查看操作记录与诊断") }
     }
+    if (confirm) ConfirmDialog(stringResource(R.string.clear_wifi), stringResource(R.string.clear_warning),
+        stringResource(R.string.clear_all), { confirm = false }, onConfirm = forget)
 }
 
-@Preview(name = "Wi-Fi 页 · 已连接", showBackground = true, widthDp = 390, heightDp = 844)
 @Composable
-private fun DeviceWifiConnectedPreview() {
-    val state = DeviceLinkSessionState(
-        connected = true,
-        selectedDeviceAddress = "AA:BB:CC:DD:EE:FF",
-        wifi = V1WifiStatus(
-            state = WifiState.CONNECTED,
-            failure = WifiFailure.NONE,
-            profileSsid = "Home".encodeToByteArray(),
-        ),
-        wifiSelection = WifiNetworkSelectionState(
-            networks = listOf(
-                V1ScanNetwork("Home".encodeToByteArray(), WifiSecurity.PERSONAL, -42),
-                V1ScanNetwork("Guest".encodeToByteArray(), WifiSecurity.OPEN, -58),
-            ),
-            selectedSsid = "Home",
-            selectedSecurity = WifiSecurity.PERSONAL,
-            phase = WifiScanPhase.COMPLETE,
-            scannedAtMillis = System.currentTimeMillis(),
-        ),
-    )
-    MicroTechTheme {
-        DeviceWifiScreen(
-            state = state,
-            hostReady = true,
-            onOpenPicker = {},
-            onConnect = {},
-            onCancelConnection = {},
-            onRefresh = {},
-            onStartScan = {},
-            onConnectWifi = {},
-            onDisconnectWifi = {},
-            onForget = {},
-            onSetCredentials = { _, _, _ -> },
-            onSelectWifiNetwork = { _, _ -> },
-            onClearWifiNetworkSelection = {},
-            onOpenDiagnostics = {},
-        )
+internal fun NetworkList(state: DeviceLinkSessionState, retry: () -> Unit, scan: () -> Unit,
+    query: () -> Unit, refresh: () -> Unit, choose: (V1ScanNetwork?) -> Unit) {
+    if (!state.connected) return Disconnected(state, retry)
+    val selection = state.wifiSelection
+    val scanning = selection.phase == WifiScanPhase.SCANNING && !state.recoveryRequired
+    var started by rememberSaveable { mutableStateOf(false) }
+    var help by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(state.canStartWifi, scanning, state.operationPhase) {
+        if (scanning || state.operationPhase != DeviceOperationPhase.IDLE) started = true
+        if (!started && state.canStartWifi) {
+            started = true
+            scan()
+        }
+    }
+    val stale = selection.phase in setOf(WifiScanPhase.FAILED, WifiScanPhase.INTERRUPTED, WifiScanPhase.SCANNING)
+    Page("networks", Scene.NETWORK, stringResource(R.string.choose_network), stringResource(R.string.networks_hint)) {
+        when {
+            state.recoveryRequired -> Recovery(state, query)
+            scanning || state.busy || state.operationPhase != DeviceOperationPhase.IDLE -> {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Hint(if (scanning) stringResource(R.string.scanning_wifi) else stringResource(R.string.updating))
+            }
+            !state.canStartWifi -> {
+                Hint(wifiPresentation(state.wifi).title)
+                Primary(stringResource(R.string.refresh), "refresh", onClick = refresh)
+            }
+            stale -> Hint(stringResource(R.string.scan_interrupted))
+            selection.networks.isEmpty() -> Hint(stringResource(R.string.empty_networks))
+        }
+        if (selection.networks.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) {
+                    GroupTitle(if (stale) stringResource(R.string.previous) else stringResource(R.string.available))
+                }
+                if (!state.recoveryRequired) Link(stringResource(R.string.network_scan_short), "wifi-scan", state.canStartWifi, scan)
+            }
+            Panel {
+                selection.networks.forEach { network ->
+                    Item(network.ssid.decodeToString(),
+                        if (network.security == WifiSecurity.OPEN) Icons.Rounded.Wifi else Icons.Rounded.Lock,
+                        wifiSecurityLabel(network.security), "network", state.canStartWifi,
+                        trailing = { Signal(network.rssiDbm) }) { choose(network) }
+                }
+            }
+        }
+        if (!state.recoveryRequired) {
+            Panel {
+                Item(stringResource(R.string.manual), Icons.Rounded.Add, tag = "manual", enabled = state.canStartWifi) { choose(null) }
+                if (selection.networks.isEmpty()) Item(stringResource(R.string.rescan), Icons.Rounded.Refresh, tag = "wifi-scan", enabled = state.canStartWifi, onClick = scan)
+            }
+            Link(stringResource(R.string.network_help), "wifi-help") { help = true }
+        }
+    }
+    if (help) AlertDialog(onDismissRequest = { help = false }, title = { Text(stringResource(R.string.network_help)) },
+        text = { Text(stringResource(R.string.network_help_text)) },
+        confirmButton = { Link(stringResource(R.string.understood), "help-close") { help = false } })
+}
+
+@Composable
+internal fun Credentials(state: DeviceLinkSessionState, retry: () -> Unit,
+    submit: (String, String, WifiSecurity) -> Unit) {
+    if (!state.connected) return Disconnected(state, retry)
+    val selected = state.wifiSelection.selectedSsid
+    var ssid by remember(selected) { mutableStateOf(selected.orEmpty()) }
+    var security by remember(selected) { mutableStateOf(state.wifiSelection.selectedSecurity ?: WifiSecurity.PERSONAL) }
+    var password by remember { mutableStateOf("") }
+    var visible by remember { mutableStateOf(false) }
+    var validate by remember { mutableStateOf(false) }
+    val validation = validateWifiCredentials(ssid, password, security)
+    val secure = security == WifiSecurity.PERSONAL
+    val switching = state.wifi?.state == WifiState.CONNECTED
+    val focus = remember { FocusRequester() }
+    val manager = LocalFocusManager.current
+    val send = {
+        validate = true
+        if (validation.valid && state.canStartWifi) {
+            manager.clearFocus()
+            submit(ssid, password, security)
+            password = ""
+            visible = false
+        }
+    }
+    Page("credentials", title = selected ?: stringResource(R.string.manual)) {
+        if (selected == null) {
+            val issue = validation.ssidError.takeIf { validate || ssid.isNotEmpty() }
+            OutlinedTextField(ssid, { ssid = it }, Modifier.fillMaxWidth().focusRequester(focus).testTag("wifi-ssid"),
+                label = { Text(stringResource(R.string.ssid)) }, singleLine = true, shape = MaterialTheme.shapes.medium,
+                isError = issue != null, supportingText = issue?.let { { Text(it) } },
+                keyboardOptions = KeyboardOptions(imeAction = if (secure) ImeAction.Next else ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { manager.clearFocus() }))
+            ToggleRow(stringResource(R.string.requires_password), secure, "secure-switch") {
+                security = if (it) WifiSecurity.PERSONAL else WifiSecurity.OPEN
+                password = ""
+                visible = false
+                validate = false
+            }
+        }
+        if (secure) {
+            val issue = if (validation.passwordError != null && (validate || password.isNotEmpty())) {
+                stringResource(R.string.invalid_password)
+            } else null
+            OutlinedTextField(password, { password = it },
+                Modifier.fillMaxWidth().then(if (selected != null) Modifier.focusRequester(focus) else Modifier).testTag("wifi-password"),
+                label = { Text(stringResource(R.string.password)) }, shape = MaterialTheme.shapes.medium, singleLine = true,
+                isError = issue != null, supportingText = issue?.let { { Text(it) } },
+                visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { send() }),
+                trailingIcon = {
+                    IconButton({ visible = !visible }) {
+                        Icon(if (visible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                            if (visible) stringResource(R.string.hide_password) else stringResource(R.string.show_password))
+                    }
+                })
+            Hint(stringResource(R.string.private_hint))
+        } else Hint(stringResource(R.string.open_warning))
+        if (switching) Hint(stringResource(R.string.switch_warning))
+        Primary(if (switching) stringResource(R.string.switch_wifi) else stringResource(R.string.join), "wifi-submit", state.canStartWifi, send)
+    }
+    LaunchedEffect(selected) { if (selected == null || secure) focus.requestFocus() }
+}
+
+@Composable
+internal fun ProvisionResult(state: DeviceLinkSessionState, retry: () -> Unit, query: () -> Unit,
+    choose: () -> Unit, done: () -> Unit, edit: () -> Unit, review: () -> Unit = done) {
+    if (!state.connected) return Disconnected(state, retry)
+    val result = state.provisioning
+    val recovery = state.recoveryRequired
+    val running = !recovery && (result?.running == true || state.operationPhase != DeviceOperationPhase.IDLE)
+    val success = result?.stage == ProvisionStage.CONNECTED && !recovery &&
+        state.wifi?.state == WifiState.CONNECTED && state.wifi.profileSsid.decodeToString() == result.ssid
+    val title = when {
+        recovery -> stringResource(R.string.pending)
+        success -> stringResource(R.string.success)
+        result?.stage == ProvisionStage.SAVING -> stringResource(R.string.saving)
+        result?.stage == ProvisionStage.DISCONNECTING -> stringResource(R.string.switching)
+        running -> stringResource(R.string.joining)
+        result?.stage == ProvisionStage.OTHER_NETWORK -> stringResource(R.string.fallback)
+        result?.failure == WifiFailure.STORAGE -> stringResource(R.string.saved_failure)
+        result?.stage == ProvisionStage.FAILED -> wifiFailureLabel(result.failure)
+        else -> stringResource(R.string.interrupted)
+    }
+    val detail = when {
+        result == null || result.stage == ProvisionStage.INTERRUPTED -> stringResource(R.string.interrupted_hint)
+        result.stage == ProvisionStage.OTHER_NETWORK -> stringResource(R.string.not_target, result.ssid)
+        success -> stringResource(R.string.success_detail, result.ssid)
+        else -> result.ssid
+    }
+    Page("result", if (success) Scene.SUCCESS else if (running) Scene.WORKING else Scene.TROUBLE, title, detail, hero = true) {
+        when {
+            recovery -> Recovery(state, query)
+            running -> {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Hint(stringResource(R.string.stay_near))
+            }
+            success -> Primary(stringResource(R.string.done), "done", onClick = done)
+            else -> {
+                if (result == null || result.stage == ProvisionStage.INTERRUPTED || result.stage == ProvisionStage.CONNECTED) {
+                    Primary(stringResource(R.string.review_status), "review-status", onClick = review)
+                } else if (result.failure == WifiFailure.AUTHENTICATION) {
+                    Primary(stringResource(R.string.edit_password), "edit-password", onClick = edit)
+                    Link(stringResource(R.string.choose_another), "choose-again", onClick = choose)
+                } else Primary(stringResource(R.string.choose_another), "choose-again", onClick = choose)
+                Link(stringResource(R.string.return_home), "done", onClick = done)
+            }
+        }
     }
 }

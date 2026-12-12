@@ -179,7 +179,7 @@ class SessionLifecycleTest {
             assertTrue(original.closed.await(8, TimeUnit.SECONDS))
             compose.onNodeWithTag("session-retry").assertIsDisplayed().performClick()
             val fresh = nextClient()
-            compose.onNodeWithTag("nav-wifi").assertIsDisplayed()
+            compose.onNodeWithTag("add-device").assertIsDisplayed()
             assertTrue(fresh.commands.isEmpty())
             fresh
         }

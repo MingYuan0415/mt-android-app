@@ -4,6 +4,8 @@
 
 使用 Device Link v1 选择附近的 MicroTech 设备，通过 Android 配对并配置设备的 Wi-Fi。数字比较由系统处理，设备端需要本地确认。连接生命周期与后台策略见[会话模块](app/src/main/java/com/microtech/session/README_ZH.md)。
 
+点「添加设备」并允许访问附近设备。选择设备，在两端核对数字并确认。选择 Wi-Fi 后提交一次，保持 App 在前台直至显示结果。之后可以从主页的「设备 Wi-Fi」更换网络。
+
 ## 快速开始
 
 安装 JDK 25、[CI](.github/workflows/verify.yml) 中列出的 Android SDK 组件及带 pip 的 Python。通过 Android Studio 或 ANDROID_HOME 配置 SDK 路径。可以用 Android Studio 自带的 JDK 启动 Wrapper。[Gradle 守护进程](gradle/gradle-daemon-jvm.properties) 要求 Java 25，本机找不到合适的 JDK 时，自动下载需要联网。用 ./gradlew.bat --version 查看启动器和守护进程的 JVM 信息。

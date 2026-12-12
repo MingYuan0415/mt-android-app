@@ -139,18 +139,14 @@ class DeviceLinkPresentationTest {
     }
 
     @Test
-    fun connectGuardRequiresASavedProfileAndMatchingForm() {
-        val saved = wifi(WifiState.IDLE, WifiFailure.NONE, "Home")
-        assertFalse(wifiConnectionGuard(null, "").enabled)
-        assertTrue(wifiConnectionGuard(saved, "").enabled)
-        assertTrue(wifiConnectionGuard(saved, "Home").enabled)
-        assertFalse(wifiConnectionGuard(saved, "Guest").enabled)
-        assertFalse(
-            wifiConnectionGuard(
-                wifi(WifiState.CONNECTING, WifiFailure.NONE, "Home"),
-                "",
-            ).enabled,
-        )
+    fun networkActionsRequireAnIdleSessionAndUsableWifi() {
+        val state = DeviceLinkSessionState(connected = true, wifi = wifi(WifiState.IDLE, WifiFailure.NONE, "Home"))
+        assertTrue(state.canStartWifi)
+        assertFalse(state.copy(wifi = null).canStartWifi)
+        assertFalse(state.copy(busy = true).canStartWifi)
+        assertFalse(state.copy(recoveryRequired = true).canStartWifi)
+        assertFalse(state.copy(pendingOperationId = 9).canStartWifi)
+        assertFalse(state.copy(wifi = wifi(WifiState.CONNECTING, WifiFailure.NONE, "Home")).canStartWifi)
     }
 
     @Test

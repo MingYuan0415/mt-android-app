@@ -18,7 +18,7 @@ Choose evidence for the behavior changed. [Agent workflow](agent-workflow.md) co
 | Session | DeviceLinkSessionEngineTest uses virtual time for missed indications, polling limits, concurrent queries, ACK errors, interrupted scans, connection isolation and retries |
 | Service or storage | DeviceLinkSessionServiceTest covers notification copy. SessionLifecycleTest exercises binding, recreation, notification teardown, delayed service starts, foreground confirmation, retry from MainActivity and preferences |
 | Presentation and credentials | DeviceLinkPresentationTest and WifiCredentialValidationTest |
-| Compose, navigation or theme | DeviceLinkHomeScreenTest covers picker actions, read-only history, manual recovery, credentials and navigation. Inspect affected states and consumers of shared components |
+| Compose, navigation or theme | DeviceLinkHomeScreenTest covers discovery, one-confirmation provisioning, read-only history, manual recovery, credentials and navigation. Inspect affected states and consumers of shared components |
 | Build settings | L3 with the changed toolchain |
 
 ~~~powershell

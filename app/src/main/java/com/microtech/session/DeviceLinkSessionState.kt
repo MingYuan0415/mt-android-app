@@ -37,6 +37,7 @@ data class KnownDeviceMetadata(
 
 data class DeviceLinkSessionState(
     val sessionUnavailable: Boolean = false,
+    val provisioning: WifiProvision? = null,
     val recoveryRequired: Boolean = false,
     val hostReady: Boolean = false,
     val connected: Boolean = false,

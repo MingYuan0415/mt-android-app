@@ -26,6 +26,10 @@ The engine serializes work. When both mutexes are needed, session work precedes 
 - Stop automatic queries after 420 seconds of foreground recovery or on a query error. Keep the slot occupied and offer a manual query. Elapsed time alone cannot determine the device outcome. A busy submission queries the existing slot without resubmitting.
 - Save a terminal result in memory, refresh status and ACK the matching ID in the foreground. With keep-connected enabled, save a background result and defer confirmation until foreground return. A missing record clears the slot. Interrupted scans preserve older networks.
 
+## Wi-Fi provisioning
+
+One user confirmation starts [provisioning](WifiProvision.kt). Save the profile first. If the user agreed to switch and the device is still connected, disconnect Wi-Fi before connecting. Each step waits for a matching successful operation, refreshed status and ACK. The reported profile can differ from a live link after saving. Only a successful CONNECT with a matching connected snapshot completes setup. A different profile reports fallback. Backgrounding, link loss or a missing record stops automatic advancement. A query can recover an outstanding operation without repeating the write.
+
 ## Test boundary
 
 DeviceLinkSessionEngineTest uses a fake transport and virtual time. SessionLifecycleTest exercises Android binding, retention, notification and storage with a test client. Real pairing and RF recovery need [hardware validation](../../../../../../../doc/hardware-validation.md).

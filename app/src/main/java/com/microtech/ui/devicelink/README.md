@@ -6,9 +6,9 @@
 
 ## State and actions
 
-Pages send actions through callbacks. The host handles permissions and system settings. The session owns the connection and per-device history. Keep sheet visibility, focus and transient input local. Clear the password on submission or switching to open security. Never restore credentials from saved state. A missing service shows loading or a binding retry. A failed event stream offers a session retry.
+The host requests permissions when the user adds a device. [Discovery](DeviceDiscoveryScreen.kt) scans once and only connects on selection. Switching a connected device requires confirmation. Android handles pairing. The host preserves navigation across temporary unbinding. A failed session can be retried.
 
-Selecting a candidate requests a single connection. While a device operation is active, Settings allows status and operation queries between exchanges. Wi-Fi links to Settings when manual recovery is needed. An interrupted scan labels prior results as stale.
+[Overview](DeviceOverviewScreen.kt) separates Bluetooth and device Wi-Fi. The [Wi-Fi flow](DeviceWifiScreen.kt) starts a scan on entry, labels old results, and submits credentials once to the session. Keep passwords local and clear them on submit, open security, device switch or exit. Never restore passwords. The user can return home during provisioning or query an unresolved result directly. [Settings](DeviceSettingsScreen.kt) groups background retention, device information, diagnostics and bond replacement. Clearing Wi-Fi removes all saved networks.
 
 ## Test boundary
 

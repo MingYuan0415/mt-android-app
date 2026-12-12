@@ -40,6 +40,10 @@ Record an observed result for each applicable scenario below.
   and ACK confirmation. Verify recovery when GET_OPERATION first returns ACTIVE
   and no terminal indication arrives. Reboot during a scan and verify that a
   missing record permits a new scan while past results remain marked as old.
+- Verify first provisioning and switching with one confirmation. Check successful
+  save before disconnect, the new connection after ACK, and fallback to another
+  saved profile. Confirm a storage failure leaves the current connection alone.
+  Check the all-networks warning before any authorized FORGET test.
 - Confirm credentials are never written to logs, backups, device transfer, or
   crash reports.
 - Compare ordinary background disconnect, configuration recreation, temporary

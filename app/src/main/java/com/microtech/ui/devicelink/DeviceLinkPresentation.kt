@@ -262,29 +262,6 @@ fun wifiPresentation(wifi: V1WifiStatus?): WifiPresentation {
     }
 }
 
-data class WifiConnectionGuard(
-    val enabled: Boolean,
-    val hint: String,
-)
-
-/**
- * CONNECT has no SSID parameter: the device always joins the profile it has stored.
- * Refuse to offer it when the visible form describes a different, unsaved network.
- */
-fun wifiConnectionGuard(wifi: V1WifiStatus?, formSsid: String): WifiConnectionGuard {
-    val savedSsid = wifi?.profileSsid?.decodeToString()?.ifBlank { null }
-    if (savedSsid == null) {
-        return WifiConnectionGuard(false, "先保存网络凭据，再连接 Wi-Fi")
-    }
-    if (wifi.state in setOf(WifiState.SCANNING, WifiState.CONNECTING)) {
-        return WifiConnectionGuard(false, "设备正在处理网络操作")
-    }
-    if (formSsid.isNotBlank() && formSsid != savedSsid) {
-        return WifiConnectionGuard(false, "请先保存当前网络，或清空表单后连接已保存的网络")
-    }
-    return WifiConnectionGuard(true, "将连接设备已保存的网络：$savedSsid")
-}
-
 data class OperationActivity(
     val label: String,
     val waitingForDevice: Boolean,
@@ -344,7 +321,6 @@ data class PairingPresentation(
     val body: String,
     val tone: DeviceStatusTone,
     val settingsAction: PairingSettingsAction?,
-    val showRetry: Boolean,
 )
 
 /** Never offers confirm/reject: Android owns the pairing UI. */
@@ -362,29 +338,24 @@ fun pairingPresentation(
             body = "安全配对已完成，正在同步设备状态。",
             tone = DeviceStatusTone.CONNECTED,
             settingsAction = null,
-            showRetry = false,
         )
         waitingForSystem -> PairingPresentation(
             title = "等待手机确认配对",
-            body = "Android 系统会显示配对请求，MIUI 可能只在通知栏显示。请核对数字一致并确认。" +
-                "切换到系统设置不会中断本次配对（最长 120 秒）。",
+            body = "请核对手机和设备上的数字，两边一致再分别确认。没看到配对请求？请查看手机通知栏。",
             tone = DeviceStatusTone.ATTENTION,
             settingsAction = PairingSettingsAction.OPEN_SETTINGS,
-            showRetry = false,
         )
         waitingForDevice -> PairingPresentation(
             title = "等待设备确认配对",
             body = "请在设备上确认与手机相同的数字。",
             tone = DeviceStatusTone.ATTENTION,
             settingsAction = PairingSettingsAction.OPEN_SETTINGS,
-            showRetry = false,
         )
         pairing.phase == V1PairingPhase.OPENING_WINDOW -> PairingPresentation(
             title = "准备配对",
             body = "请在设备上打开配对窗口。",
             tone = DeviceStatusTone.ATTENTION,
             settingsAction = null,
-            showRetry = false,
         )
         pairing.phase == V1PairingPhase.FAILED -> when (pairing.failureReason) {
             V1PairingFailureReason.STALE_BOND -> PairingPresentation(
@@ -393,21 +364,18 @@ fun pairingPresentation(
                     " 请在系统蓝牙设置中取消该设备的配对，然后返回重新扫描。",
                 tone = DeviceStatusTone.FAULT,
                 settingsAction = PairingSettingsAction.RECOVER_BOND,
-                showRetry = false,
             )
             V1PairingFailureReason.BOND_START_FAILED -> PairingPresentation(
                 title = "无法启动系统配对",
                 body = pairing.error ?: "请在系统蓝牙设置中完成配对后重试。",
                 tone = DeviceStatusTone.FAULT,
                 settingsAction = PairingSettingsAction.OPEN_SETTINGS,
-                showRetry = true,
             )
             else -> PairingPresentation(
                 title = "配对失败",
                 body = pairing.error ?: "请重试，或打开系统蓝牙设置检查配对状态。",
                 tone = DeviceStatusTone.FAULT,
                 settingsAction = PairingSettingsAction.OPEN_SETTINGS,
-                showRetry = true,
             )
         }
         else -> null
@@ -420,12 +388,6 @@ fun shouldShowErrorBanner(state: DeviceLinkSessionState): Boolean {
     if (error.isBlank()) return false
     return !(state.pairing.phase == V1PairingPhase.FAILED && error == state.pairing.error)
 }
-
-fun shouldShowPairingNotice(state: DeviceLinkSessionState): Boolean =
-    state.pairing.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION ||
-        state.pairing.phase == V1PairingPhase.FAILED ||
-        state.connectionPhase == DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION ||
-        state.connectionPhase == DeviceConnectionPhase.WAITING_FOR_DEVICE_CONFIRMATION
 
 fun selectedCandidate(state: DeviceLinkSessionState): V1DeviceCandidate? {
     val address = state.selectedDeviceAddress ?: return null
@@ -456,7 +418,7 @@ fun operationLabel(operation: Operation): String = when (operation) {
     Operation.SET_CREDENTIALS -> "保存网络凭据"
     Operation.CONNECT -> "连接 Wi-Fi"
     Operation.DISCONNECT -> "断开 Wi-Fi"
-    Operation.FORGET -> "忘记网络"
+    Operation.FORGET -> "清空设备 Wi-Fi 配置"
 }
 
 fun operationPhaseLabel(phase: OperationPhase): String = when (phase) {

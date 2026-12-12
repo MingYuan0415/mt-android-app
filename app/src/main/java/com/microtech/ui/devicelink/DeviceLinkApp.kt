@@ -5,7 +5,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -15,10 +18,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -43,43 +48,47 @@ fun DeviceLinkApp(
     }
     val state by session?.state?.collectAsStateWithLifecycle()
         ?: remember { mutableStateOf(DeviceLinkSessionState()) }
+    val pages = rememberSaveableStateHolder()
     if (session == null || state.sessionUnavailable) {
+        LaunchedEffect(state.sessionUnavailable) { if (state.sessionUnavailable) pages.removeState("pages") }
         SessionLoadingScreen(
-            message = if (session == null) sessionUnavailableMessage else state.error ?: "设备会话已停止",
+            message = if (session == null) sessionUnavailableMessage else stringResource(R.string.stopped),
             onRetry = if (session == null) onRetrySession else session::retrySession,
         )
         return
     }
-    DeviceLinkHomeScreen(
-        state = state,
-        hostState = hostState,
-        onOpenHostSettings = onOpenHostSettings,
-        onOpenBondSettings = {
-            session.beginBondReplacement()
-            onOpenBondSettings()
-        },
-        onOpenPairingSettings = onOpenPairingSettings,
-        onConnect = session::connectSelected,
-        onConnectDevice = session::connect,
-        onConnectWifi = session::connectWifi,
-        onDisconnectWifi = session::disconnectWifi,
-        onForget = session::forget,
-        onGetOperation = session::getOperation,
-        onAckOperation = session::ackOperation,
-        onStartDeviceScan = session::startDeviceScan,
-        onRefresh = session::refresh,
-        onStartScan = session::startWifiScan,
-        onSelectWifiNetwork = session::selectWifiNetwork,
-        onClearWifiNetworkSelection = session::clearWifiNetworkSelection,
-        onKeepConnected = { enabled ->
-            onSetKeepConnected?.invoke(enabled) ?: session.setKeepConnected(enabled)
-        },
-        onDisconnectSession = session::disconnect,
-        onSetCredentials = { ssid, password, security ->
-            session.setCredentials(ssid, password, security)
-        },
-        onClearError = session::clearError,
-    )
+    // The activity unbinds while system settings cover it. Preserve navigation, never passwords.
+    pages.SaveableStateProvider("pages") {
+        DeviceLinkHomeScreen(
+            state = state,
+            hostState = hostState,
+            onOpenHostSettings = onOpenHostSettings,
+            onOpenBondSettings = {
+                session.beginBondReplacement()
+                onOpenBondSettings()
+            },
+            onOpenPairingSettings = onOpenPairingSettings,
+            onConnect = session::connectSelected,
+            onConnectDevice = session::connect,
+            onConnectWifi = session::connectWifi,
+            onDisconnectWifi = session::disconnectWifi,
+            onForget = session::forget,
+            onGetOperation = session::getOperation,
+            onAckOperation = session::ackOperation,
+            onStartDeviceScan = session::startDeviceScan,
+            onRefresh = session::refresh,
+            onStartScan = session::startWifiScan,
+            onSelectWifiNetwork = session::selectWifiNetwork,
+            onClearWifiNetworkSelection = session::clearWifiNetworkSelection,
+            onKeepConnected = { enabled ->
+                onSetKeepConnected?.invoke(enabled) ?: session.setKeepConnected(enabled)
+            },
+            onDisconnectSession = session::disconnect,
+            onProvisionWifi = session::provisionWifi,
+            onDismissProvision = session::dismissProvision,
+            onClearError = session::clearError,
+        )
+    }
 }
 
 @Composable
@@ -90,6 +99,8 @@ private fun SessionLoadingScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .safeDrawingPadding()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp)
             .testTag("session-loading"),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -103,13 +114,13 @@ private fun SessionLoadingScreen(
         if (message == null) {
             CircularProgressIndicator(modifier = Modifier.padding(top = 20.dp))
             Text(
-                "正在准备设备会话…",
+                stringResource(R.string.loading_service),
                 modifier = Modifier.padding(top = 16.dp),
                 style = MaterialTheme.typography.bodyLarge,
             )
         } else {
             Text(
-                "无法启动设备会话",
+                stringResource(R.string.failed_service),
                 modifier = Modifier.padding(top = 20.dp),
                 style = MaterialTheme.typography.titleLarge,
             )
@@ -123,7 +134,7 @@ private fun SessionLoadingScreen(
             Button(
                 onClick = onRetry,
                 modifier = Modifier.testTag("session-retry"),
-            ) { Text("重试") }
+            ) { Text(stringResource(R.string.retry_service)) }
         }
     }
 }

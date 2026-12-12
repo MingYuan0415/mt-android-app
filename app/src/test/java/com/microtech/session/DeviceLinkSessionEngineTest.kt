@@ -9,6 +9,7 @@ import com.microtech.link.v1.V1DeviceLinkClient
 import com.microtech.link.v1.V1DisconnectReason
 import com.microtech.link.v1.V1PairingFailureReason
 import com.microtech.link.v1.V1Status
+import com.microtech.link.v1.WifiSecurity
 import com.microtech.link.v1.V1TransportEvent
 import com.microtech.link.v1.v1EchoResponse
 import com.microtech.link.v1.v1Hex
@@ -1547,6 +1548,156 @@ class DeviceLinkSessionEngineTest {
         gate.complete(Unit)
         runCurrent()
         assertTrue(engine.state.value.connected)
+    }
+
+    private inner class ProvisionPeer(connected: Boolean = false) {
+        var status = if (connected) "0500034f6c64" else "020000"
+        var terminal: String? = null
+        var ack = "890100"
+        val peer = FakeV1Transport { request ->
+            val opcode = request.first().toInt()
+            val response = when (opcode) {
+                4, 5, 6 -> "8" + opcode + "01010" + opcode + "000000"
+                V1Contract.GET_OPERATION -> terminal?.let { "880100$it" } ?: "880104"
+                V1Contract.GET_STATUS -> "820100$status"
+                V1Contract.ACK_OPERATION -> ack
+                else -> null
+            }
+            if (response == null) readyResponse(request) else v1EchoResponse(request, v1Hex(response))
+        }
+        val engine = newEngine(V1DeviceLinkClient(peer))
+        val writes get() = peer.requests.map { it.first().toInt() }.filter { it in 4..6 }
+        val stage get() = engine.state.value.provisioning?.stage
+
+        init {
+            engine.openSession(DeviceLinkHostState())
+            submit()
+        }
+
+        fun submit() {
+            engine.provisionWifi("Home", "password", WifiSecurity.PERSONAL)
+            dispatcher.scheduler.runCurrent()
+        }
+
+        fun complete(opcode: Int, snapshot: String, failure: String = "00") {
+            status = snapshot
+            val phase = if (failure == "00") "02" else "03"
+            terminal = "0" + opcode + "0000000" + opcode + phase + failure + "00"
+            engine.getOperation()
+            dispatcher.scheduler.runCurrent()
+        }
+    }
+
+    @Test
+    fun firstSetupVerifiesAfterAckAndDoesNotSubmitTwice() = runTest(dispatcher) {
+        with(ProvisionPeer()) {
+            submit()
+            complete(4, "020004486f6d65")
+            assertEquals(listOf(1, 8, 2, 4, 8, 2, 9, 5), peer.requests.map { it.first().toInt() })
+            complete(5, "050004486f6d65")
+            assertEquals(ProvisionStage.CONNECTED, stage)
+            assertEquals(listOf(4, 5), writes)
+        }
+    }
+
+    @Test
+    fun switchingWaitsForAckAndReportsFallback() = runTest(dispatcher) {
+        with(ProvisionPeer(true)) {
+            ack = "890102"
+            complete(4, "050004486f6d65")
+            assertEquals(listOf(4), writes)
+            ack = "890100"
+            complete(4, "050004486f6d65")
+            complete(6, "020004486f6d65")
+            complete(5, "0500034f6c64")
+            assertEquals(listOf(4, 6, 5), writes)
+            assertEquals(ProvisionStage.OTHER_NETWORK, stage)
+        }
+    }
+
+    @Test
+    fun indicationsAdvanceProvisionWithoutManualQueries() = runTest(dispatcher) {
+        with(ProvisionPeer(true)) {
+            for ((opcode, snapshot) in listOf(4 to "050004486f6d65", 6 to "020004486f6d65", 5 to "050004486f6d65")) {
+                status = snapshot
+                val packet = com.microtech.link.v1.V1Codec.decodeResponse(
+                    v1Hex("f0030" + opcode + "0000000" + opcode + "00"),
+                )
+                peer.emit(V1TransportEvent.PacketReceived(peer.requireConnection(), packet))
+                runCurrent()
+            }
+            assertEquals(listOf(4, 6, 5), writes)
+            assertEquals(ProvisionStage.CONNECTED, stage)
+            assertEquals(3, peer.requests.count { it.first().toInt() == V1Contract.ACK_OPERATION })
+        }
+    }
+
+    @Test
+    fun automaticPollingHandlesLostIndicationsAndAuthenticationFailure() = runTest(dispatcher) {
+        with(ProvisionPeer()) {
+            status = "020004486f6d65"
+            terminal = "0400000004020000"
+            advanceTimeBy(5000)
+            runCurrent()
+            assertEquals(ProvisionStage.CONNECTING, stage)
+            status = "060104486f6d65"
+            terminal = "0500000005030100"
+            advanceTimeBy(5000)
+            runCurrent()
+            assertEquals(ProvisionStage.FAILED, stage)
+            assertEquals(com.microtech.link.v1.WifiFailure.AUTHENTICATION, engine.state.value.provisioning?.failure)
+            assertEquals(listOf(4, 5), writes)
+        }
+    }
+
+    @Test
+    fun mismatchedRecordOrFailedDisconnectStopsAutomaticSteps() = runTest(dispatcher) {
+        with(ProvisionPeer(true)) {
+            terminal = "0a00000004020000"
+            status = "050004486f6d65"
+            engine.getOperation()
+            runCurrent()
+            assertEquals(ProvisionStage.INTERRUPTED, stage)
+            assertEquals(listOf(4), writes)
+        }
+        with(ProvisionPeer(true)) {
+            complete(4, "050004486f6d65")
+            complete(6, "050004486f6d65", "03")
+            assertEquals(ProvisionStage.FAILED, stage)
+            assertEquals(listOf(4, 6), writes)
+        }
+    }
+
+    @Test
+    fun failedOrUnverifiedSaveNeverDisconnects() = runTest(dispatcher) {
+        with(ProvisionPeer(true)) {
+            complete(4, "0500034f6c64", "06")
+            assertEquals(ProvisionStage.FAILED, stage)
+            assertEquals(listOf(4), writes)
+        }
+        with(ProvisionPeer(true)) {
+            complete(4, "0500034f6c64")
+            assertEquals(ProvisionStage.INTERRUPTED, stage)
+            assertEquals(listOf(4), writes)
+        }
+    }
+
+    @Test
+    fun backgroundOrMissingRecordStopsProvisioning() = runTest(dispatcher) {
+        with(ProvisionPeer(true)) {
+            engine.setKeepConnected(true)
+            engine.onAppBackgrounded()
+            complete(4, "050004486f6d65")
+            engine.onAppForegrounded(DeviceLinkHostState())
+            runCurrent()
+            assertEquals(ProvisionStage.INTERRUPTED, stage)
+            assertEquals(listOf(4), writes)
+        }
+        with(ProvisionPeer()) {
+            engine.getOperation()
+            runCurrent()
+            assertEquals(ProvisionStage.INTERRUPTED, stage)
+        }
     }
 
     private fun readyResponse(request: ByteArray): ByteArray = when (request[0].toInt() and 0xff) {

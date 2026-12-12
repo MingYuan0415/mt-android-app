@@ -4,6 +4,8 @@
 
 Choose a nearby MicroTech device, pair through Android and configure its Wi-Fi connection with Device Link v1. Android handles Numeric Comparison and the device requires local confirmation. See [Session](app/src/main/java/com/microtech/session/README.md) for connection lifetime and background behavior.
 
+Tap **添加设备** to request nearby-device access. Choose the device and confirm the same digits on both screens. Select Wi-Fi and submit once. Keep the app in the foreground until the result appears. To switch later, open the device Wi-Fi row on the home screen.
+
 ## Quick start
 
 Install JDK 25, the Android SDK packages in [CI](.github/workflows/verify.yml) and Python with pip. Configure Android Studio's SDK path or ANDROID_HOME. Android Studio's bundled JDK can launch the wrapper. The [Gradle daemon](gradle/gradle-daemon-jvm.properties) requires Java 25. If Gradle cannot find it locally, automatic provisioning needs network access. Check both JVMs with ./gradlew.bat --version.

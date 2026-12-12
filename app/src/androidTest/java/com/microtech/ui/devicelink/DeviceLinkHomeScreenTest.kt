@@ -13,7 +13,6 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -26,7 +25,8 @@ import com.microtech.FailureScreenshot
 import com.microtech.R
 import com.microtech.link.v1.Operation
 import com.microtech.link.v1.OperationPhase
-import com.microtech.link.v1.ScanCompleteResult
+import com.microtech.session.WifiProvision
+import com.microtech.session.ProvisionStage
 import com.microtech.link.v1.V1DeviceCandidate
 import com.microtech.link.v1.V1OperationRecord
 import com.microtech.link.v1.V1PairingFailureReason
@@ -77,7 +77,7 @@ class DeviceLinkHomeScreenTest {
         var onForget: () -> Unit = {}
         var onGetOperation: () -> Unit = {}
         var onAckOperation: (Long) -> Unit = {}
-        var onSetCredentials: (String, String, WifiSecurity) -> Unit = { _, _, _ -> }
+        var onProvisionWifi: (String, String, WifiSecurity) -> Unit = { _, _, _ -> }
         var onSelectWifiNetwork: (String, WifiSecurity) -> Unit = { _, _ -> }
         var onClearWifiNetworkSelection: () -> Unit = {}
         var onClearError: () -> Unit = {}
@@ -87,11 +87,12 @@ class DeviceLinkHomeScreenTest {
         state: DeviceLinkSessionState,
         hostState: DeviceLinkHostState = DeviceLinkHostState(true, true),
         callbacks: TestCallbacks = TestCallbacks(),
+        current: () -> DeviceLinkSessionState = { state },
     ) {
         composeRule.setContent {
             MicroTechTheme {
                 DeviceLinkHomeScreen(
-                    state = state,
+                    state = current(),
                     hostState = hostState,
                     onOpenHostSettings = callbacks.onOpenHostSettings,
                     onOpenBondSettings = callbacks.onOpenBondSettings,
@@ -108,7 +109,7 @@ class DeviceLinkHomeScreenTest {
                     onForget = callbacks.onForget,
                     onGetOperation = callbacks.onGetOperation,
                     onAckOperation = callbacks.onAckOperation,
-                    onSetCredentials = callbacks.onSetCredentials,
+                    onProvisionWifi = callbacks.onProvisionWifi,
                     onSelectWifiNetwork = callbacks.onSelectWifiNetwork,
                     onClearWifiNetworkSelection = callbacks.onClearWifiNetworkSelection,
                     onClearError = callbacks.onClearError,
@@ -118,7 +119,7 @@ class DeviceLinkHomeScreenTest {
     }
 
     private fun connectedState(
-        wifi: V1WifiStatus? = null,
+        wifi: V1WifiStatus? = V1WifiStatus(WifiState.IDLE, WifiFailure.NONE, byteArrayOf()),
         devices: List<V1DeviceCandidate> = emptyList(),
     ): DeviceLinkSessionState = DeviceLinkSessionState(
         connected = true,
@@ -144,434 +145,344 @@ class DeviceLinkHomeScreenTest {
         assertEquals(1, retries)
     }
 
+    private fun click(tag: String) = composeRule.onNodeWithTag(tag).performScrollTo().performClick()
+
+    private fun manual() {
+        click("nav-wifi")
+        click("manual")
+    }
+
+    private val saved = V1WifiStatus(WifiState.CONNECTED, WifiFailure.NONE, "Home".encodeToByteArray())
+    private val home = V1ScanNetwork("Home".encodeToByteArray(), WifiSecurity.PERSONAL, -42)
+    private val candidates = listOf(V1DeviceCandidate(address, "Kitchen", -45, false),
+        V1DeviceCandidate(otherAddress, "Study", -60, false))
+
     @Test
-    fun passwordIsClearedImmediatelyAfterSubmission() {
-        var submittedPassword: String? = null
-        val callbacks = TestCallbacks().apply {
-            onSetCredentials = { _, password, _ -> submittedPassword = password }
-        }
-        render(state = connectedState(), callbacks = callbacks)
+    fun oneConfirmationSubmitsAndLeavesNoPasswordFieldOnBack() {
+        val calls = mutableListOf<String>()
+        render(connectedState(saved), callbacks = TestCallbacks().apply {
+            onProvisionWifi = { ssid, password, security ->
+                assertEquals("password", password)
+                assertEquals(WifiSecurity.PERSONAL, security)
+                calls += ssid
+            }
+        })
+        click("nav-wifi")
+        click("wifi-change")
+        click("manual")
+        composeRule.onNodeWithTag("wifi-ssid").performTextInput("Studio")
+        composeRule.onNodeWithTag("wifi-password").performTextInput("password")
+        composeRule.onNodeWithText("更换网络时", substring = true).performScrollTo().assertIsDisplayed()
+        click("wifi-submit")
+        composeRule.onNodeWithTag("wifi-password").assertDoesNotExist()
+        composeRule.onNodeWithTag("back").performClick()
+        composeRule.onNodeWithTag("device-screen").assertIsDisplayed()
+        assertEquals(listOf("Studio"), calls)
+    }
 
-        composeRule.onNodeWithTag("nav-wifi").performClick()
-        composeRule.onNodeWithTag("wifi-ssid").performScrollTo().performTextInput("Home")
-        composeRule.onNodeWithTag("wifi-password").performScrollTo().performTextInput("password")
-        composeRule.onNodeWithTag("wifi-save").performScrollTo().performClick()
-
-        assertEquals("password", submittedPassword)
+    @Test
+    fun passwordIsNeverRestored() {
+        val restore = StateRestorationTester(composeRule)
+        restore.setContent { MicroTechTheme { Credentials(connectedState(), {}) { _, _, _ -> } } }
+        composeRule.onNodeWithTag("wifi-password").performTextInput("password")
+        restore.emulateSavedInstanceStateRestore()
         composeRule.onNodeWithTag("wifi-password").assert(emptyInput)
     }
 
     @Test
-    fun credentialsAreNotRestoredFromSavedInstanceState() {
-        val restoration = StateRestorationTester(composeRule)
-        restoration.setContent {
-            MicroTechTheme {
-                DeviceLinkHomeScreen(
-                    state = connectedState(),
-                    hostState = DeviceLinkHostState(true, true),
-                    onOpenHostSettings = {},
-                    onOpenBondSettings = {},
-                    onConnect = {},
-                    onConnectDevice = {},
-                    onRefresh = {},
-                    onStartScan = {},
-                    onConnectWifi = {},
-                    onDisconnectWifi = {},
-                    onForget = {},
-                    onGetOperation = {},
-                    onAckOperation = {},
-                    onSetCredentials = { _, _, _ -> },
-                    onClearError = {},
-                )
+    fun switchingToOpenSecurityClearsPassword() {
+        render(connectedState())
+        manual()
+        composeRule.onNodeWithTag("wifi-password").performTextInput("password")
+        click("secure-switch")
+        composeRule.onNodeWithTag("wifi-password").assertDoesNotExist()
+        click("secure-switch")
+        composeRule.onNodeWithTag("wifi-password").assert(emptyInput)
+    }
+
+    @Test
+    fun invalidPasswordCannotSubmit() {
+        var calls = 0
+        render(connectedState(), callbacks = TestCallbacks().apply { onProvisionWifi = { _, _, _ -> calls++ } })
+        manual()
+        composeRule.onNodeWithTag("wifi-ssid").performTextInput("Home")
+        composeRule.onNodeWithTag("wifi-password").performTextInput("1234")
+        click("wifi-submit")
+        assertEquals(0, calls)
+        composeRule.onNodeWithTag("wifi-password").assertExists()
+    }
+
+    @Test
+    fun openNetworkSkipsPasswordAndSubmitsEmptyValue() {
+        var called = false
+        composeRule.setContent {
+            Credentials(connectedState().copy(wifiSelection = WifiNetworkSelectionState(
+                selectedSsid = "Guest", selectedSecurity = WifiSecurity.OPEN,
+            )), {}) { ssid, password, security ->
+                assertEquals("Guest", ssid)
+                assertEquals("", password)
+                assertEquals(WifiSecurity.OPEN, security)
+                called = true
             }
         }
-        composeRule.onNodeWithTag("nav-wifi").performClick()
-        composeRule.onNodeWithTag("wifi-ssid").performScrollTo().performTextInput("Private network")
-        composeRule.onNodeWithTag("wifi-password").performScrollTo().performTextInput("password")
-
-        restoration.emulateSavedInstanceStateRestore()
-
-        if (composeRule.onAllNodesWithTag("wifi-ssid").fetchSemanticsNodes().isEmpty()) {
-            composeRule.onNodeWithTag("nav-wifi").performClick()
-        }
-        composeRule.onNodeWithTag("wifi-ssid").assert(emptyInput)
-        composeRule.onNodeWithTag("wifi-password").assert(emptyInput)
+        composeRule.onNodeWithTag("wifi-password").assertDoesNotExist()
+        click("wifi-submit")
+        assertTrue(called)
     }
 
     @Test
-    fun switchingToOpenSecurityClearsHiddenPassword() {
-        render(state = connectedState())
-        composeRule.onNodeWithTag("nav-wifi").performClick()
-        composeRule.onNodeWithTag("wifi-password").performScrollTo().performTextInput("password")
-
-        composeRule.onNodeWithTag("wifi-security-open").performScrollTo().performClick()
-        composeRule.onNodeWithTag("wifi-security-personal").performScrollTo().performClick()
-
-        composeRule.onNodeWithTag("wifi-password").assert(emptyInput)
-    }
-
-    @Test
-    fun wifiScreenHasOneScanEntry() {
-        render(state = connectedState())
-        composeRule.onNodeWithTag("nav-wifi").performClick()
+    fun networkListScansOnceAndDoesNotRescanOnBack() {
+        var scans = 0
+        render(connectedState(), callbacks = TestCallbacks().apply { onStartScan = { scans++ } })
+        manual()
+        composeRule.onNodeWithTag("back").performClick()
         composeRule.onAllNodesWithTag("wifi-scan").assertCountEquals(1)
+        assertEquals(1, scans)
     }
 
     @Test
     fun disconnectedWifiHistoryIsReadOnlyAndOffersConnection() {
-        render(
-            state = DeviceLinkSessionState(
-                lastScan = ScanCompleteResult(7, WifiFailure.NONE, emptyList()),
-            ),
-        )
-        composeRule.onNodeWithTag("nav-wifi").performClick()
-
-        composeRule.onNodeWithTag("connect-device-from-wifi").assertIsDisplayed()
-        composeRule.onNodeWithText("上次扫描结果（可能已过期）").assertIsDisplayed()
-
-        composeRule.onNodeWithTag("nav-settings").performClick()
-        composeRule.onNodeWithTag("query-operation").assertIsNotEnabled()
-        composeRule.onNodeWithTag("refresh-status").assertIsNotEnabled()
+        render(DeviceLinkSessionState(selectedDeviceAddress = address,
+            wifiSelection = WifiNetworkSelectionState(networks = listOf(home))))
+        click("nav-wifi")
+        composeRule.onNodeWithText("上次扫描结果").assertExists()
+        composeRule.onNodeWithTag("wifi-scan").assertDoesNotExist()
+        composeRule.onNodeWithTag("reconnect").assertIsEnabled()
     }
 
     @Test
-    fun failedWifiScanShowsPreviousResults() {
-        render(
-            state = connectedState().copy(
-                wifiSelection = WifiNetworkSelectionState(
-                    networks = listOf(
-                        V1ScanNetwork("Home".encodeToByteArray(), WifiSecurity.PERSONAL, -42),
-                    ),
-                    phase = WifiScanPhase.FAILED,
-                    failure = WifiFailure.TIMEOUT,
-                ),
-            ),
-        )
-        composeRule.onNodeWithTag("nav-wifi").performClick()
-
-        composeRule.onNodeWithText("上次扫描结果（可能已过期）").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Home", substring = true).performScrollTo().assertIsDisplayed()
-    }
-
-    @Test
-    fun multipleCandidatesAreVisibleAndSelectable() {
-        var connectedAddress: String? = null
-        val callbacks = TestCallbacks().apply {
-            onConnectDevice = { connectedAddress = it }
-        }
-        render(
-            state = DeviceLinkSessionState(
-                devices = listOf(
-                    V1DeviceCandidate(address, "Kitchen", -41, true),
-                    V1DeviceCandidate(otherAddress, "Office", -62, false),
-                ),
-            ),
-            callbacks = callbacks,
-        )
-
-        composeRule.onNodeWithTag("device-switcher").performClick()
-        composeRule.onNodeWithText("Kitchen").assertIsDisplayed()
-        composeRule.onNodeWithText("Office").assertIsDisplayed()
-        composeRule.onNodeWithTag("device-candidate-$otherAddress").performClick()
-
-        assertEquals(otherAddress, connectedAddress)
-    }
-
-    @Test
-    fun tappingDeviceStartsConnectionImmediately() {
-        var connectCount = 0
-        val callbacks = TestCallbacks().apply {
-            onConnectDevice = { connectCount += 1 }
-        }
-        render(
-            state = DeviceLinkSessionState(
-                devices = listOf(V1DeviceCandidate(address, "Kitchen", -41, true)),
-            ),
-            callbacks = callbacks,
-        )
-
-        composeRule.onNodeWithTag("device-switcher").performClick()
-        composeRule.onNodeWithTag("device-candidate-$address").performClick()
-
-        assertEquals(1, connectCount)
-    }
-
-    @Test
-    fun connectedDashboardDoesNotOfferAnotherConnectAction() {
-        render(
-            state = DeviceLinkSessionState(
-                connected = true,
-                selectedDeviceAddress = address,
-            ),
-        )
-        composeRule.onNodeWithText("已连接").assertIsDisplayed()
-        composeRule.onNodeWithText("管理 Wi-Fi").assertIsDisplayed()
-        composeRule.onAllNodesWithText("连接设备").assertCountEquals(0)
-    }
-
-    @Test
-    fun pairingPanelDelegatesToSystemSettingsWithoutAppConfirmation() {
-        var pairingSettingsOpened = false
-        val callbacks = TestCallbacks().apply {
-            onOpenPairingSettings = { pairingSettingsOpened = true }
-        }
-        render(
-            state = DeviceLinkSessionState(
-                selectedDeviceAddress = address,
-                connectionPhase = DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION,
-                pairing = V1PairingState(V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION),
-            ),
-            callbacks = callbacks,
-        )
-
-        composeRule.onNodeWithTag("pairing-settings-action").performScrollTo().performClick()
-
-        assertTrue(pairingSettingsOpened)
-        composeRule.onAllNodesWithText("确认").assertCountEquals(0)
-        composeRule.onAllNodesWithText("拒绝").assertCountEquals(0)
-    }
-
-    @Test
-    fun staleBondFailureShowsSpecificDiagnosisAndSettingsAction() {
-        var bondSettingsOpened = false
-        val callbacks = TestCallbacks().apply {
-            onOpenBondSettings = { bondSettingsOpened = true }
-        }
-        render(
-            state = DeviceLinkSessionState(
-                selectedDeviceAddress = address,
-                connectionPhase = DeviceConnectionPhase.FAILED,
-                pairing = V1PairingState(
-                    phase = V1PairingPhase.FAILED,
-                    failureReason = V1PairingFailureReason.STALE_BOND,
-                    error = "现有 Bluetooth 绑定无法通过认证",
-                ),
-            ),
-            callbacks = callbacks,
-        )
-
-        composeRule.onNodeWithText("现有 Bluetooth 绑定无法通过认证", substring = true)
-            .performScrollTo()
-            .assertIsDisplayed()
-        composeRule.onNodeWithTag("pairing-settings-action").performScrollTo().performClick()
-        assertTrue(bondSettingsOpened)
-    }
-
-    @Test
-    fun hostGateShowsSettingsAction() {
-        var settingsOpened = false
-        val callbacks = TestCallbacks().apply {
-            onOpenHostSettings = { settingsOpened = true }
-        }
-        render(
-            state = DeviceLinkSessionState(),
-            hostState = DeviceLinkHostState(
-                bluetoothPermissionGranted = false,
-                bluetoothEnabled = false,
-                shouldOpenPermissionSettings = true,
-            ),
-            callbacks = callbacks,
-        )
-
-        composeRule.onNodeWithTag("host-gate").assertIsDisplayed()
-        composeRule.onNodeWithText("需要蓝牙权限").assertIsDisplayed()
-        composeRule.onNodeWithText("打开应用设置").performClick()
-        assertTrue(settingsOpened)
-    }
-
-    @Test
-    fun errorBannerDismissesThroughCallback() {
-        var dismissed = false
-        val callbacks = TestCallbacks().apply {
-            onClearError = { dismissed = true }
-        }
-        render(
-            state = DeviceLinkSessionState(error = "测试错误"),
-            callbacks = callbacks,
-        )
-
-        composeRule.onNodeWithTag("error-banner").assertIsDisplayed()
-        composeRule.onNodeWithText("测试错误").assertIsDisplayed()
-        composeRule.onNodeWithTag("error-dismiss").performClick()
-        assertTrue(dismissed)
-    }
-
-    @Test
-    fun switchingDeviceRequiresConfirmation() {
-        var connectedAddress: String? = null
-        val callbacks = TestCallbacks().apply {
-            onConnectDevice = { connectedAddress = it }
-        }
-        render(
-            state = DeviceLinkSessionState(
-                connected = true,
-                selectedDeviceAddress = address,
-                devices = listOf(
-                    V1DeviceCandidate(address, "Kitchen", -41, true),
-                    V1DeviceCandidate(otherAddress, "Office", -62, false),
-                ),
-            ),
-            callbacks = callbacks,
-        )
-
-        composeRule.onNodeWithTag("device-switcher").performClick()
-        composeRule.onNodeWithTag("device-candidate-$otherAddress").performClick()
-        composeRule.onNodeWithTag("confirm-dialog").assertIsDisplayed()
-        composeRule.onNodeWithText("已提交的设备操作可能继续执行", substring = true).assertIsDisplayed()
-        composeRule.onNodeWithTag("dialog-cancel").performClick()
-        assertEquals(null, connectedAddress)
-
-        composeRule.onNodeWithTag("device-candidate-$otherAddress").performClick()
-        composeRule.onNodeWithTag("confirm-action").performClick()
-        assertEquals(otherAddress, connectedAddress)
-    }
-
-    @Test
-    fun forgetNetworkRequiresConfirmation() {
-        var forgetCount = 0
-        val callbacks = TestCallbacks().apply {
-            onForget = { forgetCount += 1 }
-        }
-        render(
-            state = connectedState(
-                wifi = V1WifiStatus(WifiState.CONNECTED, WifiFailure.NONE, "Home".encodeToByteArray()),
-            ),
-            callbacks = callbacks,
-        )
-        composeRule.onNodeWithTag("nav-wifi").performClick()
-        composeRule.onNodeWithTag("wifi-forget").performScrollTo().performClick()
-        composeRule.onNodeWithTag("confirm-dialog").assertIsDisplayed()
-        assertEquals(0, forgetCount)
-
-        composeRule.onNodeWithTag("confirm-action").performClick()
-        assertEquals(1, forgetCount)
-    }
-
-    @Test
-    fun keepConnectedSwitchIsOnlyShownWhileConnected() {
-        render(state = DeviceLinkSessionState())
-        composeRule.onAllNodesWithTag("keep-connected-switch").assertCountEquals(0)
-    }
-
-    @Test
-    fun keepConnectedSwitchUpdatesWhenConnected() {
-        var keepConnected: Boolean? = null
-        val callbacks = TestCallbacks().apply {
-            onKeepConnected = { keepConnected = it }
-        }
-        render(state = connectedState(), callbacks = callbacks)
-
-        composeRule.onNodeWithTag("keep-connected-switch").assertIsEnabled().performClick()
-        assertEquals(true, keepConnected)
-    }
-
-    @Test
-    fun openingPickerFromFindDeviceStartsScan() {
-        var scanCount = 0
-        val callbacks = TestCallbacks().apply {
-            onStartDeviceScan = { scanCount += 1 }
-        }
-        render(state = DeviceLinkSessionState(), callbacks = callbacks)
-
-        composeRule.onNodeWithTag("primary-action").performClick()
-
-        composeRule.onNodeWithTag("device-picker").assertIsDisplayed()
-        assertEquals(1, scanCount)
-    }
-
-    @Test
-    fun openingPickerFromDeviceSwitcherDoesNotAutoScan() {
-        var scanCount = 0
-        val callbacks = TestCallbacks().apply {
-            onStartDeviceScan = { scanCount += 1 }
-        }
-        render(state = DeviceLinkSessionState(), callbacks = callbacks)
-
-        composeRule.onNodeWithTag("device-switcher").performClick()
-
-        composeRule.onNodeWithTag("device-picker").assertIsDisplayed()
-        assertEquals(0, scanCount)
-    }
-
-    @Test
-    fun pairingNoticeIsVisibleOnWifiAndNavigatesToDevice() {
-        render(
-            state = DeviceLinkSessionState(
-                selectedDeviceAddress = address,
-                connectionPhase = DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION,
-                pairing = V1PairingState(V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION),
-            ),
-        )
-        composeRule.onNodeWithTag("nav-wifi").performClick()
-
-        composeRule.onNodeWithTag("pairing-notice").assertIsDisplayed()
-        composeRule.onNodeWithText("查看").performClick()
-        composeRule.onNodeWithTag("connection-hero").assertIsDisplayed()
-    }
-
-    @Test
-    fun activeOperationAllowsDiagnosticsButBlocksNewScan() {
-        var queries = 0
-        render(
-            connectedState().copy(
-                pendingOperationId = 7L,
-                operation = V1OperationRecord(7, Operation.SCAN, OperationPhase.ACTIVE, WifiFailure.NONE, emptyList()),
-            ),
-            callbacks = TestCallbacks().apply { onGetOperation = { queries++ } },
-        )
-        composeRule.onNodeWithTag("nav-wifi").performClick()
-        composeRule.onNodeWithTag("wifi-scan").assertIsNotEnabled()
-        composeRule.onNodeWithTag("nav-settings").performClick()
-        composeRule.onNodeWithTag("refresh-status").assertIsEnabled()
-        composeRule.onNodeWithTag("query-operation").performScrollTo().assertIsEnabled().performClick()
-        assertEquals(1, queries)
-        composeRule.onAllNodesWithTag("ack-operation").assertCountEquals(0)
+    fun failedScanKeepsPreviousNetwork() {
+        render(connectedState().copy(wifiSelection = WifiNetworkSelectionState(networks = listOf(home),
+            phase = WifiScanPhase.FAILED, failure = WifiFailure.TIMEOUT)))
+        click("nav-wifi")
+        composeRule.onNodeWithText("上次扫描结果").assertExists()
+        composeRule.onNodeWithText("Home").assertExists()
     }
 
     @Test
     fun interruptedScanAllowsRescan() {
         render(connectedState().copy(wifiSelection = WifiNetworkSelectionState(phase = WifiScanPhase.INTERRUPTED)))
-        composeRule.onNodeWithTag("nav-wifi").performClick()
-        composeRule.onNodeWithText("扫描已中断，请重新扫描。").performScrollTo().assertIsDisplayed()
+        click("nav-wifi")
         composeRule.onNodeWithTag("wifi-scan").assertIsEnabled()
     }
 
     @Test
-    fun unresolvedOperationLinksToManualQuery() {
-        render(connectedState().copy(recoveryRequired = true, pendingOperationId = 7))
-        composeRule.onNodeWithTag("nav-wifi").performClick()
-        composeRule.onNodeWithTag("wifi-recover").performScrollTo().performClick()
-        composeRule.onNodeWithTag("query-operation").assertIsEnabled()
+    fun addingDeviceStartsOneScanAndConnectsOnlySelectedDevice() {
+        val connected = mutableListOf<String>()
+        var scans = 0
+        render(DeviceLinkSessionState(devices = candidates), callbacks = TestCallbacks().apply {
+            onStartDeviceScan = { scans++ }
+            onConnectDevice = { connected += it }
+        })
+        click("add-device")
+        composeRule.onNodeWithText("Kitchen").assertExists()
+        composeRule.onNodeWithText("Study").performScrollTo().performClick()
+        assertEquals(listOf(otherAddress), connected)
+        assertEquals(1, scans)
     }
 
     @Test
-    fun settingsDiagnosticsAreDisabledWithoutConnection() {
-        render(state = DeviceLinkSessionState())
-        composeRule.onNodeWithTag("nav-settings").performClick()
+    fun switchingDeviceRequiresConfirmation() {
+        val connected = mutableListOf<String>()
+        render(connectedState(devices = candidates), callbacks = TestCallbacks().apply {
+            onConnectDevice = { connected += it }
+        })
+        click("device-switcher")
+        composeRule.onNodeWithText("Study").performScrollTo().performClick()
+        composeRule.onNodeWithTag("cancel").performClick()
+        assertTrue(connected.isEmpty())
+        composeRule.onNodeWithText("Study").performScrollTo().performClick()
+        composeRule.onNodeWithTag("confirm").performClick()
+        assertEquals(listOf(otherAddress), connected)
+    }
 
-        composeRule.onNodeWithTag("refresh-status").assertIsNotEnabled()
+    @Test
+    fun connectedHomeOnlyOffersNetworkSetup() {
+        render(connectedState())
+        composeRule.onNodeWithTag("connect").assertDoesNotExist()
+        composeRule.onNodeWithTag("nav-wifi").assertIsEnabled()
+    }
+
+    @Test
+    fun pairingDelegatesToSystem() {
+        var opened = false
+        render(DeviceLinkSessionState(selectedDeviceAddress = address,
+            connectionPhase = DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION,
+            pairing = V1PairingState(V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION)),
+            callbacks = TestCallbacks().apply { onOpenPairingSettings = { opened = true } })
+        click("pairing-settings")
+        assertTrue(opened)
+        composeRule.onNodeWithTag("confirm").assertDoesNotExist()
+    }
+
+    @Test
+    fun staleBondRequiresExplicitReplacement() {
+        var opened = false
+        render(DeviceLinkSessionState(selectedDeviceAddress = address, connectionPhase = DeviceConnectionPhase.FAILED,
+            pairing = V1PairingState(phase = V1PairingPhase.FAILED, failureReason = V1PairingFailureReason.STALE_BOND)),
+            callbacks = TestCallbacks().apply { onOpenBondSettings = { opened = true } })
+        click("recover-bond")
+        assertFalse(opened)
+        composeRule.onNodeWithTag("confirm").performClick()
+        assertTrue(opened)
+    }
+
+    @Test
+    fun permissionIsRequestedOnlyOnAdd() {
+        var calls = 0
+        render(DeviceLinkSessionState(), DeviceLinkHostState(false, false),
+            TestCallbacks().apply { onOpenHostSettings = { calls++ } })
+        composeRule.onNodeWithTag("add-device").assertExists()
+        assertEquals(0, calls)
+        click("add-device")
+        assertEquals(1, calls)
+        composeRule.onNodeWithTag("host-gate").assertIsDisplayed()
+    }
+
+    @Test
+    fun rejectedPermissionOffersSettings() {
+        var calls = 0
+        render(DeviceLinkSessionState(), DeviceLinkHostState(false, false, true),
+            TestCallbacks().apply { onOpenHostSettings = { calls++ } })
+        click("add-device")
+        assertEquals(0, calls)
+        click("host-settings-action")
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun errorBannerDismissesThroughCallback() {
+        var cleared = false
+        render(DeviceLinkSessionState(error = "error"), callbacks = TestCallbacks().apply { onClearError = { cleared = true } })
+        composeRule.onNodeWithTag("dismiss-error").performClick()
+        assertTrue(cleared)
+    }
+
+    @Test
+    fun clearingAllNetworksRequiresConfirmation() {
+        var count = 0
+        render(connectedState(saved), callbacks = TestCallbacks().apply { onForget = { count++ } })
+        click("nav-wifi")
+        click("forget")
+        composeRule.onNodeWithText("所有已保存", substring = true).assertExists()
+        assertEquals(0, count)
+        composeRule.onNodeWithTag("confirm").performClick()
+        assertEquals(1, count)
+    }
+
+    @Test
+    fun keepConnectedIsHiddenWithoutConnection() {
+        render(DeviceLinkSessionState())
+        composeRule.onNodeWithTag("nav-settings").performClick()
+        composeRule.onNodeWithTag("keep-connected-switch").assertDoesNotExist()
+    }
+
+    @Test
+    fun keepConnectedUpdatesThroughSettings() {
+        var keep = false
+        render(connectedState(), callbacks = TestCallbacks().apply { onKeepConnected = { keep = it } })
+        composeRule.onNodeWithTag("nav-settings").performClick()
+        click("keep-connected-switch")
+        assertTrue(keep)
+    }
+
+    @Test
+    fun activeOperationAllowsDiagnosticsAndBlocksNewScan() {
+        var queries = 0
+        render(connectedState().copy(pendingOperationId = 7), callbacks = TestCallbacks().apply { onGetOperation = { queries++ } })
+        composeRule.onNodeWithTag("nav-wifi").assertIsNotEnabled()
+        composeRule.onNodeWithTag("nav-settings").performClick()
+        click("diagnostics")
+        click("query-operation")
+        assertEquals(1, queries)
+    }
+
+    @Test
+    fun manualQueryIsAvailableOnHome() {
+        var queries = 0
+        render(connectedState().copy(recoveryRequired = true), callbacks = TestCallbacks().apply { onGetOperation = { queries++ } })
+        click("wifi-recover")
+        assertEquals(1, queries)
+    }
+
+    @Test
+    fun disconnectedDiagnosticsAreReadOnly() {
+        render(DeviceLinkSessionState())
+        composeRule.onNodeWithTag("nav-settings").performClick()
+        click("diagnostics")
+        composeRule.onNodeWithTag("refresh").assertIsNotEnabled()
         composeRule.onNodeWithTag("query-operation").assertIsNotEnabled()
-        composeRule.onAllNodesWithTag("ack-operation").assertCountEquals(0)
     }
 
     @Test
-    fun settingsShowsOperationActionsWhenConnectedAndTerminalRecordExists() {
-        render(
-            state = connectedState().copy(
-                operation = V1OperationRecord(
-                    operationId = 7L,
-                    operation = Operation.CONNECT,
-                    phase = OperationPhase.SUCCEEDED,
-                    failure = WifiFailure.NONE,
-                    networks = emptyList(),
-                ),
-            ),
-        )
+    fun terminalRecordShowsAck() {
+        render(connectedState().copy(operation = V1OperationRecord(7, Operation.CONNECT,
+            OperationPhase.SUCCEEDED, WifiFailure.NONE, emptyList())))
         composeRule.onNodeWithTag("nav-settings").performClick()
-
-        composeRule.onNodeWithTag("refresh-status").assertIsEnabled()
-        composeRule.onNodeWithTag("query-operation").assertIsEnabled()
+        click("diagnostics")
         composeRule.onNodeWithTag("ack-operation").assertIsEnabled()
+    }
+
+    @Test
+    fun fallbackNeverClaimsTargetSuccess() {
+        render(connectedState(saved).copy(provisioning = WifiProvision("Studio", ProvisionStage.OTHER_NETWORK)))
+        click("nav-wifi")
+        composeRule.onNodeWithText("设备连上了其他网络").assertExists()
+        composeRule.onNodeWithText("设备已连接 Wi-Fi").assertDoesNotExist()
+    }
+
+    @Test
+    fun resultRecoveryQueriesWithoutSettings() {
+        var calls = 0
+        composeRule.setContent {
+            ProvisionResult(connectedState().copy(recoveryRequired = true,
+                provisioning = WifiProvision("Home", ProvisionStage.SAVING)), {}, { calls++ }, {}, {}, {})
+        }
+        click("wifi-recover")
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun firstPairingContinuesIntoWifiAndReturnsHome() {
+        val snapshot = androidx.compose.runtime.mutableStateOf(DeviceLinkSessionState(devices = candidates))
+        var scans = 0
+        val callbacks = TestCallbacks().apply {
+            onConnectDevice = { snapshot.value = connectedState(devices = candidates) }
+            onStartScan = {
+                scans++
+                snapshot.value = snapshot.value.copy(wifiSelection = WifiNetworkSelectionState(
+                    networks = listOf(home, V1ScanNetwork("Studio".encodeToByteArray(), WifiSecurity.PERSONAL, -64),
+                        V1ScanNetwork("Guest".encodeToByteArray(), WifiSecurity.OPEN, -72)), phase = WifiScanPhase.COMPLETE,
+                ))
+            }
+            onSelectWifiNetwork = { ssid, security ->
+                snapshot.value = snapshot.value.copy(wifiSelection = snapshot.value.wifiSelection.copy(
+                    selectedSsid = ssid, selectedSecurity = security))
+            }
+            onProvisionWifi = { ssid, _, _ ->
+                snapshot.value = snapshot.value.copy(provisioning = WifiProvision(ssid, ProvisionStage.SAVING))
+            }
+        }
+        render(snapshot.value, callbacks = callbacks) { snapshot.value }
+        click("add-device")
+        composeRule.onNodeWithText("Kitchen").performScrollTo().performClick()
+        composeRule.onNodeWithTag("networks").assertExists()
+        composeRule.onNodeWithText("Home").performScrollTo().performClick()
+        composeRule.onNodeWithTag("wifi-ssid").assertDoesNotExist()
+        composeRule.onNodeWithTag("wifi-password").performTextInput("password")
+        click("wifi-submit")
+        composeRule.onNodeWithText("正在保存网络配置").assertExists()
+        composeRule.onNodeWithTag("back").performClick()
+        composeRule.onNodeWithText("查看连接进度").assertExists()
+        click("nav-wifi")
+        composeRule.runOnIdle {
+            snapshot.value = snapshot.value.copy(wifi = saved, provisioning = WifiProvision("Home", ProvisionStage.CONNECTED))
+        }
+        click("done")
+        composeRule.runOnIdle { snapshot.value = snapshot.value.copy(provisioning = null) }
+        composeRule.onNodeWithTag("device-screen").assertExists()
+        composeRule.onNodeWithText("已连接 · 已保存网络 Home").assertExists()
+        assertEquals(1, scans)
     }
 
     @Test

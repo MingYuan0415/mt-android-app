@@ -129,7 +129,7 @@ class MainActivity : ComponentActivity() {
         bluetoothPermissionPrompted = savedInstanceState?.getBoolean(KEY_PERMISSION_PROMPTED)
             ?: preferences.getBoolean(KEY_PERMISSION_PROMPTED, false)
         bluetoothEnablePrompted = savedInstanceState?.getBoolean(KEY_ENABLE_PROMPTED) ?: false
-        updateHostEnvironment(allowInitialPrompt = true)
+        updateHostEnvironment()
         setContent {
             MicroTechTheme {
                 DeviceLinkApp(
@@ -199,7 +199,7 @@ class MainActivity : ComponentActivity() {
                 bluetoothPermissionGranted = false,
                 bluetoothEnabled = false,
                 shouldOpenPermissionSettings = !bluetoothPermissionRequestInFlight &&
-                    (bluetoothPermissionPrompted || !allowInitialPrompt),
+                    bluetoothPermissionPrompted,
             )
             if (allowInitialPrompt && !bluetoothPermissionPrompted &&
                 !bluetoothPermissionRequestInFlight
@@ -234,6 +234,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openHostSettings() {
+        if ((!hostState.bluetoothPermissionGranted && !bluetoothPermissionPrompted) ||
+            (hostState.bluetoothPermissionGranted && !hostState.bluetoothEnabled && !bluetoothEnablePrompted)
+        ) {
+            updateHostEnvironment(allowInitialPrompt = true)
+            return
+        }
         val intent = if (!hostState.bluetoothPermissionGranted) {
             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                 data = "package:$packageName".toUri()

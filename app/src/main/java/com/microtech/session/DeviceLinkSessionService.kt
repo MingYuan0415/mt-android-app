@@ -251,6 +251,9 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
     override fun forget() = engine.forget()
     override fun getOperation() = engine.getOperation()
     override fun ackOperation(operationId: Long) = engine.ackOperation(operationId)
+    override fun provisionWifi(ssid: String, password: String, security: WifiSecurity) =
+        engine.provisionWifi(ssid, password, security)
+    override fun dismissProvision() = engine.dismissProvision()
     override fun setCredentials(ssid: String, password: String, security: WifiSecurity) =
         engine.setCredentials(ssid, password, security)
     override fun clearError() = engine.clearError()

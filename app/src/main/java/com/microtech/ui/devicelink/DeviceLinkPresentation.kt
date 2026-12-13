@@ -361,7 +361,7 @@ fun pairingPresentation(
             V1PairingFailureReason.STALE_BOND -> PairingPresentation(
                 title = "旧绑定已失效",
                 body = (pairing.error ?: "手机里保存的旧绑定无法通过认证。") +
-                    " 请在系统蓝牙设置中取消该设备的配对，然后返回重新扫描。",
+                    " 请在设备上解除手机绑定，若系统仍有配对记录，请取消后重新添加。",
                 tone = DeviceStatusTone.FAULT,
                 settingsAction = PairingSettingsAction.RECOVER_BOND,
             )
@@ -389,6 +389,9 @@ fun shouldShowErrorBanner(state: DeviceLinkSessionState): Boolean {
     return !(state.pairing.phase == V1PairingPhase.FAILED && error == state.pairing.error)
 }
 
+fun selectedDeviceLabel(state: DeviceLinkSessionState): String =
+    state.selectedDeviceName?.takeIf { it.isNotBlank() } ?: deviceDisplayName(selectedCandidate(state))
+
 fun selectedCandidate(state: DeviceLinkSessionState): V1DeviceCandidate? {
     val address = state.selectedDeviceAddress ?: return null
     return state.knownDevices[deviceKey(address)]?.candidate
@@ -399,12 +402,6 @@ fun deviceDisplayName(candidate: V1DeviceCandidate?): String =
     candidate?.name?.takeIf { it.isNotBlank() } ?: "MicroTech 设备"
 
 fun deviceKey(address: String): String = address.uppercase(Locale.US)
-
-fun shortAddress(address: String?): String {
-    if (address.isNullOrBlank()) return "未选择设备"
-    val compact = address.replace(":", "")
-    return if (compact.length <= 6) address else "…:${compact.takeLast(6).chunked(2).joinToString(":")}"
-}
 
 fun rssiBars(rssiDbm: Int): Int = when {
     rssiDbm >= -55 -> 4

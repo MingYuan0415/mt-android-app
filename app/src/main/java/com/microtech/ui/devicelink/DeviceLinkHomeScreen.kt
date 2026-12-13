@@ -40,6 +40,8 @@ fun DeviceLinkHomeScreen(
     onStartDeviceScan: () -> Unit = {},
     onRefresh: () -> Unit,
     onStartScan: () -> Unit,
+    onRetryWeather: () -> Unit = {},
+    onWeatherSharing: (String, Boolean) -> Unit = { _, _ -> },
     onKeepConnected: (Boolean) -> Unit = {},
     onDisconnectSession: () -> Unit = {},
     onConnectWifi: () -> Unit,
@@ -67,7 +69,11 @@ fun DeviceLinkHomeScreen(
     }
     val retry: () -> Unit = {
         home()
-        if (ready && state.selectedDeviceAddress != null) onConnect() else discover()
+        when {
+            state.selectedDeviceAddress == null -> discover()
+            ready -> onConnect()
+            else -> onOpenHostSettings()
+        }
     }
     val networks: () -> Unit = {
         onDismissProvision()
@@ -91,6 +97,14 @@ fun DeviceLinkHomeScreen(
         ) {
             configureAfterPairing = null
             if (state.wifi.profileSsid.isEmpty() && state.wifi.state == WifiState.IDLE) openWifi()
+        }
+    }
+    val address = state.selectedDeviceAddress
+    var askWeather by rememberSaveable(address) { mutableStateOf(false) }
+    if (address != null && state.connected && (askWeather || state.weatherSharing == WeatherSharing.ASK)) {
+        WeatherConsentDialog { enabled ->
+            askWeather = false
+            onWeatherSharing(address, enabled)
         }
     }
     val title = when (route) {
@@ -127,13 +141,24 @@ fun DeviceLinkHomeScreen(
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
-            if (state.error != null && !state.recoveryRequired && state.provisioning == null &&
-                route !in setOf("discover", "diagnostics") && shouldShowErrorBanner(state)
+            if (!state.recoveryRequired && state.provisioning == null &&
+                route !in setOf("discover", "diagnostics") && (state.wifiProblem != null || shouldShowErrorBanner(state))
             ) {
                 Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.errorContainer) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(stringResource(R.string.action_failed), Modifier.weight(1f).padding(12.dp))
+                        val message = when (val problem = state.wifiProblem) {
+                            is WifiProblem.Rejected -> {
+                                val action = problem.operation?.let(::operationLabel)
+                                    ?: stringResource(R.string.refresh)
+                                stringResource(R.string.wifi_rejected, action, statusText(problem.status))
+                            }
+                            is WifiProblem.Failed -> stringResource(R.string.wifi_failed,
+                                operationLabel(problem.operation), wifiFailureLabel(problem.failure))
+                            WifiProblem.Interrupted -> stringResource(R.string.wifi_link_lost)
+                            null -> stringResource(R.string.action_failed)
+                        }
+                        Text(message, Modifier.weight(1f).padding(12.dp))
                         IconButton(onClearError, Modifier.testTag("dismiss-error")) { Icon(Icons.Rounded.Close, stringResource(R.string.dismiss)) }
                     }
                 }
@@ -190,7 +215,9 @@ fun DeviceLinkHomeScreen(
                     })
                 }
                 composable("settings") {
-                    DeviceSettingsScreen(state, go, onKeepConnected, onOpenPairingSettings) {
+                    DeviceSettingsScreen(state, go, onKeepConnected, onOpenPairingSettings, retryWeather = onRetryWeather, weather = { enabled ->
+                        if (enabled) askWeather = true else if (address != null) onWeatherSharing(address, false)
+                    }) {
                         home()
                         onOpenBondSettings()
                     }

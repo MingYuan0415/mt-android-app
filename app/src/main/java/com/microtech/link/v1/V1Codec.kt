@@ -5,7 +5,14 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import kotlin.text.CharCategory
 
+private val WEATHER_STATUSES = setOf(
+    V1Status.OK, V1Status.INVALID_ARGUMENT, V1Status.UNAVAILABLE, V1Status.STORAGE,
+    V1Status.MTU_TOO_SMALL, V1Status.INTERNAL,
+)
+
 private val ALLOWED_STATUSES: Map<Int, Set<V1Status>> = mapOf(
+    V1Contract.SET_WEATHER_LOCATION to WEATHER_STATUSES,
+    V1Contract.CLEAR_WEATHER_LOCATION to WEATHER_STATUSES,
     V1Contract.GET_INFO to setOf(V1Status.OK, V1Status.INVALID_ARGUMENT, V1Status.INTERNAL),
     V1Contract.GET_STATUS to setOf(
         V1Status.OK, V1Status.INVALID_ARGUMENT, V1Status.MTU_TOO_SMALL, V1Status.INTERNAL,
@@ -199,6 +206,23 @@ object V1Codec {
         }
     }
 
+    fun encodeSetWeatherLocationRequest(requestId: Int, latitudeE2: Int, longitudeE2: Int): ByteArray {
+        if (latitudeE2 !in -9000..9000 || longitudeE2 !in -18000..18000) {
+            error(V1CodecErrorKind.VALUE, "Weather coordinates outside WGS84 bounds")
+        }
+        return encodeRequest(
+            V1Contract.SET_WEATHER_LOCATION,
+            requestId,
+            byteArrayOf(
+                latitudeE2.toByte(), (latitudeE2 shr 8).toByte(),
+                longitudeE2.toByte(), (longitudeE2 shr 8).toByte(),
+            ),
+        )
+    }
+
+    fun encodeClearWeatherLocationRequest(requestId: Int): ByteArray =
+        encodeRequest(V1Contract.CLEAR_WEATHER_LOCATION, requestId)
+
     fun encodeGetInfoRequest(requestId: Int): ByteArray =
         encodeRequest(V1Contract.GET_INFO, requestId)
 
@@ -292,7 +316,7 @@ object V1Codec {
                 error(V1CodecErrorKind.MESSAGE, "application error envelope must be four bytes")
             }
             val offending = payload[0].toInt() and 0xff
-            if (offending in 1..9) {
+            if (offending in ALLOWED_STATUSES) {
                 error(V1CodecErrorKind.MESSAGE, "offending opcode $offending is a known command")
             }
             if ((offending and 0x80) != 0) {
@@ -313,9 +337,9 @@ object V1Codec {
             )
         }
 
-        if ((opcode and 0x7f) !in 1..9) {
-            error(V1CodecErrorKind.MESSAGE, "unknown response opcode 0x%02x".format(opcode))
-        }
+        val command = opcode and 0x7f
+        val allowed = ALLOWED_STATUSES[command]
+            ?: error(V1CodecErrorKind.MESSAGE, "unknown response opcode 0x%02x".format(opcode))
         expectedOpcode?.let {
             if (opcode != (it or V1Contract.RESPONSE_OPCODE_MASK)) {
                 error(V1CodecErrorKind.MESSAGE, "response opcode mismatch: expected ${it or 0x80}, got $opcode")
@@ -330,15 +354,15 @@ object V1Codec {
         if (status == V1Status.UNSUPPORTED) {
             error(V1CodecErrorKind.MESSAGE, "UNSUPPORTED only appears in the fixed unknown response")
         }
-        val command = opcode and 0x7f
-        val allowed = ALLOWED_STATUSES[command]
-        if (allowed != null && status !in allowed) {
+        if (status !in allowed) {
             error(V1CodecErrorKind.STATUS, "status $status is not allowed for command $command")
         }
         when (status) {
             V1Status.OK -> {
-                if (command == V1Contract.ACK_OPERATION && payload.isNotEmpty()) {
-                    error(V1CodecErrorKind.LENGTH, "ACK_OPERATION success has no payload")
+                val emptyReply = command == V1Contract.ACK_OPERATION ||
+                    command == V1Contract.SET_WEATHER_LOCATION || command == V1Contract.CLEAR_WEATHER_LOCATION
+                if (emptyReply && payload.isNotEmpty()) {
+                    error(V1CodecErrorKind.LENGTH, "Command $command success has no payload")
                 }
             }
             V1Status.ACCEPTED -> {

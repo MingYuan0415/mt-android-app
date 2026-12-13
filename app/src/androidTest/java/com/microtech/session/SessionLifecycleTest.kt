@@ -24,6 +24,7 @@ import com.microtech.TestTransport
 import com.microtech.link.v1.V1Codec
 import com.microtech.link.v1.V1DisconnectReason
 import com.microtech.link.v1.V1TransportEvent
+import com.microtech.storage.PreferredDevice
 import com.microtech.storage.SharedPreferencesDeviceStore
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -128,7 +129,7 @@ class SessionLifecycleTest {
                 awaitNotification(notifications, visible = false)
             } finally {
                 app.stopService(intent)
-                app.preferredDeviceStore.address = null
+                app.preferredDeviceStore.device = null
             }
         }
     }
@@ -159,16 +160,14 @@ class SessionLifecycleTest {
                 val fresh = nextClient()
                 assertTrue(app.clients.isEmpty())
                 assertFalse(state.value.sessionUnavailable)
-                assertNull(state.value.selectedDeviceAddress)
-                instrumentation.runOnMainSync {
-                    session.startDeviceScan()
-                    session.connect(state.value.devices.single().address)
-                }
+                assertEquals(fresh.identity.address, state.value.selectedDeviceAddress)
+                assertEquals("Test", state.value.selectedDeviceName)
+                assertTrue(state.value.devices.isEmpty())
                 assertTrue(state.value.connected)
                 assertEquals(listOf(1, 8, 2), fresh.commands.toList())
             }
         }
-        app.preferredDeviceStore.address = null
+        app.preferredDeviceStore.device = null
     }
 
     @Test
@@ -206,7 +205,7 @@ class SessionLifecycleTest {
                 awaitNotification(notifications, visible = false)
             } finally {
                 app.stopService(intent)
-                app.preferredDeviceStore.address = null
+                app.preferredDeviceStore.device = null
             }
         }
     }
@@ -228,7 +227,7 @@ class SessionLifecycleTest {
             }
             assertTrue(nextClient().closed.await(8, TimeUnit.SECONDS))
             awaitNotification(notifications, visible = false)
-            app.preferredDeviceStore.address = null
+            app.preferredDeviceStore.device = null
         }
     }
 
@@ -257,7 +256,7 @@ class SessionLifecycleTest {
                 }
                 assertEquals(listOf(1, 8, 2, 3, 2, 9), peer.commands.toList())
             }
-            app.preferredDeviceStore.address = null
+            app.preferredDeviceStore.device = null
         }
     }
 
@@ -270,15 +269,38 @@ class SessionLifecycleTest {
     }
 
     @Test
+    fun freshServiceRestoresPairedDeviceWithoutScanning() {
+        ActivityScenario.launch(ComponentActivity::class.java).use {
+            try {
+                withBinding { binder ->
+                    instrumentation.runOnMainSync { binder.repository().connectTestDevice() }
+                }
+                assertTrue(nextClient().closed.await(8, TimeUnit.SECONDS))
+                withBinding { binder ->
+                    val session = binder.repository()
+                    instrumentation.runOnMainSync { repeat(2) { session.onAppForegrounded(DeviceLinkHostState()) } }
+                    assertEquals("Test", session.state.value.selectedDeviceName)
+                    assertTrue(session.state.value.connected)
+                    assertTrue(session.state.value.devices.isEmpty())
+                    assertEquals(listOf(1, 8, 2), nextClient().commands.toList())
+                }
+            } finally {
+                app.preferredDeviceStore.device = null
+            }
+        }
+    }
+
+    @Test
     fun preferredDeviceSurvivesStoreRecreationAndCanBeReplacedAndCleared() {
         val preferences = app.getSharedPreferences("test_device_store", Context.MODE_PRIVATE)
         val store = SharedPreferencesDeviceStore(preferences)
-        store.address = "00:11:22:33:44:55"
+        store.device = PreferredDevice("00:11:22:33:44:55", "Office")
         val reopened = SharedPreferencesDeviceStore(preferences)
-        assertEquals(store.address, reopened.address)
-        reopened.address = "00:11:22:33:44:66"
-        assertEquals("00:11:22:33:44:66", store.address)
-        store.address = null
-        assertNull(reopened.address)
+        assertEquals(store.device, reopened.device)
+        reopened.device = PreferredDevice("00:11:22:33:44:66", null)
+        assertEquals(PreferredDevice("00:11:22:33:44:66", null), store.device)
+        store.device = null
+        assertNull(reopened.device)
+        assertTrue(preferences.all.isEmpty())
     }
 }

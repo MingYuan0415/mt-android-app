@@ -224,6 +224,8 @@ internal fun ProvisionResult(state: DeviceLinkSessionState, retry: () -> Unit, q
         result?.stage == ProvisionStage.DISCONNECTING -> stringResource(R.string.switching)
         running -> stringResource(R.string.joining)
         result?.stage == ProvisionStage.OTHER_NETWORK -> stringResource(R.string.fallback)
+        result?.rejection != null -> stringResource(R.string.wifi_rejected,
+            stringResource(R.string.setup_wifi), statusText(result.rejection))
         result?.failure == WifiFailure.STORAGE -> stringResource(R.string.saved_failure)
         result?.stage == ProvisionStage.FAILED -> wifiFailureLabel(result.failure)
         else -> stringResource(R.string.interrupted)

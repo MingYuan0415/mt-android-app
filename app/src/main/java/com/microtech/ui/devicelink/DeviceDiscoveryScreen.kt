@@ -1,5 +1,6 @@
 package com.microtech.ui.devicelink
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -10,6 +11,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.microtech.R
 import com.microtech.link.v1.V1DeviceCandidate
@@ -84,7 +86,16 @@ internal fun DeviceDiscoveryScreen(
 private fun DeviceOption(candidate: V1DeviceCandidate, state: DeviceLinkSessionState,
     choose: (V1DeviceCandidate) -> Unit, seen: String? = null) {
     val connected = state.connected && candidate.address.equals(state.selectedDeviceAddress, true)
-    val detail = listOfNotNull(shortAddress(candidate.address), seen, if (connected) stringResource(R.string.bluetooth_connected) else null)
-    Item(deviceDisplayName(candidate), Icons.Rounded.Devices, detail.joinToString(" · "), "candidate",
-        enabled = !state.busy, trailing = { Signal(candidate.rssiDbm) }) { choose(candidate) }
+    val detail = listOfNotNull(seen, if (connected) stringResource(R.string.bluetooth_connected) else null)
+    Column(Modifier.fillMaxWidth().testTag("candidate")
+        .clickable(enabled = !state.busy, role = Role.Button) { choose(candidate) }.padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Icon(Icons.Rounded.Devices, null, tint = MaterialTheme.colorScheme.primary)
+            Text(deviceDisplayName(candidate), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+            Signal(candidate.rssiDbm)
+        }
+        Hint(candidate.address)
+        if (detail.isNotEmpty()) Hint(detail.joinToString(" · "))
+    }
 }

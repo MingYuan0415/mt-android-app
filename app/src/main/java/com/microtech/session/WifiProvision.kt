@@ -3,6 +3,7 @@ package com.microtech.session
 import com.microtech.link.v1.Operation
 import com.microtech.link.v1.OperationPhase
 import com.microtech.link.v1.V1OperationRecord
+import com.microtech.link.v1.V1Status
 import com.microtech.link.v1.V1WifiStatus
 import com.microtech.link.v1.WifiFailure
 import com.microtech.link.v1.WifiState
@@ -21,6 +22,7 @@ data class WifiProvision(
     val switching: Boolean = false,
     val operationId: Long? = null,
     val failure: WifiFailure = WifiFailure.NONE,
+    val rejection: V1Status? = null,
 ) {
     val running get() = stage.command != null
 

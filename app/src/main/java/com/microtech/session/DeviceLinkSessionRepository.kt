@@ -21,6 +21,8 @@ interface DeviceLinkSessionActions {
     fun connectSelected()
     fun disconnect()
     fun setKeepConnected(enabled: Boolean)
+    fun retryWeather()
+    fun setWeatherSharing(address: String, enabled: Boolean)
     fun beginBondReplacement()
     fun refresh()
     fun startWifiScan()

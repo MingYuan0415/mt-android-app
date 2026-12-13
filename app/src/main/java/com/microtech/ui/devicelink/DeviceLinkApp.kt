@@ -39,6 +39,7 @@ fun DeviceLinkApp(
     onOpenHostSettings: () -> Unit = {},
     onOpenBondSettings: () -> Unit = {},
     onOpenPairingSettings: () -> Unit = {},
+    onSetWeatherSharing: ((String, Boolean) -> Unit)? = null,
     onSetKeepConnected: ((Boolean) -> Unit)? = null,
     sessionUnavailableMessage: String? = null,
     onRetrySession: () -> Unit = {},
@@ -80,6 +81,8 @@ fun DeviceLinkApp(
             onStartScan = session::startWifiScan,
             onSelectWifiNetwork = session::selectWifiNetwork,
             onClearWifiNetworkSelection = session::clearWifiNetworkSelection,
+            onRetryWeather = session::retryWeather,
+            onWeatherSharing = onSetWeatherSharing ?: session::setWeatherSharing,
             onKeepConnected = { enabled ->
                 onSetKeepConnected?.invoke(enabled) ?: session.setKeepConnected(enabled)
             },

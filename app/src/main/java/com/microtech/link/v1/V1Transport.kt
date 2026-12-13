@@ -34,12 +34,7 @@ sealed interface V1TransportEvent {
         val reason: V1DisconnectReason,
     ) : V1TransportEvent
     data class Authenticated(override val connection: V1ConnectionIdentity) : V1TransportEvent
-    /** System pairing UI is required; passkey is intentionally never supplied by the app. */
-    data class PairingRequired(
-        override val connection: V1ConnectionIdentity,
-        @Deprecated("Pairing passkeys must remain in the Android system UI")
-        val passkey: Int? = null,
-    ) : V1TransportEvent
+    data class PairingRequired(override val connection: V1ConnectionIdentity) : V1TransportEvent
     data class PairingFailed(
         override val connection: V1ConnectionIdentity,
         val reason: V1PairingFailureReason,
@@ -61,11 +56,13 @@ interface V1Transport : AutoCloseable {
     val attMtu: Int get() = V1Contract.REQUIRED_ATT_MTU
     val pairingInProgress: Boolean get() = false
     suspend fun discoverDevices(): List<V1DeviceCandidate>
-    suspend fun connect(address: String): V1ConnectionIdentity
+    suspend fun connect(address: String, requireBond: Boolean = false): V1ConnectionIdentity
     suspend fun exchange(request: ByteArray): ByteArray
     suspend fun disconnect()
     override fun close() {}
 }
+
+class MissingBondException : Exception("手机已无此设备的配对记录，请重新配对")
 
 class V1RemoteException(
     val status: V1Status,

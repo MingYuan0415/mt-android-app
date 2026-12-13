@@ -17,6 +17,7 @@ data class V1PairingState(
     val phase: V1PairingPhase = V1PairingPhase.IDLE,
     val failureReason: V1PairingFailureReason? = null,
     val error: String? = null,
+    val retainService: Boolean = phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION,
 )
 
 /** UI-facing Numeric Comparison state; Android and the device complete confirmation. */
@@ -32,8 +33,8 @@ class V1PairingStateMachine {
         mutableState.value = V1PairingState(V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION)
     }
 
-    fun authenticated() {
-        mutableState.value = V1PairingState(V1PairingPhase.AUTHENTICATED)
+    fun authenticated(retainUntilSync: Boolean = false) {
+        mutableState.value = V1PairingState(V1PairingPhase.AUTHENTICATED, retainService = retainUntilSync)
     }
 
     fun failed(reason: V1PairingFailureReason, message: String) {

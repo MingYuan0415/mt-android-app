@@ -1,6 +1,8 @@
 package com.microtech.ui.devicelink
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -19,7 +21,8 @@ import com.microtech.session.*
 
 @Composable
 internal fun DeviceSettingsScreen(state: DeviceLinkSessionState, go: (String) -> Unit,
-    keep: (Boolean) -> Unit, bluetooth: () -> Unit, replace: () -> Unit) {
+    keep: (Boolean) -> Unit, bluetooth: () -> Unit, weather: (Boolean) -> Unit, retryWeather: () -> Unit,
+    replace: () -> Unit) {
     var confirm by remember { mutableStateOf(false) }
     Page("settings-screen") {
         GroupTitle(stringResource(R.string.preferences))
@@ -27,6 +30,17 @@ internal fun DeviceSettingsScreen(state: DeviceLinkSessionState, go: (String) ->
             if (state.connected) {
                 ToggleRow(stringResource(R.string.keep), state.keepConnected, "keep-connected-switch",
                     enabled = state.keepConnected || !state.busy, detail = stringResource(R.string.keep_hint), change = keep)
+            }
+            val sharing = state.weatherSharing == WeatherSharing.ON
+            val clearing = state.weatherSharing == WeatherSharing.CLEAR_PENDING
+            if (state.selectedDeviceAddress != null && (state.connected || sharing || clearing)) {
+                ToggleRow(stringResource(R.string.weather_share), sharing,
+                    "weather-switch", enabled = state.connected || sharing,
+                    detail = stringResource(weatherDetail(state)), change = weather)
+                if (state.connected && (sharing || clearing) && state.weatherUpdate != WeatherUpdate.SYNCING) {
+                    Link(stringResource(if (clearing) R.string.weather_retry_clear else R.string.weather_update),
+                        "weather-retry", onClick = retryWeather)
+                }
             }
             Item(stringResource(R.string.system_bluetooth), Icons.Rounded.Bluetooth, onClick = bluetooth)
         }
@@ -39,6 +53,35 @@ internal fun DeviceSettingsScreen(state: DeviceLinkSessionState, go: (String) ->
         Panel { Item(stringResource(R.string.about), Icons.Rounded.FavoriteBorder, BuildConfig.VERSION_NAME, "about") { go("about") } }
     }
     if (confirm) ReplaceBondDialog({ confirm = false }, replace)
+}
+
+private fun weatherDetail(state: DeviceLinkSessionState): Int = when {
+    state.weatherSharing == WeatherSharing.CLEAR_PENDING -> when {
+        !state.connected -> R.string.weather_pending
+        state.weatherUpdate == WeatherUpdate.FAILED -> R.string.weather_clear_failed
+        else -> R.string.weather_clearing
+    }
+    state.weatherSharing != WeatherSharing.ON -> R.string.weather_off
+    !state.connected -> R.string.weather_enabled
+    state.weatherUpdate == WeatherUpdate.SYNCED -> R.string.weather_synced
+    state.weatherUpdate == WeatherUpdate.NO_FIX -> R.string.weather_no_fix
+    state.weatherUpdate == WeatherUpdate.FAILED -> R.string.weather_failed
+    else -> R.string.weather_syncing
+}
+
+@Composable
+internal fun WeatherConsentDialog(choose: (Boolean) -> Unit) {
+    AlertDialog(
+        onDismissRequest = { choose(false) },
+        title = { Text(stringResource(R.string.weather_title)) },
+        text = { Text(stringResource(R.string.weather_consent), Modifier.verticalScroll(rememberScrollState())) },
+        confirmButton = {
+            TextButton({ choose(true) }, Modifier.testTag("weather-allow")) { Text(stringResource(R.string.weather_allow)) }
+        },
+        dismissButton = {
+            TextButton({ choose(false) }, Modifier.testTag("weather-decline")) { Text(stringResource(R.string.weather_decline)) }
+        },
+    )
 }
 
 @Composable
@@ -58,7 +101,7 @@ internal fun About() {
 @Composable
 internal fun DeviceInfo(state: DeviceLinkSessionState, disconnect: () -> Unit) {
     Page("info", Scene.DEVICE, if (state.selectedDeviceAddress == null) stringResource(R.string.no_selection)
-        else deviceDisplayName(selectedCandidate(state))) {
+        else selectedDeviceLabel(state)) {
         Panel {
             Item(stringResource(R.string.bluetooth), Icons.Rounded.Bluetooth, connectionPhaseLabel(state.connectionPhase))
             state.selectedDeviceAddress?.let { Item(stringResource(R.string.address), Icons.Rounded.Tag, it) }

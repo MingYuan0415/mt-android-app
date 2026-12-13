@@ -13,6 +13,7 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -36,6 +37,8 @@ class MainActivity : ComponentActivity() {
     private var bluetoothPermissionPrompted = false
     private var bluetoothEnablePrompted = false
     private var pendingKeepConnected = false
+    private var pendingWeatherAddress: String? = null
+    private var weatherPermissionResult: Boolean? = null
 
     private var sessionRepository by mutableStateOf<DeviceLinkSessionRepository?>(null)
     private var sessionUnavailableMessage by mutableStateOf<String?>(null)
@@ -51,6 +54,7 @@ class MainActivity : ComponentActivity() {
             sessionUnavailableMessage = null
             sessionRepository?.onHostStateChanged(hostState)
             sessionRepository?.onAppForegrounded(hostState)
+            applyWeatherPermission()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -114,6 +118,16 @@ class MainActivity : ComponentActivity() {
         updateHostEnvironment()
     }
 
+    private val locationPermissionLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        weatherPermissionResult = granted
+        applyWeatherPermission()
+        if (!granted) {
+            Toast.makeText(this, R.string.weather_permission_denied, Toast.LENGTH_LONG).show()
+        }
+    }
+
     private val notificationPermissionLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
     ) { granted ->
@@ -125,6 +139,9 @@ class MainActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        pendingWeatherAddress = savedInstanceState?.getString(KEY_WEATHER_ADDRESS)
+        weatherPermissionResult = savedInstanceState?.takeIf { it.containsKey(KEY_WEATHER_RESULT) }
+            ?.getBoolean(KEY_WEATHER_RESULT)
         val preferences = getPreferences(MODE_PRIVATE)
         bluetoothPermissionPrompted = savedInstanceState?.getBoolean(KEY_PERMISSION_PROMPTED)
             ?: preferences.getBoolean(KEY_PERMISSION_PROMPTED, false)
@@ -139,6 +156,7 @@ class MainActivity : ComponentActivity() {
                     onOpenBondSettings = ::openBondSettings,
                     onOpenPairingSettings = ::openPairingSettings,
                     onSetKeepConnected = ::setKeepConnected,
+                    onSetWeatherSharing = ::setWeatherSharing,
                     sessionUnavailableMessage = sessionUnavailableMessage,
                     onRetrySession = ::rebindSessionService,
                 )
@@ -153,6 +171,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString(KEY_WEATHER_ADDRESS, pendingWeatherAddress)
+        weatherPermissionResult?.let { outState.putBoolean(KEY_WEATHER_RESULT, it) }
         outState.putBoolean(KEY_PERMISSION_PROMPTED, bluetoothPermissionPrompted)
         outState.putBoolean(KEY_ENABLE_PROMPTED, bluetoothEnablePrompted)
         super.onSaveInstanceState(outState)
@@ -258,6 +278,26 @@ class MainActivity : ComponentActivity() {
         startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
     }
 
+    private fun applyWeatherPermission() {
+        val address = pendingWeatherAddress ?: return
+        val granted = weatherPermissionResult ?: return
+        val session = sessionRepository ?: return
+        pendingWeatherAddress = null
+        weatherPermissionResult = null
+        session.setWeatherSharing(address, granted)
+    }
+
+    private fun setWeatherSharing(address: String, enabled: Boolean) {
+        val session = sessionRepository ?: return
+        if (pendingWeatherAddress != null) return
+        if (!enabled || hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            session.setWeatherSharing(address, enabled)
+            return
+        }
+        pendingWeatherAddress = address
+        locationPermissionLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+    }
+
     private fun setKeepConnected(enabled: Boolean) {
         if (!enabled || hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
             sessionRepository?.setKeepConnected(enabled)
@@ -306,6 +346,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private companion object {
+        const val KEY_WEATHER_ADDRESS = "weather_permission_address"
+        const val KEY_WEATHER_RESULT = "weather_permission_result"
         const val KEY_PERMISSION_PROMPTED = "bluetooth_permission_prompted"
         const val KEY_ENABLE_PROMPTED = "bluetooth_enable_prompted"
     }

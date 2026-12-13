@@ -1,5 +1,6 @@
 package com.microtech.session
 
+import com.microtech.link.v1.MissingBondException
 import com.microtech.link.v1.Operation
 import com.microtech.link.v1.OperationCompleteResult
 import com.microtech.link.v1.OperationPhase
@@ -11,6 +12,7 @@ import com.microtech.link.v1.V1DeviceCandidate
 import com.microtech.link.v1.V1DeviceLinkClient
 import com.microtech.link.v1.V1DisconnectReason
 import com.microtech.link.v1.V1OperationRecord
+import com.microtech.link.v1.V1PairingFailureReason
 import com.microtech.link.v1.V1RemoteException
 import com.microtech.link.v1.V1Status
 import com.microtech.link.v1.V1SyncResult
@@ -19,6 +21,7 @@ import com.microtech.link.v1.V1WifiStatus
 import com.microtech.link.v1.WifiFailure
 import com.microtech.link.v1.WifiSecurity
 import com.microtech.link.v1.WifiState
+import com.microtech.storage.PreferredDevice
 import com.microtech.storage.PreferredDeviceStore
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -47,6 +50,7 @@ private data class TerminalKey(
 internal class DeviceLinkSessionEngine(
     private val client: V1DeviceLinkClient,
     private val preferredDeviceStore: PreferredDeviceStore,
+    private val weather: WeatherLocationAccess,
     dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : DeviceLinkSessionActions, AutoCloseable {
@@ -71,12 +75,17 @@ internal class DeviceLinkSessionEngine(
     private var reconnectJob: Job? = null
     private var teardownJob: Job? = null
     private var activeConnection: V1ConnectionIdentity? = null
+    private var pendingWeather: Job? = null
+    // A transport failure must not replay the same write on each automatic reconnection.
+    private var interruptedWeatherWrite: WeatherSharing? = null
     private var foreground = false
+    private var manuallyDisconnected = false
     private var backgroundDisconnectPending = false
     private var sessionSynced = false
     private var activeWork = 0
 
     init {
+        preferredDeviceStore.device?.let { showDevice(it.address) }
         scope.launch {
             try {
                 client.events.collect { event ->
@@ -103,34 +112,59 @@ internal class DeviceLinkSessionEngine(
 
     override fun onHostStateChanged(host: DeviceLinkHostState) {
         val ready = host.bluetoothPermissionGranted && host.bluetoothEnabled
-        if (!scope.isActive) return
+        if (!scope.isActive || ready == state.value.hostReady) return
         update { copy(hostReady = ready) }
         if (!ready) {
             backgroundDisconnectPending = false
-            update { copy(keepConnected = false) }
             stopForegroundSession()
+        } else {
+            restoreConnection()
         }
     }
 
     override fun onAppForegrounded(host: DeviceLinkHostState) {
         val returning = !foreground
-        foreground = true
+        if (returning) {
+            manuallyDisconnected = false
+            interruptedWeatherWrite = null
+        }
         backgroundDisconnectPending = false
         onHostStateChanged(host)
+        foreground = true
+        if (!weather.permissionGranted) {
+            weather.revokeAll()
+            if (state.value.weatherSharing == WeatherSharing.ON) {
+                cancelWeatherLookup()
+                update { copy(weatherSharing = WeatherSharing.CLEAR_PENDING, weatherUpdate = WeatherUpdate.IDLE) }
+            }
+        }
+        if (state.value.weatherUpdate == WeatherUpdate.NO_FIX) retryWeather() else syncWeather()
         if (returning && sessionSynced && state.value.hostReady && slotOccupied()) {
             startRecovery(query = state.value.operationPhase != DeviceOperationPhase.TERMINAL_PENDING_ACK)
         }
+        if (returning) restoreConnection()
+    }
+
+    private fun restoreConnection() {
+        val current = state.value
+        if (!foreground || !current.hostReady || manuallyDisconnected || current.connected || current.busy ||
+            current.bondReplacementInProgress || current.sessionUnavailable || connectionJob?.isActive == true ||
+            reconnectJob?.isActive == true || current.pairing.phase == V1PairingPhase.FAILED
+        ) return
+        val saved = preferredDeviceStore.device ?: return
+        if (isSelectedAddress(saved.address)) scheduleAutomaticReconnect(saved.address, "恢复上次连接", immediate = true)
     }
 
     override fun onAppBackgrounded() {
         foreground = false
+        cancelWeatherLookup()
         interruptProvision()
         stopPolling()
         // A reconnect can itself be waiting for Android's pairing dialog.
         // stopForegroundSession cancels the backoff when no lease applies.
         backgroundDisconnectPending = false
         when {
-            client.pairingInProgress || pairing.state.value.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION ->
+            client.pairingInProgress || pairing.state.value.retainService ->
                 backgroundDisconnectPending = !state.value.keepConnected
             state.value.keepConnected && sessionSynced -> Unit
             else -> stopForegroundSession()
@@ -158,7 +192,7 @@ internal class DeviceLinkSessionEngine(
             }
             try {
                 val discovered = connectionMutex.withLock { client.discoverDevices() }
-                val preferredAddress = preferredDeviceStore.address
+                val preferredAddress = preferredDeviceStore.device?.address
                 val candidates = discovered.sortedWith(
                     compareByDescending<V1DeviceCandidate> {
                         preferredAddress?.equals(it.address, ignoreCase = true) == true
@@ -196,9 +230,9 @@ internal class DeviceLinkSessionEngine(
     }
 
     override fun connect(address: String) {
-        val candidate = mutableState.value.devices.firstOrNull {
-            it.address.equals(address, ignoreCase = true)
-        } ?: mutableState.value.knownDevices[deviceKey(address)]?.candidate ?: run {
+        val candidate = state.value.knownDevices[deviceKey(address)]?.candidate
+        val saved = preferredDeviceStore.device?.takeIf { it.address.equals(address, ignoreCase = true) }
+        val target = candidate?.address ?: saved?.address ?: run {
             update { copy(error = "未找到所选 Device Link v1 设备，请重新扫描") }
             return
         }
@@ -215,19 +249,22 @@ internal class DeviceLinkSessionEngine(
             return
         }
         if (mutableState.value.connected &&
-            activeConnection?.address.equals(candidate.address, ignoreCase = true)
+            activeConnection?.address.equals(target, ignoreCase = true)
         ) {
             update { copy(connectionPhase = DeviceConnectionPhase.CONNECTED, error = null) }
             return
         }
         val current = mutableState.value.selectedDeviceAddress
-        if (current != null && !current.equals(candidate.address, ignoreCase = true)) {
+        if (current != null && !current.equals(target, ignoreCase = true)) {
             stopForegroundSession()
         }
-        update { copy(bondReplacementInProgress = false) }
-        showDevice(candidate.address)
+        manuallyDisconnected = false
+        interruptedWeatherWrite = null
+        pairing.reset()
+        update { copy(bondReplacementInProgress = false, pairing = this@DeviceLinkSessionEngine.pairing.state.value) }
+        showDevice(target)
         update { copy(connectionPhase = DeviceConnectionPhase.DEVICE_SELECTED, error = null) }
-        connectAddress(candidate.address)
+        connectAddress(target, requireBond = saved != null)
     }
 
     override fun connectSelected() {
@@ -239,6 +276,7 @@ internal class DeviceLinkSessionEngine(
     }
 
     override fun disconnect() {
+        manuallyDisconnected = true
         backgroundDisconnectPending = false
         update { copy(keepConnected = false) }
         stopForegroundSession()
@@ -250,6 +288,97 @@ internal class DeviceLinkSessionEngine(
             return
         }
         update { copy(keepConnected = enabled) }
+    }
+
+    override fun setWeatherSharing(address: String, enabled: Boolean) {
+        if (!isSelectedAddress(address)) return
+        val previous = state.value.weatherSharing
+        val choice = when {
+            enabled && weather.permissionGranted -> WeatherSharing.ON
+            previous == WeatherSharing.OFF -> return
+            // The device can retain coordinates across an App data reset.
+            else -> WeatherSharing.CLEAR_PENDING
+        }
+        if (choice == previous) return
+        cancelWeatherLookup()
+        weather.save(deviceKey(address), choice)
+        update { copy(weatherSharing = choice, weatherUpdate = WeatherUpdate.IDLE) }
+        syncWeather()
+    }
+
+    override fun retryWeather() {
+        if (!foreground || !state.value.connected || state.value.weatherUpdate == WeatherUpdate.SYNCING) return
+        update { copy(weatherUpdate = WeatherUpdate.IDLE) }
+        syncWeather()
+    }
+
+    private fun cancelWeatherLookup() {
+        pendingWeather?.cancel() ?: return
+        pendingWeather = null
+        update { copy(weatherUpdate = WeatherUpdate.IDLE) }
+    }
+
+    private fun syncWeather() {
+        val identity = activeConnection ?: return
+        val snapshot = state.value
+        if (!foreground || !sessionSynced || !snapshot.connected || snapshot.weatherUpdate != WeatherUpdate.IDLE) return
+        val choice = snapshot.weatherSharing
+        if (choice != WeatherSharing.ON && choice != WeatherSharing.CLEAR_PENDING) return
+        update { copy(weatherUpdate = WeatherUpdate.SYNCING) }
+        pendingWeather = scope.launch(start = CoroutineStart.LAZY) {
+            val fix = if (choice == WeatherSharing.ON) weather.current() else null
+            // A fix can take seconds. Only serialize the actual command with Wi-Fi work.
+            sessionWorkMutex.withLock {
+                connectionMutex.withLock {
+                    // Let a write already on the air finish before applying another choice.
+                    pendingWeather = null
+                    sendWeather(identity, choice, fix)
+                }
+            }
+        }
+        pendingWeather?.start()
+    }
+
+    private suspend fun sendWeather(
+        identity: V1ConnectionIdentity,
+        choice: WeatherSharing,
+        fix: WeatherCoordinates?,
+    ) {
+        fun current() = identity == activeConnection && choice == state.value.weatherSharing
+        if (!foreground || !sessionSynced || !current()) return
+        if (choice == WeatherSharing.ON && !weather.permissionGranted) {
+            setWeatherSharing(identity.address, false)
+            return
+        }
+        if (choice == WeatherSharing.ON && fix == null) {
+            update { copy(weatherUpdate = WeatherUpdate.NO_FIX) }
+            return
+        }
+        try {
+            if (fix == null) client.clearWeatherLocation()
+            else client.setWeatherLocation(fix.latitudeE2, fix.longitudeE2)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: V1RemoteException) {
+            if (current()) update { copy(weatherUpdate = WeatherUpdate.FAILED) }
+            return
+        } catch (_: Exception) {
+            if (identity == activeConnection) {
+                interruptedWeatherWrite = choice
+                retireConnection(identity)
+                val retry = foreground && state.value.hostReady
+                invalidateConnection("天气位置同步时连接中断", retry)
+                if (retry) scheduleAutomaticReconnect(identity.address, "天气位置同步中断")
+            }
+            return
+        }
+        if (!current()) return
+        if (choice == WeatherSharing.CLEAR_PENDING) {
+            weather.save(deviceKey(identity.address), WeatherSharing.OFF)
+            update { copy(weatherSharing = WeatherSharing.OFF, weatherUpdate = WeatherUpdate.IDLE) }
+        } else {
+            update { copy(weatherUpdate = WeatherUpdate.SYNCED) }
+        }
     }
 
     override fun selectDevice(address: String) {
@@ -273,13 +402,21 @@ internal class DeviceLinkSessionEngine(
     override fun beginBondReplacement() {
         backgroundDisconnectPending = false
         pairing.reset()
-        preferredDeviceStore.address = null
+        if (preferredDeviceStore.device?.address?.let(::isSelectedAddress) == true) {
+            preferredDeviceStore.device = null
+        }
+        if (state.value.weatherSharing == WeatherSharing.ON) {
+            state.value.selectedDeviceAddress?.let { weather.save(deviceKey(it), WeatherSharing.CLEAR_PENDING) }
+        }
         val replacingDeviceKey = mutableState.value.selectedDeviceAddress?.let(::deviceKey)
         update {
             copy(
                 bondReplacementInProgress = true,
                 keepConnected = false,
                 selectedDeviceAddress = null,
+                selectedDeviceName = null,
+                weatherSharing = WeatherSharing.OFF,
+                weatherUpdate = WeatherUpdate.IDLE,
                 devices = emptyList(),
                 knownDevices = replacingDeviceKey?.let { knownDevices - it } ?: knownDevices,
                 connected = false,
@@ -393,7 +530,7 @@ internal class DeviceLinkSessionEngine(
         return true
     }
 
-    override fun clearError() = update { copy(error = null) }
+    override fun clearError() = update { copy(error = null, wifiProblem = null) }
 
     // Service destruction and terminal stream failure share this main-thread cleanup.
     override fun close() {
@@ -419,7 +556,8 @@ internal class DeviceLinkSessionEngine(
             is V1TransportEvent.Disconnected -> handleDisconnected(event)
             is V1TransportEvent.Authenticated -> {
                 if (isCurrentOrSelected(event.connection)) {
-                    pairing.authenticated()
+                    // Keep the system pairing lease until the initial snapshot is confirmed.
+                    pairing.authenticated(retainUntilSync = !sessionSynced && pairing.state.value.retainService)
                     update {
                         copy(
                             pairing = this@DeviceLinkSessionEngine.pairing.state.value,
@@ -427,7 +565,7 @@ internal class DeviceLinkSessionEngine(
                                 else DeviceConnectionPhase.CONNECTING,
                         )
                     }
-                    if (backgroundDisconnectPending && !foreground && activeConnection == event.connection) {
+                    if (backgroundDisconnectPending && !foreground && sessionSynced && activeConnection == event.connection) {
                         backgroundDisconnectPending = false
                         stopForegroundSession()
                     }
@@ -435,6 +573,12 @@ internal class DeviceLinkSessionEngine(
             }
             is V1TransportEvent.PairingRequired -> {
                 if (isCurrentOrSelected(event.connection)) {
+                    // A fresh bond needs its own consent even if the address is unchanged.
+                    if (state.value.weatherSharing == WeatherSharing.ON) {
+                        cancelWeatherLookup()
+                        weather.save(deviceKey(event.connection.address), WeatherSharing.ASK)
+                        update { copy(weatherSharing = WeatherSharing.ASK, weatherUpdate = WeatherUpdate.IDLE) }
+                    }
                     if (pairing.state.value.phase != V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION) {
                         pairing.systemPairingStarted()
                     }
@@ -486,11 +630,16 @@ internal class DeviceLinkSessionEngine(
             pairing.state.value.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
         backgroundDisconnectPending = false
         retireConnection(event.connection)
+        // A disconnect notification may arrive before the exchange throws.
+        val lostWrite = state.value.weatherUpdate == WeatherUpdate.SYNCING && pendingWeather == null
+        if (lostWrite) interruptedWeatherWrite = state.value.weatherSharing
+        cancelWeatherLookup()
         interruptProvision()
         activeConnection = null
         sessionSynced = false
         stopPolling()
-        val retry = !pairingHadFailed && !pairingActive && event.reason in AUTO_RECONNECT_REASONS &&
+        val retry = !pairingHadFailed && !pairingActive &&
+            (event.reason in AUTO_RECONNECT_REASONS || lostWrite && event.reason == V1DisconnectReason.REQUESTED) &&
             foreground && state.value.hostReady
         updateDeviceState(address) { clearSlot() }
         if (pairing.state.value.phase != V1PairingPhase.FAILED) pairing.reset()
@@ -550,6 +699,7 @@ internal class DeviceLinkSessionEngine(
         if (failure == WifiFailure.NONE) OperationPhase.SUCCEEDED else OperationPhase.FAILED
 
     private fun invalidateConnection(message: String, retry: Boolean) {
+        cancelWeatherLookup()
         stopPolling()
         interruptProvision()
         sessionSynced = false
@@ -589,7 +739,7 @@ internal class DeviceLinkSessionEngine(
         if (retry) scheduleAutomaticReconnect(connection.address, message)
     }
 
-    private fun connectAddress(address: String) {
+    private fun connectAddress(address: String, requireBond: Boolean) {
         if (!foreground || !mutableState.value.hostReady || connectionJob?.isActive == true) return
         reconnectJob?.cancel()
         reconnectJob = null
@@ -599,7 +749,7 @@ internal class DeviceLinkSessionEngine(
             try {
                 sessionWorkMutex.withLock {
                     teardownJob?.join()
-                    connectAndSynchronize(address)
+                    connectAndSynchronize(address, requireBond)
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -618,14 +768,27 @@ internal class DeviceLinkSessionEngine(
         }
     }
 
-    private suspend fun connectAndSynchronize(address: String) = connectionMutex.withLock {
-        connectAndSynchronizeWithoutLock(address)
+    private suspend fun connectAndSynchronize(address: String, requireBond: Boolean) = connectionMutex.withLock {
+        showDevice(address)
+        update { copy(error = null, wifiProblem = null) }
+        try {
+            synchronizeLink(address, requireBond)
+        } finally {
+            if (!sessionSynced && pairing.state.value.retainService) {
+                pairing.reset()
+                update { copy(pairing = this@DeviceLinkSessionEngine.pairing.state.value) }
+            }
+        }
     }
 
-    private suspend fun connectAndSynchronizeWithoutLock(address: String) {
-        showDevice(address)
-        update { copy(error = null) }
-        val identity = client.connect(address)
+    private suspend fun synchronizeLink(address: String, requireBond: Boolean) {
+        val identity = try {
+            client.connect(address, requireBond)
+        } catch (missing: MissingBondException) {
+            pairing.failed(V1PairingFailureReason.STALE_BOND, missing.message.orEmpty())
+            update { copy(pairing = this@DeviceLinkSessionEngine.pairing.state.value, error = missing.message) }
+            throw missing
+        }
         rememberGeneration(identity)
         if (isRetired(identity)) {
             client.disconnect()
@@ -633,24 +796,6 @@ internal class DeviceLinkSessionEngine(
         }
         activeConnection = identity
         try {
-            if (backgroundDisconnectPending && !foreground) {
-                pairing.authenticated()
-                retireConnection(identity)
-                sessionSynced = false
-                activeConnection = null
-                client.disconnect()
-                update {
-                    copy(
-                        connected = false,
-                        pairing = this@DeviceLinkSessionEngine.pairing.state.value,
-                        info = null,
-                        wifi = null,
-                        operation = null,
-                    )
-                }
-                backgroundDisconnectPending = false
-                return
-            }
             var revision = terminalRevision
             val result = client.syncAfterConnect { record ->
                 if (activeConnection == identity && terminalRevision == revision) applyOperation(identity, record)
@@ -686,13 +831,24 @@ internal class DeviceLinkSessionEngine(
                     if (activeConnection != identity || isRetired(identity)) {
                         throw V1BleException("同步期间连接已断开")
                     }
-                    preferredDeviceStore.address = address
+                    preferredDeviceStore.device = PreferredDevice(address, state.value.selectedDeviceName)
+                    pairing.authenticated()
+                    if (backgroundDisconnectPending && !foreground) {
+                        backgroundDisconnectPending = false
+                        stopForegroundSession()
+                        return
+                    }
                     update {
                         copy(
                             connected = true,
+                            pairing = this@DeviceLinkSessionEngine.pairing.state.value,
                             connectionPhase = DeviceConnectionPhase.CONNECTED,
+                            weatherUpdate = if (weatherSharing == interruptedWeatherWrite) WeatherUpdate.FAILED
+                                else WeatherUpdate.IDLE,
                         )
                     }
+                    interruptedWeatherWrite = null
+                    syncWeather()
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -805,9 +961,6 @@ internal class DeviceLinkSessionEngine(
                 cancelled()
                 throw error
             } catch (error: V1RemoteException) {
-                if (progress != null && state.value.provisioning == progress && error.status == V1Status.STORAGE) {
-                    update { copy(provisioning = progress.copy(stage = ProvisionStage.FAILED, failure = WifiFailure.STORAGE)) }
-                }
                 if (name != "GET_STATUS" && error.status == V1Status.BUSY && activeConnection == identity) {
                     rejected()
                     updateDeviceState(identity.address) { copy(recoveryRequired = true) }
@@ -815,10 +968,16 @@ internal class DeviceLinkSessionEngine(
                     return@launchSession
                 }
                 failure(error)
-                update { copy(error = "$name：${statusText(error.status)}") }
+                update {
+                    val failed = if (progress != null && provisioning == progress) {
+                        progress.copy(stage = ProvisionStage.FAILED, rejection = error.status)
+                    } else provisioning
+                    copy(error = "$name：${statusText(error.status)}", provisioning = failed,
+                        wifiProblem = WifiProblem.Rejected(Operation.entries.find { it.wireValue == error.opcode }, error.status))
+                }
             } catch (error: Throwable) {
                 failure(error)
-                update { copy(error = "$name：${error.message ?: "执行失败"}") }
+                update { copy(error = "$name：${error.message ?: "执行失败"}", wifiProblem = WifiProblem.Interrupted) }
             } finally {
                 if (progress != null && state.value.provisioning == progress) interruptProvision()
                 cleanup()
@@ -984,6 +1143,9 @@ internal class DeviceLinkSessionEngine(
                 return
             }
             lastAcknowledged = TerminalKey(identity, record.operationId)
+            if (record.phase == OperationPhase.FAILED && state.value.provisioning == null) {
+                update { copy(wifiProblem = WifiProblem.Failed(record.operation, record.failure)) }
+            }
             val current = state.value.provisioning ?: return
             if (!current.running || !foreground) return
             val next = current.acknowledged(record, state.value.wifi)
@@ -1005,7 +1167,7 @@ internal class DeviceLinkSessionEngine(
         }
     }
 
-    private fun scheduleAutomaticReconnect(address: String, trigger: String) {
+    private fun scheduleAutomaticReconnect(address: String, trigger: String, immediate: Boolean = false) {
         if (!foreground || !mutableState.value.hostReady ||
             mutableState.value.bondReplacementInProgress || reconnectJob?.isActive == true ||
             client.pairingInProgress ||
@@ -1016,7 +1178,7 @@ internal class DeviceLinkSessionEngine(
             currentConnectionJob?.join()
             var lastError: Throwable? = null
             for ((attempt, backoff) in RECONNECT_BACKOFF_MILLIS.withIndex()) {
-                delay(backoff)
+                if (!immediate || attempt > 0) delay(backoff)
                 if (!foreground || !mutableState.value.hostReady ||
                     mutableState.value.bondReplacementInProgress || !isSelectedAddress(address)
                 ) return@launchSession
@@ -1025,7 +1187,7 @@ internal class DeviceLinkSessionEngine(
                 try {
                     sessionWorkMutex.withLock {
                         teardownJob?.join()
-                        connectionMutex.withLock { connectAndSynchronizeWithoutLock(address) }
+                        connectAndSynchronize(address, requireBond = true)
                     }
                     return@launchSession
                 } catch (error: CancellationException) {
@@ -1054,7 +1216,8 @@ internal class DeviceLinkSessionEngine(
     }
 
     private fun stopForegroundSession() {
-        update { copy(provisioning = null) }
+        cancelWeatherLookup()
+        update { copy(provisioning = null, wifiProblem = null) }
         mutableState.value.selectedDeviceAddress?.let { address ->
             updateDeviceState(address) { clearSlot() }
         }
@@ -1143,6 +1306,10 @@ internal class DeviceLinkSessionEngine(
             update {
                 copy(
                     selectedDeviceAddress = address,
+                    selectedDeviceName = knownDevices[deviceKey(address)]?.candidate?.name
+                        ?: preferredDeviceStore.device?.takeIf { it.address.equals(address, true) }?.name,
+                    weatherSharing = weather.sharing(deviceKey(address)),
+                    weatherUpdate = if (isSelectedAddress(address)) weatherUpdate else WeatherUpdate.IDLE,
                     provisioning = if (address == selectedDeviceAddress) provisioning else null,
                     operation = deviceState.operation,
                     pendingOperationId = deviceState.pendingOperationId,
@@ -1209,6 +1376,7 @@ internal class DeviceLinkSessionEngine(
     }
 
     private fun retireConnection(connection: V1ConnectionIdentity) {
+        if (connection == activeConnection) cancelWeatherLookup()
         synchronized(stateLock) {
             retiredConnections += connection
             while (retiredConnections.size > MAX_RETIRED_CONNECTIONS) {
@@ -1231,7 +1399,7 @@ internal class DeviceLinkSessionEngine(
         synchronized(stateLock) {
             if (activeWork > 0 && !allowBusy) return false
             activeWork += 1
-            update { copy(busy = true, error = null, lastCommand = command ?: lastCommand) }
+            update { copy(busy = true, error = null, wifiProblem = null, lastCommand = command ?: lastCommand) }
             return true
         }
     }
@@ -1273,7 +1441,7 @@ private fun disconnectReasonText(reason: V1DisconnectReason): String = when (rea
     V1DisconnectReason.CLOSED -> "传输已关闭"
 }
 
-private fun statusText(status: V1Status): String = when (status) {
+internal fun statusText(status: V1Status): String = when (status) {
     V1Status.OK -> "成功"
     V1Status.ACCEPTED -> "已接受"
     V1Status.BUSY -> "设备正忙"

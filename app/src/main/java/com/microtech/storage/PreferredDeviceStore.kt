@@ -3,22 +3,26 @@ package com.microtech.storage
 import android.content.SharedPreferences
 import androidx.core.content.edit
 
+data class PreferredDevice(val address: String, val name: String?)
+
 interface PreferredDeviceStore {
-    var address: String?
+    var device: PreferredDevice?
 }
 
 internal class SharedPreferencesDeviceStore(
     private val preferences: SharedPreferences,
 ) : PreferredDeviceStore {
-    override var address: String?
-        get() = preferences.getString(KEY, null)
+    override var device: PreferredDevice?
+        get() = preferences.getString(ADDRESS, null)?.let { PreferredDevice(it, preferences.getString(NAME, null)) }
         set(value) {
             preferences.edit {
-                if (value == null) remove(KEY) else putString(KEY, value)
+                putString(ADDRESS, value?.address)
+                putString(NAME, value?.name)
             }
         }
 
     private companion object {
-        const val KEY = "preferred_device_address"
+        const val ADDRESS = "preferred_device_address"
+        const val NAME = "preferred_device_name"
     }
 }

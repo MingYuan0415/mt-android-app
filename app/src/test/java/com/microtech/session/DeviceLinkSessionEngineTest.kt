@@ -13,6 +13,7 @@ import com.microtech.link.v1.WifiSecurity
 import com.microtech.link.v1.V1TransportEvent
 import com.microtech.link.v1.v1EchoResponse
 import com.microtech.link.v1.v1Hex
+import com.microtech.storage.PreferredDevice
 import com.microtech.storage.PreferredDeviceStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -39,7 +40,8 @@ class DeviceLinkSessionEngineTest {
     private fun newEngine(
         client: V1DeviceLinkClient,
         store: PreferredDeviceStore = TestPreferredDeviceStore(),
-    ) = DeviceLinkSessionEngine(client, store, dispatcher) { dispatcher.scheduler.currentTime }.also(engines::add)
+        weather: TestWeather = TestWeather(),
+    ) = DeviceLinkSessionEngine(client, store, weather, dispatcher) { dispatcher.scheduler.currentTime }.also(engines::add)
 
     private fun DeviceLinkSessionEngine.openSession(host: DeviceLinkHostState) {
         onAppForegrounded(host)
@@ -116,7 +118,7 @@ class DeviceLinkSessionEngineTest {
         var operationQueries = 0
         val peer = FakeV1Transport { request ->
             when (request[0].toInt() and 0xff) {
-                V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010002030401f201"))
+                V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010102030401f201"))
                 V1Contract.GET_OPERATION -> {
                     operationQueries += 1
                     if (operationQueries == 1) {
@@ -152,7 +154,7 @@ class DeviceLinkSessionEngineTest {
         var operationQueries = 0
         val peer = FakeV1Transport { request ->
             when (request[0].toInt() and 0xff) {
-                V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010002030401f201"))
+                V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010102030401f201"))
                 V1Contract.GET_OPERATION -> {
                     operationQueries += 1
                     if (operationQueries == 1) {
@@ -182,7 +184,7 @@ class DeviceLinkSessionEngineTest {
     fun scanCompleteEventAcksAndClearsMatchingOperation() = runTest(dispatcher) {
         val peer = FakeV1Transport { request ->
             when (request[0].toInt() and 0xff) {
-                V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010002030401f201"))
+                V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010102030401f201"))
                 V1Contract.GET_OPERATION -> v1EchoResponse(request, v1Hex("8808000700000003010000"))
                 V1Contract.GET_STATUS -> v1EchoResponse(request, v1Hex("820200020000"))
                 V1Contract.ACK_OPERATION -> v1EchoResponse(request, v1Hex("890900"))
@@ -212,7 +214,7 @@ class DeviceLinkSessionEngineTest {
     fun ackNotFoundClearsMatchingTerminalOperation() = runTest(dispatcher) {
         val peer = FakeV1Transport { request ->
             when (request[0].toInt() and 0xff) {
-                V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010002030401f201"))
+                V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010102030401f201"))
                 V1Contract.GET_OPERATION -> v1EchoResponse(request, v1Hex("880a00070000000302000104486f6d6502d6"))
                 V1Contract.GET_STATUS -> v1EchoResponse(request, v1Hex("820200020000"))
                 V1Contract.ACK_OPERATION -> v1EchoResponse(request, v1Hex("890b04"))
@@ -234,7 +236,7 @@ class DeviceLinkSessionEngineTest {
     fun protocolErrorInvalidatesSessionSnapshot() = runTest(dispatcher) {
         val peer = FakeV1Transport { request ->
             when (request[0].toInt() and 0xff) {
-                V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010002030401f201"))
+                V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010102030401f201"))
                 V1Contract.GET_OPERATION -> v1EchoResponse(request, v1Hex("880b04"))
                 V1Contract.GET_STATUS -> v1EchoResponse(request, v1Hex("820200020000"))
                 else -> error("unexpected opcode ${request[0].toInt()}")
@@ -260,7 +262,7 @@ class DeviceLinkSessionEngineTest {
     fun unexpectedDisconnectClearsSnapshotThenReconnects() = runTest(dispatcher) {
         val peer = FakeV1Transport { request ->
             when (request[0].toInt() and 0xff) {
-                V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010002030401f201"))
+                V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010102030401f201"))
                 V1Contract.GET_OPERATION -> v1EchoResponse(request, v1Hex("880b04"))
                 V1Contract.GET_STATUS -> v1EchoResponse(request, v1Hex("820200020000"))
                 else -> error("unexpected opcode ${request[0].toInt()}")
@@ -290,7 +292,7 @@ class DeviceLinkSessionEngineTest {
     }
 
     @Test
-    fun pairingRequiredShowsSystemConfirmationWithoutPasskey() = runTest(dispatcher) {
+    fun pairingRequiredShowsSystemConfirmation() = runTest(dispatcher) {
         val peer = FakeV1Transport { request -> readyResponse(request) }
         val client = V1DeviceLinkClient(peer)
         val engine = newEngine(client)
@@ -531,7 +533,7 @@ class DeviceLinkSessionEngineTest {
         advanceUntilIdle()
 
         assertEquals(listOf("00:00:00:00:00:02"), peer.connectedAddresses)
-        assertEquals("00:00:00:00:00:02", store.address)
+        assertEquals("00:00:00:00:00:02", store.device?.address)
     }
 
     @Test
@@ -600,7 +602,83 @@ class DeviceLinkSessionEngineTest {
     }
 
     @Test
-    fun preferredDeviceSortsFirstButRequiresExplicitConnection() = runTest(dispatcher) {
+    fun pairingOverlayKeepsServiceThroughSnapshotAndSavesBeforeDisconnect() = runTest(dispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        val peer = FakeV1Transport { request ->
+            if (request[0].toInt() == V1Contract.GET_STATUS) gate.await()
+            readyResponse(request)
+        }
+        val store = TestPreferredDeviceStore()
+        val engine = newEngine(V1DeviceLinkClient(peer), store)
+        engine.openSession(DeviceLinkHostState())
+        val identity = peer.requireConnection()
+        peer.emit(V1TransportEvent.PairingRequired(identity))
+        runCurrent()
+        engine.onAppBackgrounded()
+        peer.emit(V1TransportEvent.Authenticated(identity))
+        runCurrent()
+        assertNull(store.device)
+        assertTrue(engine.state.value.pairing.retainService)
+        assertEquals(V1PairingPhase.AUTHENTICATED, engine.state.value.pairing.phase)
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(identity.address, store.device?.address)
+        assertFalse(engine.state.value.connected)
+        engine.onAppForegrounded(DeviceLinkHostState())
+        runCurrent()
+        assertTrue(engine.state.value.connected)
+        assertEquals(2, peer.connectCount)
+    }
+
+    @Test
+    fun rejectedAndFailedScansHaveSeparateFeedback() = runTest(dispatcher) {
+        var reject = true
+        val peer = FakeV1Transport { request ->
+            if (request[0].toInt() == V1Contract.SCAN) {
+                v1EchoResponse(request, v1Hex(if (reject) "830109" else "83010107000000"))
+            } else readyResponse(request)
+        }
+        val engine = newEngine(V1DeviceLinkClient(peer))
+        engine.openSession(DeviceLinkHostState())
+        engine.startWifiScan()
+        runCurrent()
+        assertEquals(WifiProblem.Rejected(com.microtech.link.v1.Operation.SCAN, V1Status.INTERNAL), engine.state.value.wifiProblem)
+        reject = false
+        engine.startWifiScan()
+        runCurrent()
+        assertNull(engine.state.value.wifiProblem)
+        peer.emit(V1TransportEvent.PacketReceived(peer.requireConnection(),
+            com.microtech.link.v1.V1Codec.decodeResponse(v1Hex("f002070000000500"))))
+        runCurrent()
+        assertEquals(WifiProblem.Failed(com.microtech.link.v1.Operation.SCAN, com.microtech.link.v1.WifiFailure.RADIO),
+            engine.state.value.wifiProblem)
+        assertTrue(engine.state.value.canStartWifi)
+        engine.clearError()
+        assertNull(engine.state.value.wifiProblem)
+    }
+
+    @Test
+    fun resumeRetriesMissingFixAndManualUpdateDoesNotDuplicateInFlightWrites() = runTest(dispatcher) {
+        val weather = TestWeather().apply { lookup = { null } }
+        val peer = FakeV1Transport { readyResponse(it) }
+        val engine = newEngine(V1DeviceLinkClient(peer), weather = weather)
+        engine.openSession(DeviceLinkHostState())
+        engine.setWeatherSharing(peer.requireConnection().address, true)
+        runCurrent()
+        weather.lookup = { WeatherCoordinates.fromDegrees(0.0, 0.0) }
+        repeat(2) { engine.onAppForegrounded(DeviceLinkHostState()) }
+        runCurrent()
+        assertEquals(WeatherUpdate.SYNCED, engine.state.value.weatherUpdate)
+        engine.onAppForegrounded(DeviceLinkHostState())
+        runCurrent()
+        assertEquals(listOf(1, 8, 2, 10), peer.opcodes())
+        repeat(2) { engine.retryWeather() }
+        runCurrent()
+        assertEquals(listOf(1, 8, 2, 10, 10), peer.opcodes())
+    }
+
+    @Test
+    fun preferredDeviceRestoresWithoutDiscoveryAndSortsFirst() = runTest(dispatcher) {
         val preferred = "00:00:00:00:00:02"
         val peer = FakeV1Transport(
             candidates = listOf(
@@ -610,21 +688,49 @@ class DeviceLinkSessionEngineTest {
         ) { request -> readyResponse(request) }
         val engine = newEngine(
             V1DeviceLinkClient(peer),
-            TestPreferredDeviceStore(preferred),
+            TestPreferredDeviceStore(PreferredDevice(preferred, "Preferred")),
         )
 
-        engine.onAppForegrounded(DeviceLinkHostState(true, true))
-        engine.startDeviceScan()
-        runCurrent()
+        repeat(2) { engine.onAppForegrounded(DeviceLinkHostState()) }
         advanceUntilIdle()
-
-        assertNull(engine.state.value.selectedDeviceAddress)
-        assertEquals(preferred, engine.state.value.devices.first().address)
-        assertEquals(0, peer.connectCount)
-        engine.connect(preferred)
-        runCurrent()
         assertEquals(preferred, engine.state.value.selectedDeviceAddress)
+        assertEquals("Preferred", engine.state.value.selectedDeviceName)
+        assertTrue(engine.state.value.knownDevices.isEmpty())
         assertEquals(listOf(preferred), peer.connectedAddresses)
+        engine.startDeviceScan()
+        advanceUntilIdle()
+        assertEquals(preferred, engine.state.value.devices.first().address)
+        engine.disconnect()
+        engine.onAppForegrounded(DeviceLinkHostState())
+        engine.onHostStateChanged(DeviceLinkHostState(bluetoothEnabled = false))
+        engine.onHostStateChanged(DeviceLinkHostState())
+        advanceUntilIdle()
+        assertEquals(1, peer.connectCount)
+        engine.onAppBackgrounded()
+        engine.onAppForegrounded(DeviceLinkHostState())
+        advanceUntilIdle()
+        assertEquals(2, peer.connectCount)
+        engine.onHostStateChanged(DeviceLinkHostState(bluetoothEnabled = false))
+        repeat(2) { engine.onHostStateChanged(DeviceLinkHostState()) }
+        advanceUntilIdle()
+        assertEquals(3, peer.connectCount)
+        assertTrue(engine.state.value.connected)
+    }
+
+    @Test
+    fun missingBondStopsAutomaticConnectionAndReplacementForgetsDevice() = runTest(dispatcher) {
+        val peer = FakeV1Transport { readyResponse(it) }.apply { bonded = false }
+        val store = TestPreferredDeviceStore(PreferredDevice(peer.candidates.single().address, "Saved"))
+        val engine = newEngine(V1DeviceLinkClient(peer), store)
+        engine.onAppForegrounded(DeviceLinkHostState(bluetoothEnabled = false))
+        assertEquals("Saved", engine.state.value.selectedDeviceName)
+        engine.onHostStateChanged(DeviceLinkHostState())
+        advanceUntilIdle()
+        assertEquals(0, peer.connectCount)
+        assertEquals(V1PairingFailureReason.STALE_BOND, engine.state.value.pairing.failureReason)
+        engine.beginBondReplacement()
+        assertNull(store.device)
+        assertNull(engine.state.value.selectedDeviceName)
     }
 
     @Test
@@ -784,7 +890,7 @@ class DeviceLinkSessionEngineTest {
         var operationQueries = 0
         val peer = FakeV1Transport { request ->
             when (request[0].toInt() and 0xff) {
-                V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010002030401f201"))
+                V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010102030401f201"))
                 V1Contract.GET_OPERATION -> {
                     operationQueries += 1
                     if (operationQueries == 1) v1EchoResponse(request, v1Hex("880b04"))
@@ -1258,16 +1364,20 @@ class DeviceLinkSessionEngineTest {
     }
 
     @Test
-    fun backgroundLossStopsRetentionAndDoesNotReconnect() = runTest(dispatcher) {
+    fun backgroundLossStopsRetentionUntilForegroundReconnects() = runTest(dispatcher) {
         with(Recovery()) {
             engine.setKeepConnected(true)
             engine.onAppBackgrounded()
             loseLink()
-            engine.onAppForegrounded(DeviceLinkHostState())
             advanceTimeBy(10_000)
             assertFalse(state.keepConnected)
             assertFalse(state.connected)
             assertEquals(1, peer.connectCount)
+            engine.onAppForegrounded(DeviceLinkHostState())
+            runCurrent()
+            assertTrue(state.connected)
+            assertFalse(state.keepConnected)
+            assertEquals(2, peer.connectCount)
         }
     }
 
@@ -1470,7 +1580,7 @@ class DeviceLinkSessionEngineTest {
         val preferred = TestPreferredDeviceStore()
         val engine = newEngine(V1DeviceLinkClient(peer), preferred)
         engine.openSession(DeviceLinkHostState())
-        assertNull(preferred.address)
+        assertNull(preferred.device)
         assertFalse(engine.state.value.connected)
         assertEquals(7L, engine.state.value.lastScan?.operationId)
     }
@@ -1730,16 +1840,299 @@ class DeviceLinkSessionEngineTest {
         }
     }
 
+    @Test
+    fun decliningAfterAppDataResetClearsDeviceLocationOnlyOnceAfterConfirmation() = runTest(dispatcher) {
+        val weather = TestWeather().apply { permissionGranted = false }
+        val peer = FakeV1Transport { readyResponse(it) }
+        val engine = newEngine(V1DeviceLinkClient(peer), weather = weather)
+        engine.openSession(DeviceLinkHostState())
+        val address = peer.requireConnection().address
+        assertEquals(WeatherSharing.ASK, engine.state.value.weatherSharing)
+        assertEquals(listOf(1, 8, 2), peer.opcodes())
+        engine.setWeatherSharing(address, false)
+        assertEquals(WeatherSharing.CLEAR_PENDING, weather.sharing(address))
+        runCurrent()
+        assertEquals(WeatherSharing.OFF, weather.sharing(address))
+        engine.setWeatherSharing(address, false)
+        engine.disconnect()
+        runCurrent()
+        engine.connectSelected()
+        runCurrent()
+        assertEquals(listOf(1, 8, 2, 11, 1, 8, 2), peer.opcodes())
+    }
+
+    @Test
+    fun declinedClearRetriesAfterStorageErrorAndSessionRecreation() = runTest(dispatcher) {
+        val weather = TestWeather()
+        val peer = FakeV1Transport { request ->
+            if (request[0].toInt() == V1Contract.CLEAR_WEATHER_LOCATION) {
+                v1EchoResponse(request, v1Hex("8b0106"))
+            } else readyResponse(request)
+        }
+        val engine = newEngine(V1DeviceLinkClient(peer), weather = weather)
+        engine.openSession(DeviceLinkHostState())
+        val address = peer.requireConnection().address
+        engine.setWeatherSharing(address, false)
+        runCurrent()
+        assertEquals(WeatherUpdate.FAILED, engine.state.value.weatherUpdate)
+        assertEquals(WeatherSharing.CLEAR_PENDING, weather.sharing(address))
+        engine.disconnect()
+        runCurrent()
+        val nextPeer = FakeV1Transport { readyResponse(it) }
+        val nextEngine = newEngine(V1DeviceLinkClient(nextPeer), weather = weather)
+        nextEngine.openSession(DeviceLinkHostState())
+        assertEquals(listOf(1, 8, 2, 11), nextPeer.opcodes())
+        assertEquals(WeatherSharing.OFF, weather.sharing(address))
+    }
+
+    @Test
+    fun locationIsOptInAndSentOncePerSynchronizedConnection() = runTest(dispatcher) {
+        val peer = FakeV1Transport { readyResponse(it) }
+        val engine = newEngine(V1DeviceLinkClient(peer))
+        engine.openSession(DeviceLinkHostState())
+        val address = peer.requireConnection().address
+        assertEquals(WeatherSharing.ASK, engine.state.value.weatherSharing)
+        assertEquals(listOf(1, 8, 2), peer.opcodes())
+        engine.setWeatherSharing(address, true)
+        runCurrent()
+        assertEquals(WeatherUpdate.SYNCED, engine.state.value.weatherUpdate)
+        assertTrue(peer.requests.last().contentEquals(v1Hex("0a04330c8dd0")))
+        engine.setKeepConnected(true)
+        engine.onAppBackgrounded()
+        engine.onAppForegrounded(DeviceLinkHostState())
+        runCurrent()
+        assertEquals(listOf(1, 8, 2, 10), peer.opcodes())
+        engine.disconnect()
+        runCurrent()
+        engine.connectSelected()
+        runCurrent()
+        assertEquals(listOf(1, 8, 2, 10, 1, 8, 2, 10), peer.opcodes())
+    }
+
+    @Test
+    fun weatherLookupAllowsStatusQueriesAndIsCancelledOnBackgroundOrSwitch() = runTest(dispatcher) {
+        val peer = FakeV1Transport { readyResponse(it) }
+        val weather = TestWeather()
+        val engine = newEngine(V1DeviceLinkClient(peer), weather = weather)
+        engine.openSession(DeviceLinkHostState())
+        val address = peer.requireConnection().address
+        var cancelled = 0
+        weather.lookup = { try { kotlinx.coroutines.awaitCancellation() } finally { cancelled++ } }
+        engine.setWeatherSharing(address, true)
+        engine.refresh()
+        runCurrent()
+        assertEquals(listOf(1, 8, 2, 2), peer.opcodes())
+        engine.setKeepConnected(true)
+        engine.onAppBackgrounded()
+        runCurrent()
+        assertEquals(1, cancelled)
+        engine.onAppForegrounded(DeviceLinkHostState())
+        runCurrent()
+        peer.candidates = listOf(peer.candidates.single().copy(address = "11:22:33:44:55:66"))
+        engine.startDeviceScan()
+        runCurrent()
+        engine.connect(peer.candidates.single().address)
+        runCurrent()
+        engine.setWeatherSharing(address, true)
+        runCurrent()
+        assertEquals(2, cancelled)
+        assertEquals(WeatherSharing.ASK, engine.state.value.weatherSharing)
+        assertFalse(V1Contract.SET_WEATHER_LOCATION in peer.opcodes())
+    }
+
+    @Test
+    fun temporaryLocationFailureKeepsCoordinatesAndRevocationClearsThem() = runTest(dispatcher) {
+        val peer = FakeV1Transport { readyResponse(it) }
+        val weather = TestWeather().apply { lookup = { null } }
+        val engine = newEngine(V1DeviceLinkClient(peer), weather = weather)
+        engine.openSession(DeviceLinkHostState())
+        val address = peer.requireConnection().address
+        engine.setWeatherSharing(address, true)
+        runCurrent()
+        assertEquals(WeatherUpdate.NO_FIX, engine.state.value.weatherUpdate)
+        assertEquals(listOf(1, 8, 2), peer.opcodes())
+        weather.permissionGranted = false
+        engine.onAppForegrounded(DeviceLinkHostState())
+        runCurrent()
+        assertEquals(listOf(1, 8, 2, 11), peer.opcodes())
+        assertEquals(WeatherSharing.OFF, weather.sharing(address))
+        assertTrue(engine.state.value.connected)
+    }
+
+    @Test
+    fun offlineClearSurvivesStorageFailureAndRetriesOnReconnection() = runTest(dispatcher) {
+        var fail = true
+        val weather = TestWeather()
+        val peer = FakeV1Transport { request ->
+            if (request[0].toInt() == V1Contract.CLEAR_WEATHER_LOCATION && fail) {
+                v1EchoResponse(request, v1Hex("8b0106"))
+            } else readyResponse(request)
+        }
+        val engine = newEngine(V1DeviceLinkClient(peer), weather = weather)
+        engine.openSession(DeviceLinkHostState())
+        val address = peer.requireConnection().address
+        engine.setWeatherSharing(address, true)
+        runCurrent()
+        engine.disconnect()
+        runCurrent()
+        engine.setWeatherSharing(address, false)
+        assertEquals(WeatherSharing.CLEAR_PENDING, weather.sharing(address))
+        assertFalse(11 in peer.opcodes())
+        engine.connectSelected()
+        runCurrent()
+        assertEquals(WeatherUpdate.FAILED, engine.state.value.weatherUpdate)
+        assertTrue(engine.state.value.connected)
+        assertNull(engine.state.value.error)
+        assertEquals(WeatherSharing.CLEAR_PENDING, weather.sharing(address))
+        fail = false
+        engine.disconnect()
+        runCurrent()
+        engine.connectSelected()
+        runCurrent()
+        assertEquals(listOf(1, 8, 2, 10, 1, 8, 2, 11, 1, 8, 2, 11), peer.opcodes())
+        assertEquals(WeatherSharing.OFF, weather.sharing(address))
+    }
+
+    @Test
+    fun brokenWeatherWriteDoesNotStartAReconnectLoop() = runTest(dispatcher) {
+        val peer = FakeV1Transport { request ->
+            if (request[0].toInt() == V1Contract.SET_WEATHER_LOCATION) throw V1BleException("write failed")
+            readyResponse(request)
+        }
+        val engine = newEngine(V1DeviceLinkClient(peer))
+        engine.openSession(DeviceLinkHostState())
+        engine.setWeatherSharing(peer.requireConnection().address, true)
+        advanceTimeBy(5_000)
+        assertTrue(engine.state.value.connected)
+        assertTrue(engine.state.value.canStartWifi)
+        assertEquals(WeatherUpdate.FAILED, engine.state.value.weatherUpdate)
+        assertEquals(listOf(1, 8, 2, 10, 1, 8, 2), peer.opcodes())
+        assertEquals(WeatherSharing.ON, engine.state.value.weatherSharing)
+    }
+
+    @Test
+    fun disconnectEventBeforeWeatherFailureRestoresWifiAndKeepsClearPending() = runTest(dispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        var fail = true
+        val peer = FakeV1Transport { request ->
+            if (request[0].toInt() == V1Contract.CLEAR_WEATHER_LOCATION && fail) {
+                gate.await()
+                throw V1BleException("interrupted")
+            }
+            readyResponse(request)
+        }
+        val weather = TestWeather()
+        val engine = newEngine(V1DeviceLinkClient(peer), weather = weather)
+        engine.openSession(DeviceLinkHostState())
+        val link = peer.requireConnection()
+        engine.setWeatherSharing(link.address, true)
+        runCurrent()
+        engine.setWeatherSharing(link.address, false)
+        runCurrent()
+        peer.emit(V1TransportEvent.Disconnected(link, V1DisconnectReason.TRANSPORT_FAILURE))
+        runCurrent()
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(engine.state.value.canStartWifi)
+        assertEquals(WeatherUpdate.FAILED, engine.state.value.weatherUpdate)
+        assertEquals(WeatherSharing.CLEAR_PENDING, weather.sharing(link.address))
+        assertEquals(listOf(1, 8, 2, 10, 11, 1, 8, 2), peer.opcodes())
+        fail = false
+        engine.retryWeather()
+        runCurrent()
+        assertEquals(WeatherSharing.OFF, weather.sharing(link.address))
+        assertEquals(11, peer.opcodes().last())
+    }
+
+    @Test
+    fun disablingSharingWhileSavingClearsOnlyAfterWriteResponse() = runTest(dispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        val peer = FakeV1Transport { request ->
+            if (request[0].toInt() == V1Contract.SET_WEATHER_LOCATION) gate.await()
+            readyResponse(request)
+        }
+        val engine = newEngine(V1DeviceLinkClient(peer))
+        engine.openSession(DeviceLinkHostState())
+        val address = peer.requireConnection().address
+        engine.setWeatherSharing(address, true)
+        runCurrent()
+        engine.setWeatherSharing(address, false)
+        runCurrent()
+        assertEquals(10, peer.opcodes().last())
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(listOf(1, 8, 2, 10, 11), peer.opcodes())
+        assertEquals(WeatherSharing.OFF, engine.state.value.weatherSharing)
+        assertTrue(engine.state.value.connected)
+    }
+
+    @Test
+    fun freshBondRequiresConsentAndDoesNotInheritSharing() = runTest(dispatcher) {
+        val weather = TestWeather()
+        val peer = FakeV1Transport { readyResponse(it) }
+        val address = peer.candidates.single().address
+        weather.save(address, WeatherSharing.ON)
+        peer.connectGate = CompletableDeferred()
+        val engine = newEngine(V1DeviceLinkClient(peer), weather = weather)
+        engine.openSession(DeviceLinkHostState())
+        peer.emit(V1TransportEvent.PairingRequired(peer.requireConnection()))
+        runCurrent()
+        peer.connectGate?.complete(Unit)
+        runCurrent()
+        assertTrue(engine.state.value.connected)
+        assertEquals(WeatherSharing.ASK, engine.state.value.weatherSharing)
+        assertEquals(listOf(1, 8, 2), peer.opcodes())
+    }
+
+    @Test
+    fun queuedLocationCannotOutlivePermissionOrInterfereWithActiveOperation() = runTest(dispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        val weather = TestWeather().apply {
+            lookup = { gate.await(); WeatherCoordinates.fromDegrees(0.0, 0.0) }
+        }
+        val peer = FakeV1Transport { request ->
+            if (request[0].toInt() == V1Contract.GET_OPERATION) {
+                v1EchoResponse(request, v1Hex("8808000700000003010000"))
+            } else readyResponse(request)
+        }
+        val engine = newEngine(V1DeviceLinkClient(peer), weather = weather)
+        engine.openSession(DeviceLinkHostState())
+        engine.setWeatherSharing(peer.requireConnection().address, true)
+        runCurrent()
+        weather.permissionGranted = false
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(listOf(1, 8, 2, 11), peer.opcodes())
+        assertEquals(7L, engine.state.value.pendingOperationId)
+        assertEquals(WeatherSharing.OFF, engine.state.value.weatherSharing)
+    }
+
+    private fun FakeV1Transport.opcodes() = requests.map { it[0].toInt() }
+
     private fun readyResponse(request: ByteArray): ByteArray = when (request[0].toInt() and 0xff) {
-        V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010002030401f201"))
+        V1Contract.GET_INFO -> v1EchoResponse(request, v1Hex("810100010102030401f201"))
         V1Contract.GET_OPERATION -> v1EchoResponse(request, v1Hex("880b04"))
         V1Contract.GET_STATUS -> v1EchoResponse(request, v1Hex("820200020000"))
         V1Contract.ACK_OPERATION -> v1EchoResponse(request, v1Hex("890900"))
+        V1Contract.SET_WEATHER_LOCATION -> v1EchoResponse(request, v1Hex("8a0100"))
+        V1Contract.CLEAR_WEATHER_LOCATION -> v1EchoResponse(request, v1Hex("8b0100"))
         else -> error("unexpected opcode ${request[0].toInt() and 0xff}")
     }
 
+    private class TestWeather : WeatherLocationAccess {
+        val choices = mutableMapOf<String, WeatherSharing>()
+        override var permissionGranted = true
+        var lookup: suspend () -> WeatherCoordinates? = { WeatherCoordinates.fromDegrees(31.23, -121.47) }
+        override fun sharing(address: String) = choices[address] ?: WeatherSharing.ASK
+        override fun save(address: String, sharing: WeatherSharing) { choices[address] = sharing }
+        override fun revokeAll() {
+            choices.replaceAll { _, choice -> if (choice == WeatherSharing.ON) WeatherSharing.CLEAR_PENDING else choice }
+        }
+        override suspend fun current() = lookup()
+    }
+
     private class TestPreferredDeviceStore(
-        override var address: String? = null,
+        override var device: PreferredDevice? = null,
     ) : PreferredDeviceStore
 
     private fun FakeV1Transport.requireConnection(): V1ConnectionIdentity =

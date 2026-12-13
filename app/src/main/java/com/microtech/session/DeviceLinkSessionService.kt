@@ -21,7 +21,6 @@ import androidx.core.content.ContextCompat
 import com.microtech.DeviceLinkApplication
 import com.microtech.MainActivity
 import com.microtech.link.v1.WifiSecurity
-import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -42,7 +41,8 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
     private var uiForeground = false
     private var foregroundRequested = false
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var foregroundStarted = false
+    private var notificationText: String? = null
+    private val foregroundStarted get() = notificationText != null
     private var configurationRetentionJob: Job? = null
     private val bluetoothStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -70,7 +70,9 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
 
     private fun createEngine() {
         val app = application as DeviceLinkApplication
-        engine = DeviceLinkSessionEngine(app.deviceLinkClientFactory.create(), app.preferredDeviceStore)
+        engine = DeviceLinkSessionEngine(
+            app.deviceLinkClientFactory.create(), app.preferredDeviceStore, AndroidWeatherLocation(app),
+        )
         val host = readHostState()
         if (uiForeground) engine.onAppForegrounded(host) else engine.onHostStateChanged(host)
         observation = serviceScope.launch {
@@ -89,12 +91,12 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
     }
 
     private fun reconcileNotification(snapshot: DeviceLinkSessionState) {
-        val pairing = snapshot.pairing.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
+        val pairing = snapshot.pairing.retainService
         when {
             !snapshot.keepConnected && !pairing -> {
                 if (!foregroundStarted) return
                 stopForeground(STOP_FOREGROUND_REMOVE)
-                foregroundStarted = false
+                notificationText = null
                 if (configurationRetentionJob == null) stopSelf()
             }
             foregroundStarted -> updatePersistentNotification(snapshot)
@@ -146,8 +148,9 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
                 NotificationManager.IMPORTANCE_LOW,
             ),
         )
-        startForeground(NOTIFICATION_ID, buildNotification(engine.state.value))
-        foregroundStarted = true
+        val text = notificationContent(engine.state.value)
+        startForeground(NOTIFICATION_ID, buildNotification(text))
+        notificationText = text
     }
 
     private fun retainForConfigurationChange() {
@@ -168,16 +171,18 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
     }
 
     private fun updatePersistentNotification(state: DeviceLinkSessionState) {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, buildNotification(state))
+        val text = notificationContent(state)
+        if (text == notificationText) return
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(text))
+        notificationText = text
     }
 
-    private fun buildNotification(state: DeviceLinkSessionState): Notification {
-        val address = state.selectedDeviceAddress
-        val suffix = address?.takeLast(5)?.replace(":", "")
-        val deviceName = address?.let {
-            state.knownDevices[it.uppercase(Locale.US)]?.candidate?.name
-        }
+    private fun notificationContent(state: DeviceLinkSessionState): String {
+        val suffix = state.selectedDeviceAddress?.takeLast(5)?.replace(":", "")
+        return listOfNotNull(deviceLinkNotificationPhaseText(state), state.selectedDeviceName, suffix).joinToString(" · ")
+    }
+
+    private fun buildNotification(text: String): Notification {
         val contentIntent = PendingIntent.getActivity(
             this,
             0,
@@ -187,10 +192,7 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(com.microtech.R.drawable.ic_launcher_foreground)
             .setContentTitle("MicroTech · 设备连接")
-            .setContentText(
-                listOfNotNull(deviceLinkNotificationPhaseText(state), deviceName, suffix)
-                    .joinToString(" · "),
-            )
+            .setContentText(text)
             .setContentIntent(contentIntent)
             .setOngoing(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -240,6 +242,8 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
     override fun connectSelected() = engine.connectSelected()
     override fun disconnect() = engine.disconnect()
     override fun setKeepConnected(enabled: Boolean) = engine.setKeepConnected(enabled)
+    override fun retryWeather() = engine.retryWeather()
+    override fun setWeatherSharing(address: String, enabled: Boolean) = engine.setWeatherSharing(address, enabled)
     override fun beginBondReplacement() = engine.beginBondReplacement()
     override fun refresh() = engine.refresh()
     override fun startWifiScan() = engine.startWifiScan()

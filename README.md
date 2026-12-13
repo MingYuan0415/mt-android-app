@@ -4,7 +4,9 @@
 
 Choose a nearby MicroTech device, pair through Android and configure its Wi-Fi connection with Device Link v1. Android handles Numeric Comparison and the device requires local confirmation. See [Session](app/src/main/java/com/microtech/session/README.md) for connection lifetime and background behavior.
 
-Tap **添加设备** to request nearby-device access. Choose the device and confirm the same digits on both screens. Select Wi-Fi and submit once. Keep the app in the foreground until the result appears. To switch later, open the device Wi-Fi row on the home screen.
+Tap **添加设备** to request nearby-device access. Choose the device and confirm the same digits on both screens. Select Wi-Fi and submit once. Keep the app in the foreground until the result appears. The app remembers the last synchronized device and reconnects on foreground entry when Bluetooth is ready. To switch networks later, open the device Wi-Fi row on the home screen.
+
+Choose **同步手机位置** on first connection to share your approximate location with that device. The app requests one fix per foreground connection over Bluetooth. The device stores the coordinates across restarts and uses them for weather requests. Turn sharing off in Settings to clear the saved location. An offline device receives the clear command on its next connection.
 
 ## Quick start
 

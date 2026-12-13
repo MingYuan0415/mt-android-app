@@ -265,7 +265,7 @@ class DeviceLinkPresentationTest {
         assertEquals("MicroTech 设备", deviceDisplayName(candidate.copy(name = " ")))
         assertEquals("Kitchen", deviceDisplayName(candidate))
         assertEquals("AA:BB:CC:DD:EE:FF", deviceKey(candidate.address))
-        assertEquals("…:DD:EE:FF", shortAddress(candidate.address))
+        assertEquals("Bedroom", selectedDeviceLabel(DeviceLinkSessionState(selectedDeviceName = "Bedroom")))
     }
 
     @Test

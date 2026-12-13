@@ -393,7 +393,7 @@ class DeviceLinkV1Test {
                 return@FakeV1Transport response(request, V1Status.NOT_FOUND)
             }
             response(request, V1Status.OK, when (request[0].toInt() and 0xff) {
-                V1Contract.GET_INFO -> hex("010002030401f201")
+                V1Contract.GET_INFO -> hex("010102030401f201")
                 else -> ByteArray(0)
             })
         }
@@ -477,10 +477,31 @@ class DeviceLinkV1Test {
     }
 
     @Test
+    fun weatherMessagesUseSignedLittleEndianCoordinatesAndEmptyReplies() {
+        val cases = golden()
+        assertArrayEquals(hex(cases.getValue("set-weather-location-request").hex),
+            V1Codec.encodeSetWeatherLocationRequest(20, 3123, -12147))
+        assertArrayEquals(hex(cases.getValue("clear-weather-location-request").hex),
+            V1Codec.encodeClearWeatherLocationRequest(21))
+        for ((action, opcode) in listOf("set" to 10, "clear" to 11)) {
+            assertEquals(V1Status.OK, decode(cases, "$action-weather-location-response", opcode).status)
+            assertEquals(V1Status.STORAGE, decode(cases, "$action-weather-location-storage", opcode).status)
+            for (suffix in listOf("0000", "01", "02", "0500")) {
+                assertThrows(V1CodecException::class.java) {
+                    V1Codec.decodeResponse(hex("8${opcode.toString(16)}01$suffix"))
+                }
+            }
+        }
+        assertArrayEquals(hex("0a0100000000"), V1Codec.encodeSetWeatherLocationRequest(1, 0, 0))
+        assertArrayEquals(hex("0a01d8dc5046"), V1Codec.encodeSetWeatherLocationRequest(1, -9000, 18000))
+        assertArrayEquals(hex("0a012823b0b9"), V1Codec.encodeSetWeatherLocationRequest(1, 9000, -18000))
+    }
+
+    @Test
     fun responsesDecodeFromPinnedGoldenBytes() {
         val cases = golden()
         val info = V1Codec.decodeInfo(decode(cases, "get-info-response", expectedOpcode = 1))
-        assertEquals(V1Info(1, 0, 2, 3, 4, true, 498), info)
+        assertEquals(V1Info(1, 1, 2, 3, 4, true, 498), info)
 
         val status = V1Codec.decodeWifiStatus(decode(cases, "get-status-response", expectedOpcode = 2))
         assertEquals(WifiState.CONNECTED, status.state)
@@ -535,7 +556,7 @@ class DeviceLinkV1Test {
         val unknown = decode(cases, "unknown-opcode-error")
         assertTrue(unknown.applicationError)
         assertEquals(V1Status.UNSUPPORTED, unknown.status)
-        assertEquals(0x0a, unknown.offendingOpcode)
+        assertEquals(0x0c, unknown.offendingOpcode)
     }
 
     @Test
@@ -654,7 +675,7 @@ class DeviceLinkV1Test {
     @Test
     fun unknownOpcodeEnvelopeSurfacesAsUnsupported() = runTest {
         val peer = FakeV1Transport { request ->
-            byteArrayOf(0x80.toByte(), request[1], V1Status.UNSUPPORTED.wireValue.toByte(), 0x0a)
+            byteArrayOf(0x80.toByte(), request[1], V1Status.UNSUPPORTED.wireValue.toByte(), 0x0c)
         }
         val client = V1DeviceLinkClient(peer)
         client.connect(peer.candidates.single().address)
@@ -727,7 +748,7 @@ class DeviceLinkV1Test {
     fun syncAfterConnectKeepsTerminalRecordUntilCallerAcks() = runTest {
         val peer = FakeV1Transport { request ->
             when (request[0].toInt() and 0xff) {
-                V1Contract.GET_INFO -> echoResponse(request, hex("810100010002030401f201"))
+                V1Contract.GET_INFO -> echoResponse(request, hex("810100010102030401f201"))
                 V1Contract.GET_OPERATION -> echoResponse(request, hex("880a00070000000302000104486f6d6502d6"))
                 V1Contract.GET_STATUS -> echoResponse(request, hex("820200050004486f6d65"))
                 V1Contract.ACK_OPERATION -> echoResponse(request, hex("890900"))
@@ -738,7 +759,7 @@ class DeviceLinkV1Test {
         client.connect(peer.candidates.single().address)
 
         val snapshot = (client.syncAfterConnect() as V1SyncResult.Ready).snapshot
-        assertEquals(V1Info(1, 0, 2, 3, 4, true, 498), snapshot.info)
+        assertEquals(V1Info(1, 1, 2, 3, 4, true, 498), snapshot.info)
         assertEquals(7L, snapshot.operation?.operationId)
         assertEquals(Operation.SCAN, snapshot.operation?.operation)
         assertEquals("Home", snapshot.operation?.networks?.single()?.ssid?.decodeToString())
@@ -767,7 +788,7 @@ class DeviceLinkV1Test {
     fun syncAfterConnectReturnsActiveRecordWithoutAck() = runTest {
         val peer = FakeV1Transport { request ->
             when (request[0].toInt() and 0xff) {
-                V1Contract.GET_INFO -> echoResponse(request, hex("810100010002030401f201"))
+                V1Contract.GET_INFO -> echoResponse(request, hex("810100010102030401f201"))
                 V1Contract.GET_OPERATION -> echoResponse(request, hex("8808000100000003010000"))
                 V1Contract.GET_STATUS -> echoResponse(request, hex("820200020000"))
                 else -> error("unexpected opcode ${request[0].toInt()}")
@@ -790,7 +811,7 @@ class DeviceLinkV1Test {
     fun syncWithSmallMtuStopsAfterGetInfo() = runTest {
         val peer = FakeV1Transport(attMtu = 497) { request ->
             when (request[0].toInt() and 0xff) {
-                V1Contract.GET_INFO -> echoResponse(request, hex("810100010002030401f201"))
+                V1Contract.GET_INFO -> echoResponse(request, hex("810100010102030401f201"))
                 V1Contract.GET_STATUS -> response(request, V1Status.OK, getStatusPayload())
                 else -> error("unexpected opcode ${request[0].toInt() and 0xff}")
             }
@@ -821,7 +842,7 @@ class DeviceLinkV1Test {
                         blockFirstInfo = false
                         kotlinx.coroutines.awaitCancellation()
                     }
-                    echoResponse(request, hex("810100010002030401f201"))
+                    echoResponse(request, hex("810100010102030401f201"))
                 }
                 else -> error("unexpected opcode ${request[0].toInt() and 0xff}")
             }
@@ -969,7 +990,7 @@ class DeviceLinkV1Test {
 
     @Test
     fun getInfoRequiredMtuMustBe498() {
-        val packet = V1Codec.decodeResponse(hex("8101000100020304011700"), expectedOpcode = 1, expectedRequestId = 1)
+        val packet = V1Codec.decodeResponse(hex("8101000101020304011700"), expectedOpcode = 1, expectedRequestId = 1)
         val error = assertThrows(V1CodecException::class.java) {
             V1Codec.decodeInfo(packet)
         }
@@ -979,7 +1000,7 @@ class DeviceLinkV1Test {
     @Test
     fun getInfoRejectsUnsupportedProtocolMinor() {
         val packet = V1Codec.decodeResponse(
-            hex("810100010102030401f201"),
+            hex("810100017f02030401f201"),
             expectedOpcode = V1Contract.GET_INFO,
             expectedRequestId = 1,
         )
@@ -989,7 +1010,7 @@ class DeviceLinkV1Test {
         }
 
         assertEquals(V1CodecErrorKind.MESSAGE, error.kind)
-        assertTrue(error.message?.contains("1.1") == true)
+        assertTrue(error.message?.contains("1.127") == true)
     }
 
     @Test
@@ -1049,6 +1070,10 @@ class DeviceLinkV1Test {
 
     private fun exerciseInvalidRequest(id: String, raw: ByteArray) {
         when (id) {
+            "weather-invalid-latitude", "weather-invalid-longitude" -> {
+                val fields = java.nio.ByteBuffer.wrap(raw).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                V1Codec.encodeSetWeatherLocationRequest(20, fields.getShort(2).toInt(), fields.getShort(4).toInt())
+            }
             "request-id-zero" -> V1Codec.encodeRequest(V1Contract.GET_INFO, 0)
             "credentials-empty-ssid" -> V1Codec.encodeSetCredentialsRequest(
                 4,
@@ -1168,7 +1193,9 @@ internal class FakeV1Transport(
 
     override suspend fun discoverDevices(): List<V1DeviceCandidate> = candidates
 
-    override suspend fun connect(address: String): V1ConnectionIdentity {
+    var bonded = true
+    override suspend fun connect(address: String, requireBond: Boolean): V1ConnectionIdentity {
+        if (requireBond && !bonded) throw MissingBondException()
         connectCount += 1
         connectedAddresses += address
         if (connectFailuresRemaining > 0) {

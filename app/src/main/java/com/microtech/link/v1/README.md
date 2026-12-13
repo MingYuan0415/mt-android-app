@@ -12,6 +12,8 @@ This package owns Kotlin wire types, codec and command transactions. [BLE](../bl
 
 Call connect(address) before issuing commands and again after a link is retired. Commands never discover or connect to a device implicitly. The client serializes exchanges with a mutex and correlates opcode and request ID. A negotiated MTU below the required size allows only GET_INFO. Reconnect synchronization returns a snapshot or a limited-MTU result. The caller stores outcomes and decides when to acknowledge. Closing the client closes its transport.
 
+Weather commands are independent of the Wi-Fi operation slot. SET encodes signed latitude then longitude in hundredths of a degree. An empty OK response to SET or CLEAR confirms persistence on the device.
+
 ## Test boundary
 
 DeviceLinkV1Test consumes the shared golden vectors and exercises request ordering, malformed values and recovery. See [verification](../../../../../../../../doc/verification.md) for on-air limits.

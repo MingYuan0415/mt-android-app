@@ -1,5 +1,6 @@
 package com.microtech.session
 
+import com.microtech.link.v1.Operation
 import com.microtech.link.v1.OperationCompleteResult
 import com.microtech.link.v1.OperationPhase
 import com.microtech.link.v1.ScanCompleteResult
@@ -7,6 +8,7 @@ import com.microtech.link.v1.V1DeviceCandidate
 import com.microtech.link.v1.V1Info
 import com.microtech.link.v1.V1OperationRecord
 import com.microtech.link.v1.V1ScanNetwork
+import com.microtech.link.v1.V1Status
 import com.microtech.link.v1.V1WifiStatus
 import com.microtech.link.v1.WifiFailure
 import com.microtech.link.v1.WifiSecurity
@@ -38,6 +40,7 @@ data class KnownDeviceMetadata(
 
 data class DeviceLinkSessionState(
     val sessionUnavailable: Boolean = false,
+    val wifiProblem: WifiProblem? = null,
     val provisioning: WifiProvision? = null,
     val recoveryRequired: Boolean = false,
     val hostReady: Boolean = false,
@@ -47,9 +50,12 @@ data class DeviceLinkSessionState(
     val scanPhase: DeviceScanPhase = DeviceScanPhase.IDLE,
     val connectionPhase: DeviceConnectionPhase = DeviceConnectionPhase.IDLE,
     val keepConnected: Boolean = false,
+    val weatherSharing: WeatherSharing = WeatherSharing.OFF,
+    val weatherUpdate: WeatherUpdate = WeatherUpdate.IDLE,
     val devices: List<V1DeviceCandidate> = emptyList(),
     val knownDevices: Map<String, KnownDeviceMetadata> = emptyMap(),
     val selectedDeviceAddress: String? = null,
+    val selectedDeviceName: String? = null,
     val info: V1Info? = null,
     val wifi: V1WifiStatus? = null,
     val operation: V1OperationRecord? = null,
@@ -75,6 +81,12 @@ data class DeviceLinkSessionState(
         operation != null || pendingOperationId != null -> DeviceOperationPhase.ACTIVE
         else -> DeviceOperationPhase.IDLE
     }
+}
+
+sealed interface WifiProblem {
+    data class Rejected(val operation: Operation?, val status: V1Status) : WifiProblem
+    data class Failed(val operation: Operation, val failure: WifiFailure) : WifiProblem
+    data object Interrupted : WifiProblem
 }
 
 enum class WifiScanPhase {

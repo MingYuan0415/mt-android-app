@@ -42,6 +42,8 @@ import com.microtech.session.DeviceLinkHostState
 import com.microtech.session.DeviceLinkSessionState
 import com.microtech.session.V1PairingPhase
 import com.microtech.session.V1PairingState
+import com.microtech.session.WeatherSharing
+import com.microtech.session.WeatherUpdate
 import com.microtech.session.WifiNetworkSelectionState
 import com.microtech.session.WifiScanPhase
 import com.microtech.ui.theme.MicroTechTheme
@@ -72,6 +74,8 @@ class DeviceLinkHomeScreenTest {
         var onStartDeviceScan: () -> Unit = {}
         var onRefresh: () -> Unit = {}
         var onStartScan: () -> Unit = {}
+        var onRetryWeather: () -> Unit = {}
+        var onWeatherSharing: (String, Boolean) -> Unit = { _, _ -> }
         var onKeepConnected: (Boolean) -> Unit = {}
         var onDisconnectSession: () -> Unit = {}
         var onConnectWifi: () -> Unit = {}
@@ -105,6 +109,8 @@ class DeviceLinkHomeScreenTest {
                     onRefresh = callbacks.onRefresh,
                     onStartScan = callbacks.onStartScan,
                     onKeepConnected = callbacks.onKeepConnected,
+                    onRetryWeather = callbacks.onRetryWeather,
+                    onWeatherSharing = callbacks.onWeatherSharing,
                     onDisconnectSession = callbacks.onDisconnectSession,
                     onConnectWifi = callbacks.onConnectWifi,
                     onDisconnectWifi = callbacks.onDisconnectWifi,
@@ -320,6 +326,22 @@ class DeviceLinkHomeScreenTest {
     }
 
     @Test
+    fun settingsRetriesLocationAndPendingRemoval() {
+        var attempts = 0
+        val state = androidx.compose.runtime.mutableStateOf(connectedState().copy(
+            weatherSharing = WeatherSharing.ON, weatherUpdate = WeatherUpdate.NO_FIX))
+        render(state.value, callbacks = TestCallbacks().apply { onRetryWeather = { attempts++ } }) { state.value }
+        composeRule.onNodeWithTag("nav-settings").performClick()
+        click("weather-retry")
+        composeRule.runOnIdle { state.value = state.value.copy(weatherUpdate = WeatherUpdate.SYNCING) }
+        composeRule.onNodeWithTag("weather-retry").assertDoesNotExist()
+        composeRule.runOnIdle { state.value = state.value.copy(weatherSharing = WeatherSharing.CLEAR_PENDING,
+            weatherUpdate = WeatherUpdate.FAILED) }
+        click("weather-retry")
+        assertEquals(2, attempts)
+    }
+
+    @Test
     fun addingDeviceStartsOneScanAndConnectsOnlySelectedDevice() {
         val connected = mutableListOf<String>()
         var scans = 0
@@ -329,6 +351,7 @@ class DeviceLinkHomeScreenTest {
         })
         click("add-device")
         composeRule.onNodeWithText("Kitchen").assertExists()
+        composeRule.onNodeWithText(address, substring = true).performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Study").performScrollTo().performClick()
         assertEquals(listOf(otherAddress), connected)
         assertEquals(1, scans)
@@ -421,6 +444,19 @@ class DeviceLinkHomeScreenTest {
     }
 
     @Test
+    fun wifiFailureBannerSeparatesRejectionFromTerminalFailureWithoutRawDiagnostics() {
+        val snapshot = androidx.compose.runtime.mutableStateOf(connectedState().copy(
+            error = "private diagnostic", wifiProblem = com.microtech.session.WifiProblem.Rejected(
+                Operation.SCAN, com.microtech.link.v1.V1Status.INTERNAL)))
+        render(snapshot.value) { snapshot.value }
+        composeRule.onNodeWithText("设备未受理“扫描网络”，设备内部错误").assertIsDisplayed()
+        composeRule.onNodeWithText("private diagnostic").assertDoesNotExist()
+        composeRule.runOnIdle { snapshot.value = snapshot.value.copy(error = null,
+            wifiProblem = com.microtech.session.WifiProblem.Failed(Operation.DISCONNECT, WifiFailure.RADIO)) }
+        composeRule.onNodeWithText("“断开 Wi-Fi”失败，设备无线模块异常").assertIsDisplayed()
+    }
+
+    @Test
     fun errorBannerDismissesThroughCallback() {
         var cleared = false
         render(DeviceLinkSessionState(error = "error"), callbacks = TestCallbacks().apply { onClearError = { cleared = true } })
@@ -445,6 +481,33 @@ class DeviceLinkHomeScreenTest {
         render(DeviceLinkSessionState())
         composeRule.onNodeWithTag("nav-settings").performClick()
         composeRule.onNodeWithTag("keep-connected-switch").assertDoesNotExist()
+    }
+
+    @Test
+    fun weatherConsentCanBeDeclinedEnabledAndRevokedOffline() {
+        val snapshot = androidx.compose.runtime.mutableStateOf(connectedState(saved).copy(weatherSharing = WeatherSharing.ASK))
+        val choices = mutableListOf<Boolean>()
+        render(snapshot.value, callbacks = TestCallbacks().apply {
+            onWeatherSharing = { device, enabled ->
+                assertEquals(address, device)
+                choices.add(enabled)
+                snapshot.value = snapshot.value.copy(weatherSharing = when {
+                    enabled -> WeatherSharing.ON
+                    snapshot.value.connected -> WeatherSharing.OFF
+                    else -> WeatherSharing.CLEAR_PENDING
+                })
+            }
+        }) { snapshot.value }
+        composeRule.onNodeWithTag("weather-decline").performClick()
+        composeRule.onNodeWithTag("nav-settings").performClick()
+        click("weather-switch")
+        composeRule.onNodeWithTag("weather-allow").performClick()
+        composeRule.runOnIdle { snapshot.value = snapshot.value.copy(weatherUpdate = WeatherUpdate.SYNCED) }
+        composeRule.onNodeWithText("位置已保存在设备上", substring = true).assertExists()
+        composeRule.runOnIdle { snapshot.value = snapshot.value.copy(connected = false) }
+        click("weather-switch")
+        composeRule.onNodeWithText("下次连接时清除位置", substring = true).assertExists()
+        assertEquals(listOf(false, true, false), choices)
     }
 
     @Test

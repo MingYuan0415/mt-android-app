@@ -24,6 +24,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.microtech.link.v1.V1AttException
+import com.microtech.link.v1.MissingBondException
 import com.microtech.link.v1.V1BleException
 import com.microtech.link.v1.V1Codec
 import com.microtech.link.v1.V1ConnectionIdentity
@@ -297,12 +298,12 @@ class V1BleTransport(
         scanForDevices()
     }
 
-    override suspend fun connect(address: String): V1ConnectionIdentity {
+    override suspend fun connect(address: String, requireBond: Boolean): V1ConnectionIdentity {
         stopScan()
-        return operationMutex.withLock { connectLocked(address) }
+        return operationMutex.withLock { connectLocked(address, requireBond) }
     }
 
-    private suspend fun connectLocked(address: String): V1ConnectionIdentity {
+    private suspend fun connectLocked(address: String, requireBond: Boolean): V1ConnectionIdentity {
         check(!closed.get()) { "v1 BLE 传输层已关闭" }
         val reusable = synchronized(gattLock) {
             currentIdentity?.takeIf {
@@ -325,6 +326,7 @@ class V1BleTransport(
         val pairingStarted = CompletableDeferred<Unit>()
         val bonded = CompletableDeferred<Unit>()
         val initiallyBonded = isDeviceBonded(device)
+        if (requireBond && !initiallyBonded) throw MissingBondException()
         val identity: V1ConnectionIdentity
         synchronized(gattLock) {
             ready = connected
@@ -438,7 +440,7 @@ class V1BleTransport(
                     }
                 val message = when (reason) {
                     V1PairingFailureReason.STALE_BOND ->
-                        "设备或系统仍保留旧绑定，请先在设备端解除绑定并清除手机旧 Bond"
+                        "设备与手机的配对记录不一致。"
                     V1PairingFailureReason.TIMEOUT -> "系统配对确认超时"
                     V1PairingFailureReason.SYSTEM_REJECTED -> "系统配对未完成或被拒绝"
                     V1PairingFailureReason.BOND_START_FAILED -> "无法启动 Android 系统绑定"
@@ -572,7 +574,7 @@ class V1BleTransport(
                             emitPairingFailedOnce(
                                 identity,
                                 V1PairingFailureReason.STALE_BOND,
-                                "设备或系统仍保留旧绑定，请先在设备端解除绑定并清除手机旧 Bond",
+                                "设备与手机的配对记录不一致。",
                             )
                         }
                         closeGatt(
@@ -1028,7 +1030,7 @@ class V1BleTransport(
                 val likelyPairing = runCatching { !isDeviceBonded(gatt.device) }.getOrDefault(false)
                 val pairingIdentity = synchronized(gattLock) {
                     currentIdentity?.takeIf {
-                        pairingStartedWaiter?.isCompleted == true || (cccdStarted && likelyPairing)
+                        pairingActive || (cccdStarted && likelyPairing)
                     }
                 }
                 if (pairingIdentity != null) {

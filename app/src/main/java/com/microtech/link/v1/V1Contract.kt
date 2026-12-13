@@ -3,7 +3,7 @@ package com.microtech.link.v1
 /** Constants frozen by contracts/device_link/protocol.yaml (device-link/v1). */
 object V1Contract {
     const val PROTOCOL_MAJOR = 1
-    const val PROTOCOL_MINOR = 0
+    const val PROTOCOL_MINOR = 1
 
     const val MIN_ATT_MTU = 23
     const val REQUIRED_ATT_MTU = 498
@@ -44,6 +44,8 @@ object V1Contract {
     const val FORGET = 7
     const val GET_OPERATION = 8
     const val ACK_OPERATION = 9
+    const val SET_WEATHER_LOCATION = 10
+    const val CLEAR_WEATHER_LOCATION = 11
 
     const val WIFI_STATUS = 1
     const val SCAN_COMPLETE = 2

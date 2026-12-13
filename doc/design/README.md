@@ -18,6 +18,6 @@ The [device home](../../app/src/main/java/com/microtech/ui/devicelink/DeviceLink
 | Home | Connecting, phone and device confirmation, stale bond, connected, saved profile, disconnected history, background retention, session failure and retry |
 | Wi-Fi | First automatic scan, manual refresh, interrupted scan, open and personal networks, manual SSID, validation, password clearing and recreation |
 | Provisioning | Save, switch, connect, target verified, fallback, failed save, recovery in place, return home while working, no repeat submission |
-| Settings | Disconnected diagnostics, keep-connected, partial operations, terminal confirmation, bond replacement, clear all networks |
+| Settings | Weather consent, sync, failed fix, offline clear, disconnected diagnostics, keep-connected, partial operations, terminal confirmation, bond replacement, clear all networks |
 
 Use synthetic data on a dedicated emulator. Review 320, 390, 600 and 840 dp windows across both themes and font scales 1.0, 1.4 and 2.0. Record the viewport, state, action, screenshot and remaining gaps. Semantics assertions alone cannot establish clipping, contrast or motion quality.

@@ -33,7 +33,7 @@ internal class TestTransport : V1Transport {
     val identity = V1ConnectionIdentity("00:11:22:33:44:55", 1)
     val commands = LinkedBlockingQueue<Int>()
     override suspend fun discoverDevices() = listOf(V1DeviceCandidate("00:11:22:33:44:55", "Test", -42, false))
-    override suspend fun connect(address: String) = identity
+    override suspend fun connect(address: String, requireBond: Boolean) = identity
     override suspend fun disconnect() = Unit
     override fun close() = closed.countDown()
 
@@ -42,8 +42,8 @@ internal class TestTransport : V1Transport {
         commands.add(opcode)
         val result = when (opcode) {
             V1Contract.SCAN -> byteArrayOf(1, 7, 0, 0, 0)
-            V1Contract.ACK_OPERATION -> byteArrayOf(0)
-            V1Contract.GET_INFO -> byteArrayOf(0, 1, 0, 2, 3, 4, 1, 0xf2.toByte(), 1)
+            V1Contract.ACK_OPERATION, V1Contract.SET_WEATHER_LOCATION, V1Contract.CLEAR_WEATHER_LOCATION -> byteArrayOf(0)
+            V1Contract.GET_INFO -> byteArrayOf(0, 1, 1, 2, 3, 4, 1, 0xf2.toByte(), 1)
             V1Contract.GET_OPERATION -> byteArrayOf(4)
             V1Contract.GET_STATUS -> byteArrayOf(0, 2, 0, 0)
             else -> error("Unexpected command $opcode")

@@ -25,7 +25,7 @@ class V1DeviceLinkClient(
 
     suspend fun discoverDevices(): List<V1DeviceCandidate> = transport.discoverDevices()
 
-    suspend fun connect(address: String): V1ConnectionIdentity = mutex.withLock {
+    suspend fun connect(address: String, requireBond: Boolean = false): V1ConnectionIdentity = mutex.withLock {
         if (connected.get() && !selectedAddress.equals(address, ignoreCase = true)) {
             try {
                 transport.disconnect()
@@ -35,7 +35,7 @@ class V1DeviceLinkClient(
             }
         }
         if (!connected.get()) {
-            activeConnection = transport.connect(address)
+            activeConnection = transport.connect(address, requireBond)
             connected.set(true)
             selectedAddress = address
             nextRequestId = 1
@@ -52,6 +52,16 @@ class V1DeviceLinkClient(
         request(V1Contract.GET_STATUS, V1Status.OK) { sequence ->
             V1Codec.encodeGetStatusRequest(sequence)
         }.let(V1Codec::decodeWifiStatus)
+
+    suspend fun setWeatherLocation(latitudeE2: Int, longitudeE2: Int) {
+        request(V1Contract.SET_WEATHER_LOCATION, V1Status.OK) { sequence ->
+            V1Codec.encodeSetWeatherLocationRequest(sequence, latitudeE2, longitudeE2)
+        }
+    }
+
+    suspend fun clearWeatherLocation() {
+        request(V1Contract.CLEAR_WEATHER_LOCATION, V1Status.OK, V1Codec::encodeClearWeatherLocationRequest)
+    }
 
     suspend fun scan(): Long =
         request(V1Contract.SCAN, V1Status.ACCEPTED) { sequence ->

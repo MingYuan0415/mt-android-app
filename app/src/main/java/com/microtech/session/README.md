@@ -6,16 +6,16 @@
 
 ## Actions and lifetime
 
-Production requires explicit device selection. Scans prioritize the preferred address. Only successful synchronization saves it. The [store](../storage/PreferredDeviceStore.kt) persists no operation history or Wi-Fi credentials. The engine reports failures through state.
+The first connection requires selection. Successful synchronization saves the address and display name. Foreground entry and Bluetooth recovery restore the saved card and try the bonded address directly, up to three times. A missing system bond requires user action. Manual disconnect suppresses automatic attempts until the next foreground session. Scans prioritize the saved address. The [store](../storage/PreferredDeviceStore.kt) persists no operation history or Wi-Fi credentials. The engine reports failures through state.
 
 | Transition | Behavior |
 | --- | --- |
 | Ordinary background | Cancel work and disconnect |
-| System pairing | Defer background disconnect during the [pairing deadline](../link/ble/README.md). Returning to foreground cancels the deferred disconnect |
+| System pairing | Defer background disconnect during the [pairing deadline](../link/ble/README.md). Keep the service through initial synchronization. Returning to foreground cancels the deferred disconnect |
 | Keep connected | Available after synchronization. A foreground service and notification retain the session across unbind. Backgrounding pauses polling and stops reconnection. Background link loss or exhausted foreground retries end retention |
 | Configuration change | Retain the service for up to five seconds for UI rebind. An active foreground service can outlive that window |
 | Bluetooth off or permission loss | Clear keep-connected and tear down the link |
-| Event stream ends | Close the client and offer retry. Replace the engine and its in-memory history while keeping the repository and StateFlow. Wait for explicit selection |
+| Event stream ends | Close the client and offer retry. Replace the engine and its in-memory history while keeping the repository and StateFlow. Restore the saved device when available |
 | Service destruction | Cancel service work and close the engine and client once |
 
 ## Concurrency and recovery
@@ -25,6 +25,12 @@ The engine serializes work. When both mutexes are needed, session work precedes 
 - After ACCEPTED, wait five seconds for an indication before querying. After ACTIVE or a busy ACK, query after one second, then two, then five seconds repeatedly. Delays leave the command channel free for read-only queries. Concurrent queries share one exchange.
 - Stop automatic queries after 420 seconds of foreground recovery or on a query error. Keep the slot occupied and offer a manual query. Elapsed time alone cannot determine the device outcome. A busy submission queries the existing slot without resubmitting.
 - Save a terminal result in memory, refresh status and ACK the matching ID in the foreground. With keep-connected enabled, save a background result and defer confirmation until foreground return. A missing record clears the slot. Interrupted scans preserve older networks.
+
+## Weather location
+
+[Weather location](WeatherLocation.kt) stores the sharing choice and pending clear per device. After consent and synchronization, a foreground connection requests one approximate fix with a 15-second timeout and a maximum fix age of two minutes. Wi-Fi commands remain available during lookup. The engine checks the connection generation, permission and consent before sending. Android stores no coordinates. Backgrounding or switching devices cancels the lookup.
+
+A temporary location failure leaves the device location intact. Resume retries a missing fix. Settings can request a new fix or retry a pending clear. Declining sharing or location permission, disabling sharing or losing permission queues a clear even if Android has no saved choice for the device. Opening the permission prompt leaves the device location intact. Only a successful response completes the clear. An offline or failed clear is retried on reconnection. If a location write breaks the transport, the immediate recovery restores Wi-Fi controls and leaves the interrupted write for a manual retry or the next connection.
 
 ## Wi-Fi provisioning
 

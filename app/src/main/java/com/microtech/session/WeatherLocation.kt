@@ -12,6 +12,9 @@ import androidx.core.content.edit
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -55,30 +58,59 @@ internal class AndroidWeatherLocation(private val context: Context) : WeatherLoc
         }
     }
 
-    override suspend fun current(): WeatherCoordinates? = try {
-        requestFix()
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: RuntimeException) {
-        // Android can remove a provider or revoke permission during a request.
-        null
-    }
-
     @SuppressLint("MissingPermission")
-    private suspend fun requestFix(): WeatherCoordinates? {
+    override suspend fun current(): WeatherCoordinates? = locationOrNull {
         val manager = context.getSystemService(LocationManager::class.java) ?: return null
         if (!permissionGranted || !manager.isLocationEnabled) return null
-        val provider = listOf(
+        val providers = listOf(
             LocationManager.FUSED_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER,
-        ).firstOrNull { manager.isProviderEnabled(it) } ?: return null
-        val fix = withTimeoutOrNull(15_000L) {
-            suspendCancellableCoroutine<Location?> { continuation ->
-                val signal = CancellationSignal()
-                continuation.invokeOnCancellation { signal.cancel() }
-                manager.getCurrentLocation(provider, signal, context.mainExecutor) { continuation.resume(it) }
-            }
-        } ?: return null
-        if (fix.elapsedRealtimeAgeMillis > 120_000L) return null
-        return WeatherCoordinates.fromDegrees(fix.latitude, fix.longitude)
+        ).filter(manager::isProviderEnabled)
+        findWeatherLocation(
+            providers,
+            cached = { manager.getLastKnownLocation(it)?.toWeatherFix() },
+            request = { provider ->
+                suspendCancellableCoroutine<Location?> { continuation ->
+                    val signal = CancellationSignal()
+                    continuation.invokeOnCancellation { signal.cancel() }
+                    manager.getCurrentLocation(provider, signal, context.mainExecutor) { continuation.resume(it) }
+                }?.toWeatherFix()
+            },
+        )
     }
+
+    private fun Location.toWeatherFix() = WeatherFix(latitude, longitude, elapsedRealtimeAgeMillis)
+}
+
+internal class WeatherFix(val latitude: Double, val longitude: Double, val ageMillis: Long) {
+    fun coordinates(): WeatherCoordinates? =
+        if (ageMillis in 0L..120_000L) WeatherCoordinates.fromDegrees(latitude, longitude) else null
+}
+
+internal suspend fun findWeatherLocation(
+    providers: List<String>,
+    cached: (String) -> WeatherFix?,
+    request: suspend (String) -> WeatherFix?,
+): WeatherCoordinates? {
+    val recent = providers.mapNotNull { locationOrNull { cached(it) } }
+        .sortedBy { it.ageMillis }
+        .firstNotNullOfOrNull { it.coordinates() }
+    if (recent != null) return recent
+
+    val active = providers.filterNot { it == LocationManager.GPS_PROVIDER }.ifEmpty { providers }
+    return withTimeoutOrNull(15_000L) {
+        channelFlow {
+            for (provider in active) launch {
+                val fix = locationOrNull { request(provider) }
+                fix?.coordinates()?.let { send(it) }
+            }
+        }.firstOrNull()
+    }
+}
+
+private inline fun <T> locationOrNull(block: () -> T): T? = try {
+    block()
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (_: RuntimeException) {
+    null
 }

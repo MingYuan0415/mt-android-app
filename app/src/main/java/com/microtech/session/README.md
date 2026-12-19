@@ -28,7 +28,9 @@ The engine serializes work. When both mutexes are needed, session work precedes 
 
 ## Weather location
 
-[Weather location](WeatherLocation.kt) stores the sharing choice and pending clear per device. After consent and synchronization, a foreground connection requests one approximate fix with a 15-second timeout and a maximum fix age of two minutes. Wi-Fi commands remain available during lookup. The engine checks the connection generation, permission and consent before sending. Android stores no coordinates. Backgrounding or switching devices cancels the lookup.
+[Weather location](WeatherLocation.kt) stores the sharing choice and pending clear per device. After consent and synchronization, a foreground connection uses the newest valid approximate location from the system cache. If none qualifies, it requests fused and network locations concurrently and takes the first valid result within 15 seconds. It requests GPS only when neither provider is enabled. Both cached and live fixes must be at most two minutes old. The app does not persist coordinates.
+
+Wi-Fi commands remain available during lookup. The engine checks the connection generation, permission and consent before sending. Backgrounding or switching devices cancels the lookup.
 
 A temporary location failure leaves the device location intact. Resume retries a missing fix. Settings can request a new fix or retry a pending clear. Declining sharing or location permission, disabling sharing or losing permission queues a clear even if Android has no saved choice for the device. Opening the permission prompt leaves the device location intact. Only a successful response completes the clear. An offline or failed clear is retried on reconnection. If a location write breaks the transport, the immediate recovery restores Wi-Fi controls and leaves the interrupted write for a manual retry or the next connection.
 

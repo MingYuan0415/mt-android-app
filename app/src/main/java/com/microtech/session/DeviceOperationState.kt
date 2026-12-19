@@ -19,6 +19,15 @@ internal data class DeviceOperationState(
     val lastOperationGeneration: Long = -1L,
     val wifiSelection: WifiNetworkSelectionState = WifiNetworkSelectionState(),
 ) {
+    fun endConnection(): DeviceOperationState = clearSlot().resetSelection()
+
+    fun resetSelection(): DeviceOperationState = copy(
+        wifiSelection = WifiNetworkSelectionState(
+            networks = wifiSelection.networks,
+            scannedAtMillis = wifiSelection.scannedAtMillis,
+        ),
+    )
+
     fun clearSlot(): DeviceOperationState = copy(
         operation = null,
         pendingOperationId = null,
@@ -30,8 +39,8 @@ internal data class DeviceOperationState(
         recoveryRequired = false,
         operation = record,
         pendingOperationId = record.operationId,
-        wifiSelection = if (record.operation == Operation.SCAN) {
-            wifiSelection.copy(phase = WifiScanPhase.SCANNING, failure = null)
+        wifiSelection = if (record.operation == Operation.SCAN && pendingOperationId == record.operationId) {
+            wifiSelection
         } else wifiSelection.interruptScan(),
     )
 
@@ -41,11 +50,19 @@ internal data class DeviceOperationState(
         current: Boolean,
         now: Long,
     ): DeviceOperationState {
+        val localScan = wifiSelection.phase == WifiScanPhase.SCANNING &&
+            (pendingOperationId == null || pendingOperationId == record.operationId)
         val history = when {
             record.operation == Operation.SCAN && generation >= lastScanGeneration -> copy(
                 lastScan = ScanCompleteResult(record.operationId, record.failure, record.networks),
                 lastScanGeneration = generation,
-                wifiSelection = if (current) wifiSelection.completed(record, now) else wifiSelection,
+                wifiSelection = when {
+                    !current -> wifiSelection
+                    localScan -> wifiSelection.completed(record, now)
+                    record.phase == OperationPhase.SUCCEEDED && wifiSelection.phase == WifiScanPhase.IDLE ->
+                        wifiSelection.copy(networks = record.sortedNetworks())
+                    else -> wifiSelection
+                },
             )
             record.operation != Operation.SCAN && generation >= lastOperationGeneration -> copy(
                 lastOperation = OperationCompleteResult(record.operationId, record.operation, record.failure),
@@ -58,12 +75,13 @@ internal data class DeviceOperationState(
     }
 }
 
-private fun WifiNetworkSelectionState.interruptScan() =
+internal fun WifiNetworkSelectionState.interruptScan() =
     if (phase == WifiScanPhase.SCANNING) copy(phase = WifiScanPhase.INTERRUPTED, failure = null) else this
 
 private fun WifiNetworkSelectionState.completed(record: V1OperationRecord, now: Long): WifiNetworkSelectionState {
     if (record.phase == OperationPhase.FAILED) return copy(phase = WifiScanPhase.FAILED, failure = record.failure)
-    val sorted = record.networks.sortedByDescending { it.rssiDbm }
-        .distinctBy { it.ssid.decodeToString() to it.security }
-    return copy(networks = sorted, phase = WifiScanPhase.COMPLETE, scannedAtMillis = now, failure = null)
+    return copy(networks = record.sortedNetworks(), phase = WifiScanPhase.COMPLETE, scannedAtMillis = now, failure = null)
 }
+
+private fun V1OperationRecord.sortedNetworks() = networks.sortedByDescending { it.rssiDbm }
+    .distinctBy { it.ssid.decodeToString() to it.security }

@@ -24,11 +24,16 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.core.net.toUri
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.lifecycle.lifecycleScope
+import com.microtech.session.DeviceConnectionPhase
 import com.microtech.session.DeviceLinkHostState
 import com.microtech.session.DeviceLinkSessionRepository
 import com.microtech.session.DeviceLinkSessionService
 import com.microtech.ui.devicelink.DeviceLinkApp
 import com.microtech.ui.theme.MicroTechTheme
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private var hostState by mutableStateOf(DeviceLinkHostState())
@@ -36,8 +41,10 @@ class MainActivity : ComponentActivity() {
     private var bluetoothEnableRequestInFlight = false
     private var bluetoothPermissionPrompted = false
     private var bluetoothEnablePrompted = false
-    private var pendingKeepConnected = false
-    private var pendingWeatherAddress: String? = null
+    private var pendingKeepAuthorization: String? = null
+    private var keepPermissionGranted = false
+    private var keepPermissionJob: Job? = null
+    private var pendingWeatherAuthorization: String? = null
     private var weatherPermissionResult: Boolean? = null
 
     private var sessionRepository by mutableStateOf<DeviceLinkSessionRepository?>(null)
@@ -55,9 +62,11 @@ class MainActivity : ComponentActivity() {
             sessionRepository?.onHostStateChanged(hostState)
             sessionRepository?.onAppForegrounded(hostState)
             applyWeatherPermission()
+            observeKeepRequest()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            clearKeepRequest()
             sessionRepository = null
             sessionBinder = null
             sessionUnavailableMessage = "Device Link 会话服务连接已中断，系统正在恢复"
@@ -70,6 +79,7 @@ class MainActivity : ComponentActivity() {
         }
 
         override fun onBindingDied(name: ComponentName?) {
+            clearKeepRequest()
             sessionRepository = null
             sessionBinder = null
             sessionUnavailableMessage = "Device Link 会话服务需要重新启动"
@@ -131,15 +141,22 @@ class MainActivity : ComponentActivity() {
     private val notificationPermissionLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (granted && pendingKeepConnected) sessionRepository?.setKeepConnected(true)
-        pendingKeepConnected = false
+        if (granted && pendingKeepAuthorization != null) {
+            keepPermissionGranted = true
+            observeKeepRequest()
+        } else {
+            clearKeepRequest()
+            if (!granted) Toast.makeText(this, R.string.keep_permission_denied, Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        pendingWeatherAddress = savedInstanceState?.getString(KEY_WEATHER_ADDRESS)
+        pendingKeepAuthorization = savedInstanceState?.getString(KEY_KEEP_AUTHORIZATION)
+        keepPermissionGranted = savedInstanceState?.getBoolean(KEY_KEEP_GRANTED) == true
+        pendingWeatherAuthorization = savedInstanceState?.getString(KEY_WEATHER_AUTHORIZATION)
         weatherPermissionResult = savedInstanceState?.takeIf { it.containsKey(KEY_WEATHER_RESULT) }
             ?.getBoolean(KEY_WEATHER_RESULT)
         val preferences = getPreferences(MODE_PRIVATE)
@@ -171,7 +188,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putString(KEY_WEATHER_ADDRESS, pendingWeatherAddress)
+        outState.putString(KEY_KEEP_AUTHORIZATION, pendingKeepAuthorization)
+        outState.putBoolean(KEY_KEEP_GRANTED, keepPermissionGranted)
+        outState.putString(KEY_WEATHER_AUTHORIZATION, pendingWeatherAuthorization)
         weatherPermissionResult?.let { outState.putBoolean(KEY_WEATHER_RESULT, it) }
         outState.putBoolean(KEY_PERMISSION_PROMPTED, bluetoothPermissionPrompted)
         outState.putBoolean(KEY_ENABLE_PROMPTED, bluetoothEnablePrompted)
@@ -190,6 +209,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        keepPermissionJob?.cancel()
         if (isChangingConfigurations) {
             sessionBinder?.let { binder ->
                 binder.retainForConfigurationChange()
@@ -199,6 +219,7 @@ class MainActivity : ComponentActivity() {
                 )
             }
         } else {
+            clearKeepRequest()
             sessionRepository?.onAppBackgrounded()
         }
         unregisterReceiver(bluetoothStateReceiver)
@@ -279,31 +300,61 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyWeatherPermission() {
-        val address = pendingWeatherAddress ?: return
+        val authorization = pendingWeatherAuthorization ?: return
         val granted = weatherPermissionResult ?: return
         val session = sessionRepository ?: return
-        pendingWeatherAddress = null
+        pendingWeatherAuthorization = null
         weatherPermissionResult = null
-        session.setWeatherSharing(address, granted)
+        session.completeWeatherPermission(authorization, granted)
     }
 
     private fun setWeatherSharing(address: String, enabled: Boolean) {
         val session = sessionRepository ?: return
-        if (pendingWeatherAddress != null) return
+        if (pendingWeatherAuthorization != null) return
         if (!enabled || hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)) {
             session.setWeatherSharing(address, enabled)
             return
         }
-        pendingWeatherAddress = address
+        val snapshot = session.state.value
+        if (!snapshot.canControlDevice || !address.equals(snapshot.selectedDeviceAddress, true)) return
+        pendingWeatherAuthorization = snapshot.pairing.authorizationId ?: return
         locationPermissionLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
     }
 
+    private fun clearKeepRequest() {
+        keepPermissionJob?.cancel()
+        pendingKeepAuthorization = null
+        keepPermissionGranted = false
+    }
+
+    private fun observeKeepRequest() {
+        keepPermissionJob?.cancel()
+        val authorization = pendingKeepAuthorization ?: return
+        val session = sessionRepository ?: return
+        keepPermissionJob = lifecycleScope.launch {
+            val state = session.state.first { snapshot ->
+                snapshot.pairing.authorizationId != authorization ||
+                    snapshot.sessionUnavailable || !snapshot.hostReady ||
+                    (!snapshot.connected && snapshot.connectionPhase != DeviceConnectionPhase.CONNECTING) ||
+                    (keepPermissionGranted && snapshot.connected && snapshot.connectionPhase == DeviceConnectionPhase.CONNECTED)
+            }
+            val enable = keepPermissionGranted && state.canControlDevice && state.hostReady && !state.sessionUnavailable &&
+                state.pairing.authorizationId == authorization
+            clearKeepRequest()
+            if (enable && hasPermission(Manifest.permission.POST_NOTIFICATIONS)) session.setKeepConnected(true)
+        }
+    }
+
     private fun setKeepConnected(enabled: Boolean) {
+        val session = sessionRepository ?: return
         if (!enabled || hasPermission(Manifest.permission.POST_NOTIFICATIONS)) {
-            sessionRepository?.setKeepConnected(enabled)
+            clearKeepRequest()
+            session.setKeepConnected(enabled)
             return
         }
-        pendingKeepConnected = true
+        if (pendingKeepAuthorization != null) return
+        pendingKeepAuthorization = session.state.value.pairing.authorizationId ?: return
+        observeKeepRequest()
         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
@@ -346,7 +397,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private companion object {
-        const val KEY_WEATHER_ADDRESS = "weather_permission_address"
+        const val KEY_KEEP_AUTHORIZATION = "keep_connected_authorization"
+        const val KEY_KEEP_GRANTED = "keep_connected_granted"
+        const val KEY_WEATHER_AUTHORIZATION = "weather_permission_authorization"
         const val KEY_WEATHER_RESULT = "weather_permission_result"
         const val KEY_PERMISSION_PROMPTED = "bluetooth_permission_prompted"
         const val KEY_ENABLE_PROMPTED = "bluetooth_enable_prompted"

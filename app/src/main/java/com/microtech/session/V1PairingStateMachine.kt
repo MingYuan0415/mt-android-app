@@ -1,6 +1,7 @@
 package com.microtech.session
 
 import com.microtech.link.v1.V1PairingFailureReason
+import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,6 +19,7 @@ data class V1PairingState(
     val failureReason: V1PairingFailureReason? = null,
     val error: String? = null,
     val retainService: Boolean = phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION,
+    val authorizationId: String? = null,
 )
 
 /** UI-facing Numeric Comparison state; Android and the device complete confirmation. */
@@ -34,7 +36,11 @@ class V1PairingStateMachine {
     }
 
     fun authenticated(retainUntilSync: Boolean = false) {
-        mutableState.value = V1PairingState(V1PairingPhase.AUTHENTICATED, retainService = retainUntilSync)
+        mutableState.value = V1PairingState(
+            V1PairingPhase.AUTHENTICATED,
+            retainService = retainUntilSync,
+            authorizationId = mutableState.value.authorizationId ?: UUID.randomUUID().toString(),
+        )
     }
 
     fun failed(reason: V1PairingFailureReason, message: String) {

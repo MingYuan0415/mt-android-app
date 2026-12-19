@@ -20,6 +20,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.microtech.R
 
 @Composable
@@ -142,9 +143,28 @@ internal fun Link(label: String, tag: String, enabled: Boolean = true, onClick: 
 }
 
 @Composable
+internal fun MessageDialog(
+    title: String,
+    message: String,
+    onDismiss: () -> Unit,
+    confirmButton: @Composable () -> Unit,
+    dismissButton: (@Composable () -> Unit)? = null,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.padding(horizontal = 20.dp).width(560.dp),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        title = { Text(title) },
+        text = { Text(message, Modifier.verticalScroll(rememberScrollState())) },
+        confirmButton = confirmButton,
+        dismissButton = dismissButton,
+    )
+}
+
+@Composable
 internal fun ConfirmDialog(title: String, message: String, confirmLabel: String, onDismiss: () -> Unit,
     destructive: Boolean = true, onConfirm: () -> Unit) {
-    AlertDialog(onDismissRequest = onDismiss, title = { Text(title) }, text = { Text(message) },
+    MessageDialog(title, message, onDismiss,
         confirmButton = {
             TextButton({ onDismiss(); onConfirm() }, Modifier.testTag("confirm")) {
                 Text(confirmLabel, color = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
@@ -170,8 +190,7 @@ internal fun Signal(rssi: Int) {
 internal fun PairingHelp() {
     var open by rememberSaveable { mutableStateOf(false) }
     Link(stringResource(R.string.pair_help), "pair-help") { open = true }
-    if (open) AlertDialog(onDismissRequest = { open = false },
-        title = { Text(stringResource(R.string.pair_setup)) },
-        text = { Text(stringResource(R.string.pair_steps)) },
+    if (open) MessageDialog(stringResource(R.string.pair_setup), stringResource(R.string.pair_steps),
+        onDismiss = { open = false },
         confirmButton = { Link(stringResource(R.string.understood), "help-close") { open = false } })
 }

@@ -33,7 +33,7 @@ sealed interface V1TransportEvent {
         override val connection: V1ConnectionIdentity,
         val reason: V1DisconnectReason,
     ) : V1TransportEvent
-    data class Authenticated(override val connection: V1ConnectionIdentity) : V1TransportEvent
+    data class Authenticated(override val connection: V1ConnectionIdentity, val revision: Long = 0L) : V1TransportEvent
     data class PairingRequired(override val connection: V1ConnectionIdentity) : V1TransportEvent
     data class PairingFailed(
         override val connection: V1ConnectionIdentity,
@@ -55,14 +55,17 @@ interface V1Transport : AutoCloseable {
     val events: Flow<V1TransportEvent>
     val attMtu: Int get() = V1Contract.REQUIRED_ATT_MTU
     val pairingInProgress: Boolean get() = false
+    val pairingRevision: Long get() = 0L
     suspend fun discoverDevices(): List<V1DeviceCandidate>
     suspend fun connect(address: String, requireBond: Boolean = false): V1ConnectionIdentity
-    suspend fun exchange(request: ByteArray): ByteArray
+    suspend fun exchange(request: ByteArray, beforeWrite: () -> Unit = {}): ByteArray
     suspend fun disconnect()
     override fun close() {}
 }
 
-class MissingBondException : Exception("手机已无此设备的配对记录，请重新配对")
+internal class V1WriteSkipped : Exception()
+
+class MissingBondException(message: String = "手机已无此设备的配对记录，请重新配对") : Exception(message)
 
 class V1RemoteException(
     val status: V1Status,

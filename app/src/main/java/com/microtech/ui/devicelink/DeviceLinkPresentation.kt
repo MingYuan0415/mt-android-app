@@ -82,7 +82,7 @@ fun connectionPresentation(
         )
     }
     return when {
-        state.connected -> ConnectionPresentation(
+        state.canControlDevice -> ConnectionPresentation(
             phaseLabel = "已连接",
             tone = DeviceStatusTone.CONNECTED,
             primaryAction = ConnectionPrimaryAction.MANAGE_WIFI,
@@ -176,6 +176,9 @@ data class WifiPresentation(
     val isWorkingState: Boolean,
 )
 
+internal fun ssidLabel(ssid: String): String =
+    if (ssid.isBlank()) "空白网络名（${ssid.length} 个字符）" else ssid
+
 fun wifiPresentation(wifi: V1WifiStatus?): WifiPresentation {
     if (wifi == null) {
         return WifiPresentation(
@@ -190,7 +193,7 @@ fun wifiPresentation(wifi: V1WifiStatus?): WifiPresentation {
             isWorkingState = false,
         )
     }
-    val ssid = wifi.profileSsid.decodeToString().ifBlank { null }
+    val ssid = wifi.profileSsid.takeIf { it.isNotEmpty() }?.let { ssidLabel(it.decodeToString()) }
     val failureText = wifiFailureLabel(wifi.failure).takeIf { wifi.failure != WifiFailure.NONE }
     return when (wifi.state) {
         WifiState.UNAVAILABLE -> WifiPresentation(

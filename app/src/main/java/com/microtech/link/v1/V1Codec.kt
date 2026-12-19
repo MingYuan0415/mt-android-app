@@ -188,6 +188,17 @@ private fun validateFailureMatrix(operation: Operation, failure: WifiFailure) {
     }
 }
 
+internal fun responseCorrelationError(packet: V1Packet, opcode: Int?, requestId: Int?): String? {
+    val command = if (packet.applicationError) packet.offendingOpcode else packet.opcode and 0x7f
+    return when {
+        packet.event -> "事件数据包不能完成命令交换"
+        opcode != null && command != opcode -> "响应 opcode 不匹配：期望 $opcode，实际收到 $command"
+        requestId != null && packet.requestId != requestId ->
+            "响应 request ID 不匹配：期望 $requestId，实际收到 ${packet.requestId}"
+        else -> null
+    }
+}
+
 object V1Codec {
     fun encodeRequest(opcode: Int, requestId: Int, payload: ByteArray = ByteArray(0)): ByteArray {
         validateRequestEnvelope(opcode, requestId, payload.size)
@@ -195,14 +206,18 @@ object V1Codec {
     }
 
     private fun validateRequestEnvelope(opcode: Int, requestId: Int, payloadSize: Int) {
-        if (opcode == 0 || opcode == V1Contract.RESERVED_OPCODE || (opcode and 0x80) != 0) {
+        if (opcode !in 1..0x7f || opcode == V1Contract.RESERVED_OPCODE) {
             error(V1CodecErrorKind.VALUE, "reserved or invalid request opcode $opcode")
         }
-        if (requestId !in V1Contract.REQUEST_ID_MIN..V1Contract.REQUEST_ID_MAX) {
-            error(V1CodecErrorKind.VALUE, "request id must be ${V1Contract.REQUEST_ID_MIN}..${V1Contract.REQUEST_ID_MAX}")
-        }
+        validateRequestId(requestId)
         if (payloadSize > V1Contract.MAX_ATT_VALUE_BYTES - V1Contract.REQUEST_HEADER_BYTES) {
             error(V1CodecErrorKind.LENGTH, "request exceeds ATT value budget")
+        }
+    }
+
+    private fun validateRequestId(requestId: Int) {
+        if (requestId !in V1Contract.REQUEST_ID_MIN..V1Contract.REQUEST_ID_MAX) {
+            error(V1CodecErrorKind.VALUE, "request id must be ${V1Contract.REQUEST_ID_MIN}..${V1Contract.REQUEST_ID_MAX}")
         }
     }
 
@@ -290,6 +305,16 @@ object V1Codec {
         expectedOpcode: Int? = null,
         expectedRequestId: Int? = null,
     ): V1Packet {
+        val packet = decodeEnvelope(raw)
+        if (expectedOpcode != null || expectedRequestId != null) {
+            responseCorrelationError(packet, expectedOpcode, expectedRequestId)?.let {
+                error(V1CodecErrorKind.MESSAGE, it)
+            }
+        }
+        return packet
+    }
+
+    private fun decodeEnvelope(raw: ByteArray): V1Packet {
         if (raw.size > V1Contract.MAX_ATT_VALUE_BYTES) {
             error(V1CodecErrorKind.LENGTH, "ATT value exceeds 495 bytes")
         }
@@ -305,6 +330,7 @@ object V1Codec {
         }
         val opcode = raw[0].toInt() and 0xff
         val requestId = raw[1].toInt() and 0xff
+        validateRequestId(requestId)
         val status = V1Status.fromWire(raw[2].toInt() and 0xff)
         val payload = raw.copyOfRange(V1Contract.RESPONSE_HEADER_BYTES, raw.size)
 
@@ -322,11 +348,6 @@ object V1Codec {
             if ((offending and 0x80) != 0) {
                 error(V1CodecErrorKind.MESSAGE, "offending opcode $offending has bit 7 set")
             }
-            expectedRequestId?.let {
-                if (requestId != it) {
-                    error(V1CodecErrorKind.MESSAGE, "request id mismatch: expected $it, got $requestId")
-                }
-            }
             return V1Packet(
                 opcode = V1Contract.APPLICATION_ERROR_OPCODE,
                 requestId = requestId,
@@ -340,17 +361,6 @@ object V1Codec {
         val command = opcode and 0x7f
         val allowed = ALLOWED_STATUSES[command]
             ?: error(V1CodecErrorKind.MESSAGE, "unknown response opcode 0x%02x".format(opcode))
-        expectedOpcode?.let {
-            if (opcode != (it or V1Contract.RESPONSE_OPCODE_MASK)) {
-                error(V1CodecErrorKind.MESSAGE, "response opcode mismatch: expected ${it or 0x80}, got $opcode")
-            }
-        }
-        expectedRequestId?.let {
-            if (requestId != it) {
-                error(V1CodecErrorKind.MESSAGE, "request id mismatch: expected $it, got $requestId")
-            }
-        }
-
         if (status == V1Status.UNSUPPORTED) {
             error(V1CodecErrorKind.MESSAGE, "UNSUPPORTED only appears in the fixed unknown response")
         }

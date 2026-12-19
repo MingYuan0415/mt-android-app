@@ -22,6 +22,7 @@ class V1DeviceLinkClient(
 
     val attMtu: Int get() = transport.attMtu
     val pairingInProgress: Boolean get() = transport.pairingInProgress
+    val pairingRevision: Long get() = transport.pairingRevision
 
     suspend fun discoverDevices(): List<V1DeviceCandidate> = transport.discoverDevices()
 
@@ -53,18 +54,18 @@ class V1DeviceLinkClient(
             V1Codec.encodeGetStatusRequest(sequence)
         }.let(V1Codec::decodeWifiStatus)
 
-    suspend fun setWeatherLocation(latitudeE2: Int, longitudeE2: Int) {
-        request(V1Contract.SET_WEATHER_LOCATION, V1Status.OK) { sequence ->
+    suspend fun setWeatherLocation(latitudeE2: Int, longitudeE2: Int, beforeWrite: () -> Unit = {}) {
+        request(V1Contract.SET_WEATHER_LOCATION, V1Status.OK, beforeWrite) { sequence ->
             V1Codec.encodeSetWeatherLocationRequest(sequence, latitudeE2, longitudeE2)
         }
     }
 
-    suspend fun clearWeatherLocation() {
-        request(V1Contract.CLEAR_WEATHER_LOCATION, V1Status.OK, V1Codec::encodeClearWeatherLocationRequest)
+    suspend fun clearWeatherLocation(beforeWrite: () -> Unit = {}) {
+        request(V1Contract.CLEAR_WEATHER_LOCATION, V1Status.OK, beforeWrite, V1Codec::encodeClearWeatherLocationRequest)
     }
 
-    suspend fun scan(): Long =
-        request(V1Contract.SCAN, V1Status.ACCEPTED) { sequence ->
+    suspend fun scan(beforeWrite: () -> Unit = {}): Long =
+        request(V1Contract.SCAN, V1Status.ACCEPTED, beforeWrite) { sequence ->
             V1Codec.encodeScanRequest(sequence)
         }.let(V1Codec::decodeOperationId)
 
@@ -72,22 +73,23 @@ class V1DeviceLinkClient(
         ssid: ByteArray,
         password: ByteArray,
         security: WifiSecurity,
-    ): Long = request(V1Contract.SET_CREDENTIALS, V1Status.ACCEPTED) { sequence ->
+        beforeWrite: () -> Unit = {},
+    ): Long = request(V1Contract.SET_CREDENTIALS, V1Status.ACCEPTED, beforeWrite) { sequence ->
         V1Codec.encodeSetCredentialsRequest(sequence, ssid, password, security)
     }.let(V1Codec::decodeOperationId)
 
-    suspend fun connectWifi(): Long =
-        request(V1Contract.CONNECT, V1Status.ACCEPTED) { sequence ->
+    suspend fun connectWifi(beforeWrite: () -> Unit = {}): Long =
+        request(V1Contract.CONNECT, V1Status.ACCEPTED, beforeWrite) { sequence ->
             V1Codec.encodeConnectRequest(sequence)
         }.let(V1Codec::decodeOperationId)
 
-    suspend fun disconnectWifi(): Long =
-        request(V1Contract.DISCONNECT, V1Status.ACCEPTED) { sequence ->
+    suspend fun disconnectWifi(beforeWrite: () -> Unit = {}): Long =
+        request(V1Contract.DISCONNECT, V1Status.ACCEPTED, beforeWrite) { sequence ->
             V1Codec.encodeDisconnectRequest(sequence)
         }.let(V1Codec::decodeOperationId)
 
-    suspend fun forget(): Long =
-        request(V1Contract.FORGET, V1Status.ACCEPTED) { sequence ->
+    suspend fun forget(beforeWrite: () -> Unit = {}): Long =
+        request(V1Contract.FORGET, V1Status.ACCEPTED, beforeWrite) { sequence ->
             V1Codec.encodeForgetRequest(sequence)
         }.let(V1Codec::decodeOperationId)
 
@@ -104,8 +106,8 @@ class V1DeviceLinkClient(
     }
 
     /** Returns true when the terminal record was cleared, false when none matched. */
-    suspend fun ackOperation(operationId: Long): Boolean {
-        val packet = exchange(V1Contract.ACK_OPERATION) { sequence ->
+    suspend fun ackOperation(operationId: Long, beforeWrite: () -> Unit = {}): Boolean {
+        val packet = exchange(V1Contract.ACK_OPERATION, beforeWrite) { sequence ->
             V1Codec.encodeAckOperationRequest(sequence, operationId)
         }
         return when (packet.status) {
@@ -181,9 +183,10 @@ class V1DeviceLinkClient(
     private suspend fun request(
         opcode: Int,
         expectedStatus: V1Status,
+        beforeWrite: () -> Unit = {},
         encoder: (Int) -> ByteArray,
     ): V1Packet {
-        val packet = exchange(opcode, encoder)
+        val packet = exchange(opcode, beforeWrite, encoder)
         if (packet.status != expectedStatus) {
             throw V1RemoteException(packet.status, opcode)
         }
@@ -192,6 +195,7 @@ class V1DeviceLinkClient(
 
     private suspend fun exchange(
         opcode: Int,
+        beforeWrite: () -> Unit = {},
         encoder: (Int) -> ByteArray,
     ): V1Packet = mutex.withLock {
         if (!connected.get()) throw V1BleException("请先连接设备")
@@ -200,20 +204,10 @@ class V1DeviceLinkClient(
         val request = encoder(requestId)
         try {
             requireV1Mtu(transport.attMtu, opcode)
-            val rawResponse = try {
-                transport.exchange(request)
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Throwable) {
-                retireConnection()
-                throw error
-            }
-            try {
-                V1Codec.decodeResponse(rawResponse, expectedOpcode = opcode, expectedRequestId = requestId)
-            } catch (error: Throwable) {
-                retireConnection()
-                throw error
-            }
+            val rawResponse = transport.exchange(request, beforeWrite)
+            V1Codec.decodeResponse(rawResponse, expectedOpcode = opcode, expectedRequestId = requestId)
+        } catch (skipped: V1WriteSkipped) {
+            throw skipped
         } catch (error: CancellationException) {
             retireConnectionAfterCancellation()
             throw error

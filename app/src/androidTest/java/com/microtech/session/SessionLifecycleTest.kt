@@ -1,6 +1,7 @@
 package com.microtech.session
 
 import android.Manifest
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
@@ -11,8 +12,11 @@ import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
@@ -68,6 +72,57 @@ class SessionLifecycleTest {
             block(checkNotNull(binders.poll(8, TimeUnit.SECONDS)))
         } finally {
             app.unbindService(connection)
+        }
+    }
+
+    @Test
+    fun foregroundStartRestrictionsAndPermissionLossAreRecoverable() {
+        ActivityScenario.launch(ComponentActivity::class.java).use {
+            val notifications = app.getSystemService(NotificationManager::class.java)
+            try {
+                withBinding { binder ->
+                    val service = binder.repository() as DeviceLinkSessionService
+                    instrumentation.runOnMainSync { service.connectTestDevice() }
+                    for (denial in listOf(ForegroundServiceStartNotAllowedException("rejected"), SecurityException())) {
+                        instrumentation.runOnMainSync { service.setKeepConnected(true) }
+                        awaitNotification(notifications, visible = true)
+                        instrumentation.runOnMainSync {
+                            assertFalse(service.runForegroundOperation { throw denial })
+                        }
+                        awaitNotification(notifications, visible = false)
+                        assertTrue(service.state.value.connected)
+                        assertFalse(service.state.value.keepConnected)
+                    }
+                    instrumentation.runOnMainSync { service.setKeepConnected(true) }
+                    awaitNotification(notifications, visible = true)
+                    instrumentation.runOnMainSync { service.setKeepConnected(false) }
+                    awaitNotification(notifications, visible = false)
+                }
+                assertTrue(nextClient().closed.await(8, TimeUnit.SECONDS))
+            } finally {
+                app.stopService(intent)
+                app.preferredDeviceStore.device = null
+            }
+        }
+    }
+
+    @Test
+    fun discoveryScansAgainOnlyAfterServiceRecreation() {
+        app.preferredDeviceStore.device = null
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            val original = nextClient()
+            compose.waitUntil(8000) { compose.onAllNodesWithTag("add-device").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithTag("add-device").performScrollTo().performClick()
+            compose.waitUntil(8000) { compose.onAllNodesWithTag("candidate").fetchSemanticsNodes().size == 1 }
+            activity.recreate()
+            compose.waitUntil(8000) { compose.onAllNodesWithTag("candidate").fetchSemanticsNodes().size == 1 }
+            assertEquals(1, original.discoveryCount)
+            activity.moveToState(Lifecycle.State.CREATED)
+            assertTrue(original.closed.await(8, TimeUnit.SECONDS))
+            activity.moveToState(Lifecycle.State.RESUMED)
+            val restored = nextClient()
+            compose.waitUntil(8000) { compose.onAllNodesWithTag("candidate").fetchSemanticsNodes().size == 1 }
+            assertEquals(1, restored.discoveryCount)
         }
     }
 
@@ -183,6 +238,60 @@ class SessionLifecycleTest {
             fresh
         }
         assertTrue(replacement.closed.await(8, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun completedRePairingReleasesTemporaryNotificationAndBackgroundLink() {
+        ActivityScenario.launch(ComponentActivity::class.java).use {
+            val notifications = app.getSystemService(NotificationManager::class.java)
+            try {
+                withBinding { binder ->
+                    val session = binder.repository()
+                    val peer = nextClient()
+                    instrumentation.runOnMainSync { session.connectTestDevice() }
+                    peer.channel.trySend(V1TransportEvent.PairingRequired(peer.identity))
+                    awaitNotification(notifications, true)
+                    instrumentation.runOnMainSync { session.onAppBackgrounded() }
+                    peer.channel.trySend(V1TransportEvent.Authenticated(peer.identity))
+                    awaitNotification(notifications, false)
+                    assertFalse(session.state.value.connected)
+                    assertFalse(session.state.value.pairing.retainService)
+                }
+            } finally {
+                app.stopService(intent)
+                app.preferredDeviceStore.device = null
+            }
+        }
+    }
+
+    @Test
+    fun protocolErrorDuringPairingEndsUnboundForegroundService() {
+        ActivityScenario.launch(ComponentActivity::class.java).use {
+            val notifications = app.getSystemService(NotificationManager::class.java)
+            try {
+                val peer = withBoundPairing(notifications)
+                peer.channel.trySend(V1TransportEvent.ProtocolError(peer.identity, "test"))
+                peer.channel.trySend(V1TransportEvent.Disconnected(peer.identity, V1DisconnectReason.PROTOCOL_ERROR))
+                assertTrue(peer.closed.await(8, TimeUnit.SECONDS))
+                awaitNotification(notifications, false)
+            } finally {
+                app.stopService(intent)
+                app.preferredDeviceStore.device = null
+            }
+        }
+    }
+
+    private fun withBoundPairing(notifications: NotificationManager): TestTransport {
+        lateinit var peer: TestTransport
+        withBinding { binder ->
+            val session = binder.repository()
+            peer = nextClient()
+            instrumentation.runOnMainSync { session.connectTestDevice() }
+            peer.channel.trySend(V1TransportEvent.PairingRequired(peer.identity))
+            awaitNotification(notifications, true)
+            instrumentation.runOnMainSync { session.onAppBackgrounded() }
+        }
+        return peer
     }
 
     @Test

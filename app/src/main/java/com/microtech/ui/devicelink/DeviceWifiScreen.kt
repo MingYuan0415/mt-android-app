@@ -40,7 +40,7 @@ private fun Disconnected(state: DeviceLinkSessionState, retry: () -> Unit) {
         val history = state.wifiSelection.networks.ifEmpty { state.lastScan?.networks.orEmpty() }
         if (history.isNotEmpty()) {
             GroupTitle(stringResource(R.string.previous))
-            Panel { history.forEach { Item(it.ssid.decodeToString(), Icons.Rounded.Wifi, wifiSecurityLabel(it.security)) } }
+            Panel { history.forEach { Item(ssidLabel(it.ssid.decodeToString()), Icons.Rounded.Wifi, wifiSecurityLabel(it.security)) } }
         }
     }
 }
@@ -49,7 +49,7 @@ private fun Disconnected(state: DeviceLinkSessionState, retry: () -> Unit) {
 internal fun WifiDetails(state: DeviceLinkSessionState, retry: () -> Unit, refresh: () -> Unit,
     connect: () -> Unit, disconnect: () -> Unit, forget: () -> Unit, query: () -> Unit, choose: () -> Unit) {
     if (!state.connected) return Disconnected(state, retry)
-    var confirm by remember { mutableStateOf(false) }
+    var confirm by remember(state.pairing.authorizationId) { mutableStateOf(false) }
     val wifi = wifiPresentation(state.wifi)
     Page("wifi-screen", Scene.NETWORK, wifi.title, wifi.ssid?.let { stringResource(R.string.saved, it) }) {
         when {
@@ -70,9 +70,9 @@ internal fun WifiDetails(state: DeviceLinkSessionState, retry: () -> Unit, refre
                 }
                 Panel {
                     Item(stringResource(R.string.refresh), Icons.Rounded.Refresh, tag = "refresh", onClick = refresh)
-                    if (wifi.canDisconnect) Item(stringResource(R.string.disconnect_wifi), Icons.Rounded.LinkOff,
+                    if (wifi.canDisconnect && state.canControlDevice) Item(stringResource(R.string.disconnect_wifi), Icons.Rounded.LinkOff,
                         tag = "disconnect-wifi", onClick = disconnect)
-                    if (wifi.canForget) Item(stringResource(R.string.clear_wifi), Icons.Rounded.DeleteOutline,
+                    if (wifi.canForget && state.canControlDevice) Item(stringResource(R.string.clear_wifi), Icons.Rounded.DeleteOutline,
                         tag = "forget", danger = true) { confirm = true }
                 }
             }
@@ -88,16 +88,11 @@ internal fun NetworkList(state: DeviceLinkSessionState, retry: () -> Unit, scan:
     if (!state.connected) return Disconnected(state, retry)
     val selection = state.wifiSelection
     val scanning = selection.phase == WifiScanPhase.SCANNING && !state.recoveryRequired
-    var started by rememberSaveable { mutableStateOf(false) }
     var help by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(state.canStartWifi, scanning, state.operationPhase) {
-        if (scanning || state.operationPhase != DeviceOperationPhase.IDLE) started = true
-        if (!started && state.canStartWifi) {
-            started = true
-            scan()
-        }
+    LaunchedEffect(state.canStartWifi, selection.phase) {
+        if (state.canStartWifi && selection.phase == WifiScanPhase.IDLE) scan()
     }
-    val stale = selection.phase in setOf(WifiScanPhase.FAILED, WifiScanPhase.INTERRUPTED, WifiScanPhase.SCANNING)
+    val stale = selection.phase != WifiScanPhase.COMPLETE
     Page("networks", Scene.NETWORK, stringResource(R.string.choose_network), stringResource(R.string.networks_hint)) {
         when {
             state.recoveryRequired -> Recovery(state, query)
@@ -109,7 +104,8 @@ internal fun NetworkList(state: DeviceLinkSessionState, retry: () -> Unit, scan:
                 Hint(wifiPresentation(state.wifi).title)
                 Primary(stringResource(R.string.refresh), "refresh", onClick = refresh)
             }
-            stale -> Hint(stringResource(R.string.scan_interrupted))
+            selection.phase == WifiScanPhase.FAILED || selection.phase == WifiScanPhase.INTERRUPTED ->
+                Hint(stringResource(R.string.scan_interrupted))
             selection.networks.isEmpty() -> Hint(stringResource(R.string.empty_networks))
         }
         if (selection.networks.isNotEmpty()) {
@@ -121,9 +117,9 @@ internal fun NetworkList(state: DeviceLinkSessionState, retry: () -> Unit, scan:
             }
             Panel {
                 selection.networks.forEach { network ->
-                    Item(network.ssid.decodeToString(),
+                    Item(ssidLabel(network.ssid.decodeToString()),
                         if (network.security == WifiSecurity.OPEN) Icons.Rounded.Wifi else Icons.Rounded.Lock,
-                        wifiSecurityLabel(network.security), "network", state.canStartWifi,
+                        wifiSecurityLabel(network.security), "network", state.canStartWifi && !stale,
                         trailing = { Signal(network.rssiDbm) }) { choose(network) }
                 }
             }
@@ -136,18 +132,21 @@ internal fun NetworkList(state: DeviceLinkSessionState, retry: () -> Unit, scan:
             Link(stringResource(R.string.network_help), "wifi-help") { help = true }
         }
     }
-    if (help) AlertDialog(onDismissRequest = { help = false }, title = { Text(stringResource(R.string.network_help)) },
-        text = { Text(stringResource(R.string.network_help_text)) },
+    if (help) MessageDialog(stringResource(R.string.network_help), stringResource(R.string.network_help_text),
+        onDismiss = { help = false },
         confirmButton = { Link(stringResource(R.string.understood), "help-close") { help = false } })
 }
 
 @Composable
-internal fun Credentials(state: DeviceLinkSessionState, retry: () -> Unit, retrySsid: String = "",
+internal fun Credentials(state: DeviceLinkSessionState, retry: () -> Unit, previous: WifiProvision? = null,
     submit: (String, String, WifiSecurity, Boolean) -> Boolean) {
     if (!state.connected) return Disconnected(state, retry)
     val selected = state.wifiSelection.selectedSsid
-    var ssid by remember(selected) { mutableStateOf(selected ?: retrySsid) }
-    var security by remember(selected) { mutableStateOf(state.wifiSelection.selectedSecurity ?: WifiSecurity.PERSONAL) }
+    var ssid by remember(selected) { mutableStateOf(selected ?: previous?.ssid.orEmpty()) }
+    val retrySecurity = previous?.takeIf { it.stage == ProvisionStage.CONFIRM_SWITCH }?.security
+    var security by remember(selected) {
+        mutableStateOf(state.wifiSelection.selectedSecurity ?: retrySecurity ?: WifiSecurity.PERSONAL)
+    }
     var password by remember { mutableStateOf("") }
     var visible by remember { mutableStateOf(false) }
     var validate by remember { mutableStateOf(false) }
@@ -165,7 +164,7 @@ internal fun Credentials(state: DeviceLinkSessionState, retry: () -> Unit, retry
             visible = false
         }
     }
-    Page("credentials", title = selected ?: stringResource(R.string.manual)) {
+    Page("credentials", title = selected?.let(::ssidLabel) ?: stringResource(R.string.manual)) {
         if (selected == null) {
             val issue = validation.ssidError.takeIf { validate || ssid.isNotEmpty() }
             OutlinedTextField(ssid, { ssid = it }, Modifier.fillMaxWidth().focusRequester(ssidFocus).testTag("wifi-ssid"),
@@ -223,6 +222,7 @@ internal fun ProvisionResult(state: DeviceLinkSessionState, retry: () -> Unit, q
         result?.stage == ProvisionStage.SAVING -> stringResource(R.string.saving)
         result?.stage == ProvisionStage.DISCONNECTING -> stringResource(R.string.switching)
         running -> stringResource(R.string.joining)
+        result?.stage == ProvisionStage.CONFIRM_SWITCH -> stringResource(R.string.confirm_switch)
         result?.stage == ProvisionStage.OTHER_NETWORK -> stringResource(R.string.fallback)
         result?.rejection != null -> stringResource(R.string.wifi_rejected,
             stringResource(R.string.setup_wifi), statusText(result.rejection))
@@ -232,9 +232,10 @@ internal fun ProvisionResult(state: DeviceLinkSessionState, retry: () -> Unit, q
     }
     val detail = when {
         result == null || result.stage == ProvisionStage.INTERRUPTED -> stringResource(R.string.interrupted_hint)
-        result.stage == ProvisionStage.OTHER_NETWORK -> stringResource(R.string.not_target, result.ssid)
-        success -> stringResource(R.string.success_detail, result.ssid)
-        else -> result.ssid
+        result.stage == ProvisionStage.CONFIRM_SWITCH -> stringResource(R.string.confirm_switch_hint)
+        result.stage == ProvisionStage.OTHER_NETWORK -> stringResource(R.string.not_target, ssidLabel(result.ssid))
+        success -> stringResource(R.string.success_detail, ssidLabel(result.ssid))
+        else -> ssidLabel(result.ssid)
     }
     Page("result", if (success) Scene.SUCCESS else if (running) Scene.WORKING else Scene.TROUBLE, title, detail, hero = true) {
         when {
@@ -247,6 +248,8 @@ internal fun ProvisionResult(state: DeviceLinkSessionState, retry: () -> Unit, q
             else -> {
                 if (result == null || result.stage == ProvisionStage.INTERRUPTED || result.stage == ProvisionStage.CONNECTED) {
                     Primary(stringResource(R.string.review_status), "review-status", onClick = review)
+                } else if (result.stage == ProvisionStage.CONFIRM_SWITCH) {
+                    Primary(stringResource(R.string.review_switch), "review-switch", onClick = edit)
                 } else if (result.failure == WifiFailure.AUTHENTICATION) {
                     Primary(stringResource(R.string.edit_password), "edit-password", onClick = edit)
                     Link(stringResource(R.string.choose_another), "choose-again", onClick = choose)

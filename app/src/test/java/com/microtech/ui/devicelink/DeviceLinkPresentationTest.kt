@@ -74,7 +74,8 @@ class DeviceLinkPresentationTest {
     @Test
     fun connectedOffersWifiManagementAndFailedOffersRetry() {
         val connected = connectionPresentation(
-            DeviceLinkSessionState(selectedDeviceAddress = candidate.address, connected = true),
+            DeviceLinkSessionState(selectedDeviceAddress = candidate.address, connected = true,
+                pairing = V1PairingState(V1PairingPhase.AUTHENTICATED)),
             hostReady = true,
         )
         assertEquals(ConnectionPrimaryAction.MANAGE_WIFI, connected.primaryAction)
@@ -115,6 +116,12 @@ class DeviceLinkPresentationTest {
         assertEquals("Home", saved.ssid)
         assertTrue(saved.canForget)
 
+        val spaces = wifiPresentation(wifi(WifiState.IDLE, WifiFailure.NONE, "  "))
+        assertEquals(WifiStatusAction.CONNECT_SAVED, spaces.action)
+        assertEquals("空白网络名（2 个字符）", spaces.ssid)
+        assertTrue(spaces.canForget)
+        assertEquals(" Home ", wifiPresentation(wifi(WifiState.IDLE, WifiFailure.NONE, " Home ")).ssid)
+
         val connected = wifiPresentation(wifi(WifiState.CONNECTED, WifiFailure.NONE, "Home"))
         assertEquals(WifiStatusAction.MANAGE_NETWORK, connected.action)
         assertTrue(connected.canDisconnect)
@@ -140,8 +147,11 @@ class DeviceLinkPresentationTest {
 
     @Test
     fun networkActionsRequireAnIdleSessionAndUsableWifi() {
-        val state = DeviceLinkSessionState(connected = true, wifi = wifi(WifiState.IDLE, WifiFailure.NONE, "Home"))
+        val state = DeviceLinkSessionState(connected = true, pairing = V1PairingState(V1PairingPhase.AUTHENTICATED),
+            wifi = wifi(WifiState.IDLE, WifiFailure.NONE, "Home"))
         assertTrue(state.canStartWifi)
+        assertFalse(state.copy(pairing = V1PairingState(V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION)).canStartWifi)
+        assertFalse(state.copy(pairing = V1PairingState(V1PairingPhase.FAILED)).canStartWifi)
         assertFalse(state.copy(wifi = null).canStartWifi)
         assertFalse(state.copy(busy = true).canStartWifi)
         assertFalse(state.copy(recoveryRequired = true).canStartWifi)

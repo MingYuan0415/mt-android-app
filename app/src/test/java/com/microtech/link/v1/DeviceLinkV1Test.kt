@@ -3,21 +3,24 @@ package com.microtech.link.v1
 import com.microtech.DeviceLinkClientFactory
 import com.microtech.link.ble.TransportEventHub
 import com.microtech.link.ble.V1GattProfileSnapshot
+import com.microtech.link.ble.V1IndicationSetup
+import com.microtech.link.ble.V1PairingCycle
 import com.microtech.link.ble.V1OwnedWriteValue
 import com.microtech.link.ble.advertisesCompleteV1Service
-import com.microtech.link.ble.awaitReadyOrPairing
+import com.microtech.link.ble.awaitCommandResult
+import com.microtech.link.ble.awaitWithPairing
 import com.microtech.link.ble.canReuseV1Connection
 import com.microtech.link.ble.completeWaiterForClose
-import com.microtech.link.ble.pairingFailureAfterAuthenticatedAccess
+import com.microtech.link.ble.bondTransition
 import com.microtech.link.ble.remainingPairingTimeout
-import com.microtech.link.ble.responseCorrelationError
-import com.microtech.link.ble.shouldStartBond
+import com.microtech.link.ble.requiresAuthentication
 import com.microtech.link.ble.validateV1GattProfile
 import com.microtech.session.V1PairingPhase
 import com.microtech.session.V1PairingStateMachine
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -56,31 +59,105 @@ class DeviceLinkV1Test {
     }
 
     @Test
-    fun bondStartIsLimitedToUnbondedGeneration() {
-        assertTrue(shouldStartBond(android.bluetooth.BluetoothDevice.BOND_NONE, false))
-        assertTrue(!shouldStartBond(android.bluetooth.BluetoothDevice.BOND_NONE, true))
-        assertTrue(!shouldStartBond(android.bluetooth.BluetoothDevice.BOND_BONDING, false))
-        assertTrue(!shouldStartBond(android.bluetooth.BluetoothDevice.BOND_BONDED, false))
+    fun authenticationIsReportedOncePerPairingCycleOnTheSameLink() {
+        val pairing = V1PairingCycle()
+        assertTrue(pairing.authenticate())
+        assertTrue(!pairing.authenticate())
+        repeat(2) {
+            assertTrue(pairing.begin())
+            assertTrue(!pairing.begin())
+            assertTrue(pairing.active)
+            assertTrue(pairing.authenticate())
+            assertTrue(!pairing.active)
+            assertTrue(!pairing.authenticate())
+        }
     }
 
     @Test
-    fun authenticatedCccdSecurityFailureIsClassifiedAsStaleBond() {
-        assertEquals(
-            V1PairingFailureReason.STALE_BOND,
-            pairingFailureAfterAuthenticatedAccess(
-                bonded = true,
-                attStatus = V1Contract.ATT_INSUFFICIENT_AUTHENTICATION,
-            ),
-        )
-        assertEquals(
-            V1PairingFailureReason.STALE_BOND,
-            pairingFailureAfterAuthenticatedAccess(
-                bonded = true,
-                attStatus = V1Contract.ATT_INSUFFICIENT_ENCRYPTION,
-            ),
-        )
-        assertNull(pairingFailureAfterAuthenticatedAccess(bonded = false, attStatus = 0x05))
-        assertNull(pairingFailureAfterAuthenticatedAccess(bonded = true, attStatus = 0x85))
+    fun confirmedRemovalDoesNotDependOnSubscriptionOrConnectionReadiness() {
+        val existing = V1PairingCycle(initiallyBonded = true)
+        assertTrue(existing.bondRemoved(android.bluetooth.BluetoothDevice.BOND_NONE))
+        assertTrue(!existing.bondRemoved(null))
+        assertTrue(!existing.bondRemoved(android.bluetooth.BluetoothDevice.BOND_BONDED))
+        assertTrue(!existing.bondRemoved(android.bluetooth.BluetoothDevice.BOND_BONDING))
+        val fresh = V1PairingCycle()
+        assertTrue(!fresh.bondRemoved(android.bluetooth.BluetoothDevice.BOND_NONE))
+        fresh.observeBond()
+        assertTrue(fresh.bondRemoved(android.bluetooth.BluetoothDevice.BOND_NONE))
+    }
+
+    @Test
+    fun indicationsWaitForProfileAndMtuInEitherOrderAndStartOnce() {
+        for (mtuFirst in listOf(true, false)) {
+            val setup = V1IndicationSetup()
+            if (mtuFirst) setup.onMtuChanged(517) else setup.onProfileReady()
+            assertTrue(!setup.beginSubscription())
+            if (mtuFirst) setup.onProfileReady() else setup.onMtuChanged(498)
+            assertTrue(setup.beginSubscription())
+            setup.onMtuChanged(517)
+            assertTrue(!setup.beginSubscription())
+            assertTrue(!setup.beginSubscription(settled = true))
+        }
+    }
+
+    @Test
+    fun smallMtuOnlyAllowsSubscriptionAfterSettlingWithAReadyProfile() {
+        val setup = V1IndicationSetup()
+        setup.onMtuChanged(247)
+        assertTrue(!setup.beginSubscription(settled = true))
+        setup.onProfileReady()
+        setup.onMtuChanged(497)
+        assertTrue(!setup.beginSubscription())
+        assertTrue(setup.beginSubscription(settled = true))
+        assertEquals(497, setup.mtu)
+        assertTrue(!setup.beginSubscription(settled = true))
+    }
+
+    @Test
+    fun onlyTheFirstUnbondedConnectionCanStartBonding() {
+        val fresh = V1PairingCycle()
+        assertTrue(!fresh.claimBondStart(android.bluetooth.BluetoothDevice.BOND_BONDING))
+        assertTrue(fresh.claimBondStart(android.bluetooth.BluetoothDevice.BOND_NONE))
+        assertTrue(!fresh.claimBondStart(android.bluetooth.BluetoothDevice.BOND_NONE))
+        val existing = V1PairingCycle(initiallyBonded = true)
+        assertTrue(!existing.claimBondStart(android.bluetooth.BluetoothDevice.BOND_NONE))
+    }
+
+    @Test
+    fun delayedBroadcastCannotHideRePairingOrConfirmedRemoval() {
+        val bonding = android.bluetooth.BluetoothDevice.BOND_BONDING
+        val bonded = android.bluetooth.BluetoothDevice.BOND_BONDED
+        val removed = android.bluetooth.BluetoothDevice.BOND_NONE
+        assertEquals(bonding, bondTransition(bonding, bonded))
+        assertEquals(bonding, bondTransition(bonded, bonding))
+        assertEquals(removed, bondTransition(removed, bonded))
+        assertEquals(removed, bondTransition(bonded, removed))
+        assertEquals(bonded, bondTransition(bonded, bonded))
+    }
+
+    @Test
+    fun pairingBlocksLocationAndWifiWritesUntilNewConfirmationButAllowsRecovery() {
+        val cycle = V1PairingCycle(initiallyBonded = true)
+        cycle.authenticate()
+        val previous = cycle.revision
+        val writes = listOf(V1Contract.SET_WEATHER_LOCATION, V1Contract.SET_CREDENTIALS, V1Contract.DISCONNECT,
+            V1Contract.CONNECT, V1Contract.FORGET, V1Contract.SCAN)
+        assertTrue(writes.all { cycle.permits(it, previous) })
+        cycle.begin()
+        assertTrue(writes.none { cycle.permits(it, cycle.revision) })
+        assertTrue(cycle.permits(V1Contract.GET_OPERATION, previous))
+        assertTrue(cycle.permits(V1Contract.ACK_OPERATION, previous))
+        cycle.authenticate()
+        assertTrue(writes.none { cycle.permits(it, previous) })
+        assertTrue(writes.all { cycle.permits(it, cycle.revision) })
+    }
+
+    @Test
+    fun onlyAuthenticationAndEncryptionRejectionsRequireBondRecovery() {
+        assertTrue(V1AttException(V1Contract.ATT_INSUFFICIENT_AUTHENTICATION).requiresAuthentication)
+        assertTrue(V1AttException(V1Contract.ATT_INSUFFICIENT_ENCRYPTION).requiresAuthentication)
+        assertTrue(!V1AttException(V1Contract.ATT_CCCD_NOT_ENABLED).requiresAuthentication)
+        assertTrue(!V1AttException(V1Contract.ATT_TX_INDICATION_PENDING).requiresAuthentication)
     }
 
     @Test
@@ -300,13 +377,17 @@ class DeviceLinkV1Test {
     @Test
     fun pairingSignalSwitchesAwayFromInitialConnectionDeadline() = runTest {
         val ready = CompletableDeferred<Unit>()
-        val pairingStarted = CompletableDeferred<Unit>()
-        val waiting = async { awaitReadyOrPairing(ready, pairingStarted, 20_000L) }
+        var deadline: Long? = null
+        val waiting = async {
+            awaitWithPairing(20_000L, { deadline?.minus(testScheduler.currentTime) }) { ready.await() }
+        }
 
         advanceTimeBy(19_000L)
-        pairingStarted.complete(Unit)
-
-        assertTrue(waiting.await())
+        deadline = testScheduler.currentTime + 120_000L
+        advanceTimeBy(25_000L)
+        assertTrue(waiting.isActive)
+        ready.complete(Unit)
+        waiting.await()
     }
 
     @Test
@@ -314,7 +395,69 @@ class DeviceLinkV1Test {
         val deadline = 120_000L
 
         assertEquals(100_000L, remainingPairingTimeout(20_000L, deadline))
-        assertEquals(1L, remainingPairingTimeout(120_001L, deadline))
+        assertEquals(0L, remainingPairingTimeout(120_001L, deadline))
+    }
+
+    @Test
+    fun pairingDuringWriteOrResponseUsesTheRemainingPairingBudget() = runTest {
+        for (waitingForWrite in listOf(true, false)) {
+            val write = CompletableDeferred<Unit>()
+            val response = CompletableDeferred<ByteArray>()
+            var deadline: Long? = null
+            val result = async {
+                awaitCommandResult(write, response, 12_000) {
+                    deadline?.let { it - testScheduler.currentTime }
+                }
+            }
+            if (!waitingForWrite) write.complete(Unit)
+            advanceTimeBy(1_000)
+            deadline = testScheduler.currentTime + 120_000
+            advanceTimeBy(20_000)
+            assertTrue(result.isActive)
+            write.complete(Unit)
+            response.complete(byteArrayOf(1))
+            assertArrayEquals(byteArrayOf(1), result.await())
+        }
+    }
+
+    @Test
+    fun subscriptionRetryAndCommandShareTheOriginalPairingDeadline() = runTest {
+        val deadline = testScheduler.currentTime + 120_000L
+        val remaining = { deadline - testScheduler.currentTime }
+        advanceTimeBy(117_000)
+        val descriptor = CompletableDeferred<Unit>()
+        val wait = async {
+            awaitWithPairing(20_000, remaining) { descriptor.await() }
+            runCatching { awaitCommandResult(CompletableDeferred(), CompletableDeferred(), 12_000, remaining) }
+        }
+        advanceTimeBy(2_000)
+        descriptor.complete(Unit)
+        advanceTimeBy(999)
+        assertTrue(wait.isActive)
+        advanceTimeBy(1)
+        runCurrent()
+        assertTrue(wait.isCompleted)
+        assertTrue(wait.await().exceptionOrNull() is TimeoutCancellationException)
+    }
+
+    @Test
+    fun normalCommandAndPairingTimeoutAtTheirOwnDeadlines() = runTest {
+        for (limit in listOf(12_000L, 120_000L)) {
+            val start = testScheduler.currentTime
+            val result = async {
+                runCatching {
+                    awaitCommandResult(CompletableDeferred(), CompletableDeferred(), 12_000) {
+                        if (limit == 12_000L) null else start + limit - testScheduler.currentTime
+                    }
+                }.exceptionOrNull()
+            }
+            advanceTimeBy(limit - 1)
+            assertTrue(result.isActive)
+            advanceTimeBy(1)
+            runCurrent()
+            assertTrue(result.isCompleted)
+            assertTrue(result.await() is TimeoutCancellationException)
+        }
     }
 
     @Test
@@ -449,6 +592,35 @@ class DeviceLinkV1Test {
         assertTrue(advertisesCompleteV1Service(complete))
         assertTrue(!advertisesCompleteV1Service(incomplete))
         assertTrue(!advertisesCompleteV1Service(truncated))
+    }
+
+    @Test
+    fun requestAndResponseHeaderBoundariesAreEnforced() {
+        for (opcode in listOf(-256, -1, 0, 0x70, 0x80, 0xff, 0x100, 0x101)) {
+            assertThrows(V1CodecException::class.java) { V1Codec.encodeRequest(opcode, 1) }
+        }
+        for (requestId in listOf(-1, 0, 256)) {
+            assertThrows(V1CodecException::class.java) { V1Codec.encodeRequest(1, requestId) }
+        }
+        assertArrayEquals(hex("0101"), V1Codec.encodeRequest(1, 1))
+        assertArrayEquals(hex("7fff"), V1Codec.encodeRequest(0x7f, 255))
+        assertEquals(255, V1Codec.decodeResponse(hex("89ff00")).requestId)
+        for (invalid in listOf("890000", "8000080c")) {
+            assertThrows(V1CodecException::class.java) { V1Codec.decodeResponse(hex(invalid)) }
+        }
+    }
+
+    @Test
+    fun fixedErrorMustMatchItsOffendingOpcodeAndRequestId() {
+        for (opcode in listOf(0, 0x0c, 0x70, 0x7f)) {
+            val raw = byteArrayOf(0x80.toByte(), 1, 8, opcode.toByte())
+            val packet = V1Codec.decodeResponse(raw, opcode, 1)
+            assertEquals(V1Status.UNSUPPORTED, packet.status)
+            assertNull(responseCorrelationError(packet, opcode, 1))
+            assertTrue(responseCorrelationError(packet, V1Contract.GET_STATUS, 1) != null)
+            assertThrows(V1CodecException::class.java) { V1Codec.decodeResponse(raw, V1Contract.GET_STATUS, 1) }
+        }
+        assertThrows(V1CodecException::class.java) { V1Codec.decodeResponse(hex("f001020000"), 2, 1) }
     }
 
     @Test
@@ -673,21 +845,17 @@ class DeviceLinkV1Test {
     }
 
     @Test
-    fun unknownOpcodeEnvelopeSurfacesAsUnsupported() = runTest {
+    fun unrelatedUnsupportedEnvelopeRetiresConnection() = runTest {
         val peer = FakeV1Transport { request ->
             byteArrayOf(0x80.toByte(), request[1], V1Status.UNSUPPORTED.wireValue.toByte(), 0x0c)
         }
         val client = V1DeviceLinkClient(peer)
         client.connect(peer.candidates.single().address)
 
-        val failure = try {
-            client.getStatus()
-            error("expected UNSUPPORTED")
-        } catch (error: V1RemoteException) {
-            error
-        }
-
-        assertEquals(V1Status.UNSUPPORTED, failure.status)
+        val failure = runCatching { client.getStatus() }.exceptionOrNull()
+        assertTrue(failure is V1CodecException)
+        assertNull(peer.currentConnection)
+        assertEquals(1, peer.disconnectCount)
         client.close()
     }
 
@@ -967,7 +1135,7 @@ class DeviceLinkV1Test {
     @Test
     fun applicationErrorRequestIdMustMatch() {
         val error = assertThrows(V1CodecException::class.java) {
-            V1Codec.decodeResponse(hex("802b080a"), expectedOpcode = 2, expectedRequestId = 2)
+            V1Codec.decodeResponse(hex("802b080c"), expectedOpcode = 0x0c, expectedRequestId = 2)
         }
         assertEquals(V1CodecErrorKind.MESSAGE, error.kind)
     }
@@ -1177,6 +1345,7 @@ internal class FakeV1Transport(
     override val events: Flow<V1TransportEvent> = eventsOverride ?: mutableEvents
     override var pairingInProgress: Boolean = false
     val requests = mutableListOf<ByteArray>()
+    var retryOnce: Int? = null
     var connectCount = 0
     var disconnectCount = 0
     var connectFailuresRemaining = 0
@@ -1211,8 +1380,15 @@ internal class FakeV1Transport(
         return identity
     }
 
-    override suspend fun exchange(request: ByteArray): ByteArray {
+    override suspend fun exchange(request: ByteArray, beforeWrite: () -> Unit): ByteArray {
+        beforeWrite()
         requests += request.copyOf()
+        if (request.first().toInt() == retryOnce) {
+            retryOnce = null
+            kotlinx.coroutines.delay(50)
+            beforeWrite()
+            requests += request.copyOf()
+        }
         return handler(request.copyOf())
     }
 

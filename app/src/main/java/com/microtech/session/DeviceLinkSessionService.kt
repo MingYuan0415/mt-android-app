@@ -1,6 +1,7 @@
 package com.microtech.session
 
 import android.Manifest
+import android.app.ForegroundServiceStartNotAllowedException
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -16,10 +17,12 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Binder
 import android.os.IBinder
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.microtech.DeviceLinkApplication
 import com.microtech.MainActivity
+import com.microtech.R
 import com.microtech.link.v1.WifiSecurity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -99,16 +102,48 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
                 notificationText = null
                 if (configurationRetentionJob == null) stopSelf()
             }
-            foregroundStarted -> updatePersistentNotification(snapshot)
+            foregroundStarted -> runForegroundOperation { updatePersistentNotification(snapshot) }
             !foregroundRequested -> {
                 foregroundRequested = true
-                ContextCompat.startForegroundService(
-                    this,
-                    Intent(this, DeviceLinkSessionService::class.java)
-                        .setAction(if (pairing) ACTION_PAIRING_ACTIVE else ACTION_KEEP_CONNECTED),
-                )
+                runForegroundOperation {
+                    ContextCompat.startForegroundService(
+                        this,
+                        Intent(this, DeviceLinkSessionService::class.java)
+                            .setAction(if (pairing) ACTION_PAIRING_ACTIVE else ACTION_KEEP_CONNECTED),
+                    )
+                }
             }
         }
+    }
+
+    internal fun runForegroundOperation(action: () -> Unit): Boolean = try {
+        action()
+        true
+    } catch (_: ForegroundServiceStartNotAllowedException) {
+        retentionDenied()
+    } catch (_: SecurityException) {
+        retentionDenied()
+    }
+
+    private fun retentionDenied(): Boolean {
+        foregroundRequested = false
+        if (foregroundStarted) stopForeground(STOP_FOREGROUND_REMOVE)
+        notificationText = null
+        val current = engine.state.value
+        if (current.keepConnected || current.pairing.retainService) {
+            engine.onRetentionDenied()
+            (application as DeviceLinkApplication).retentionNoticePending = true
+            showRetentionNotice()
+        }
+        if (configurationRetentionJob == null) stopSelf()
+        return false
+    }
+
+    private fun showRetentionNotice() {
+        val app = application as DeviceLinkApplication
+        if (!uiForeground || !app.retentionNoticePending) return
+        app.retentionNoticePending = false
+        Toast.makeText(this, R.string.keep_unavailable, Toast.LENGTH_LONG).show()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -117,8 +152,7 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
                 // Satisfy Android's promotion deadline even for a late start. The intent
                 // never changes user preference or resurrects a finished pairing lease.
                 foregroundRequested = false
-                startPersistentNotification()
-                reconcileNotification(engine.state.value)
+                if (runForegroundOperation(::startPersistentNotification)) reconcileNotification(engine.state.value)
             }
             ACTION_RETAIN_CONFIGURATION -> {
                 if (configurationRetentionJob == null && !foregroundStarted) {
@@ -229,6 +263,7 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
     override fun onAppForegrounded(host: DeviceLinkHostState) {
         uiForeground = true
         engine.onAppForegrounded(host)
+        showRetentionNotice()
     }
 
     override fun onAppBackgrounded() {

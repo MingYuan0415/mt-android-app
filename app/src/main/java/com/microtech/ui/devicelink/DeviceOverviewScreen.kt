@@ -47,7 +47,7 @@ internal fun DeviceOverviewScreen(
     val pairing = pairingPresentation(state.pairing, state.connectionPhase)
     val name = selectedDeviceLabel(state)
     val waiting = connection.canCancel
-    val connected = state.connected && ready
+    val connected = state.canControlDevice && ready
     val scene = when {
         connected -> Scene.DEVICE
         waiting -> Scene.PAIR

@@ -98,6 +98,9 @@
     <string name="open_warning">这是一个开放网络，传输可能不安全。</string>
     <string name="switch_warning">更换网络时，设备会短暂断开当前 Wi-Fi。</string>
     <string name="switch_wifi">切换网络</string>
+    <string name="confirm_switch">设备已连上 Wi-Fi</string>
+    <string name="confirm_switch_hint">尚未保存新网络。如需切换，请重新确认网络信息。</string>
+    <string name="review_switch">重新确认网络</string>
     <string name="pending">连接结果待确认</string>
     <string name="success">设备已连接 Wi-Fi</string>
     <string name="saving">正在保存网络配置</string>
@@ -117,6 +120,8 @@
     <string name="preferences">连接偏好</string>
     <string name="keep">后台保持连接</string>
     <string name="keep_hint">离开 App 后保持连接，并显示通知。</string>
+    <string name="keep_permission_denied">未获得通知权限，无法在后台保持连接。可在系统设置中允许通知后重试。</string>
+    <string name="keep_unavailable">系统未允许后台连接。请保持 App 在前台，并检查蓝牙权限后重试。</string>
     <string name="device">设备</string>
     <string name="replace_hint">将断开连接并清除 App 中的设备选择。请在设备上解除手机绑定，并在系统蓝牙设置中取消已有配对，再返回重新添加设备。</string>
     <string name="open_settings">打开设置</string>

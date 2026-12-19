@@ -84,6 +84,7 @@ class DeviceLinkHomeScreenTest {
         var onGetOperation: () -> Unit = {}
         var onAckOperation: (Long) -> Unit = {}
         var onProvisionWifi: (String, String, WifiSecurity, Boolean) -> Boolean = { _, _, _, _ -> true }
+        var onDismissProvision: () -> Unit = {}
         var onSelectWifiNetwork: (String, WifiSecurity) -> Unit = { _, _ -> }
         var onClearWifiNetworkSelection: () -> Unit = {}
         var onClearError: () -> Unit = {}
@@ -118,6 +119,7 @@ class DeviceLinkHomeScreenTest {
                     onGetOperation = callbacks.onGetOperation,
                     onAckOperation = callbacks.onAckOperation,
                     onProvisionWifi = callbacks.onProvisionWifi,
+                    onDismissProvision = callbacks.onDismissProvision,
                     onSelectWifiNetwork = callbacks.onSelectWifiNetwork,
                     onClearWifiNetworkSelection = callbacks.onClearWifiNetworkSelection,
                     onClearError = callbacks.onClearError,
@@ -131,6 +133,7 @@ class DeviceLinkHomeScreenTest {
         devices: List<V1DeviceCandidate> = emptyList(),
     ): DeviceLinkSessionState = DeviceLinkSessionState(
         connected = true,
+        pairing = V1PairingState(V1PairingPhase.AUTHENTICATED, authorizationId = "original"),
         selectedDeviceAddress = address,
         devices = devices,
         wifi = wifi,
@@ -193,6 +196,25 @@ class DeviceLinkHomeScreenTest {
     }
 
     @Test
+    fun replacingPairingOnTheSameDeviceClearsManualCredentials() {
+        val snapshot = androidx.compose.runtime.mutableStateOf(connectedState())
+        render(snapshot.value) { snapshot.value }
+        manual()
+        composeRule.onNodeWithTag("wifi-ssid").performTextInput("Studio")
+        composeRule.onNodeWithTag("wifi-password").performTextInput("password")
+        composeRule.runOnIdle {
+            snapshot.value = snapshot.value.copy(pairing = V1PairingState(V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION))
+        }
+        composeRule.onNodeWithTag("wifi-submit").assertIsNotEnabled()
+        composeRule.runOnIdle {
+            snapshot.value = connectedState().copy(pairing = V1PairingState(V1PairingPhase.AUTHENTICATED, authorizationId = "new"))
+        }
+        for (tag in listOf("wifi-ssid", "wifi-password")) {
+            composeRule.onNodeWithTag(tag).assert(emptyInput)
+        }
+    }
+
+    @Test
     fun changedWifiStateKeepsInputUntilSwitchIsConfirmed() {
         val snapshot = androidx.compose.runtime.mutableStateOf(connectedState())
         val attempts = mutableListOf<Boolean>()
@@ -213,6 +235,36 @@ class DeviceLinkHomeScreenTest {
         click("wifi-submit")
         assertEquals(listOf(false, true), attempts)
         composeRule.onNodeWithTag("result").assertIsDisplayed()
+    }
+
+    @Test
+    fun queuedSwitchKeepsOpenNetworkAndRequiresAnotherTapBeforeSaving() {
+        val snapshot = androidx.compose.runtime.mutableStateOf(connectedState())
+        val attempts = mutableListOf<Boolean>()
+        render(snapshot.value, callbacks = TestCallbacks().apply {
+            onProvisionWifi = { ssid, password, security, switching ->
+                assertEquals("Studio", ssid)
+                assertEquals("", password)
+                assertEquals(WifiSecurity.OPEN, security)
+                attempts += switching
+                snapshot.value = connectedState(saved).copy(provisioning = WifiProvision(
+                    ssid, ProvisionStage.CONFIRM_SWITCH, security = security,
+                ))
+                true
+            }
+            onDismissProvision = { snapshot.value = snapshot.value.copy(provisioning = null) }
+        }) { snapshot.value }
+        manual()
+        composeRule.onNodeWithTag("wifi-ssid").performTextInput("Studio")
+        click("secure-switch")
+        click("wifi-submit")
+        composeRule.onNodeWithText("尚未保存新网络", substring = true).assertExists()
+        click("review-switch")
+        composeRule.onNodeWithTag("wifi-password").assertDoesNotExist()
+        composeRule.onNodeWithText("更换网络时", substring = true).performScrollTo().assertIsDisplayed()
+        assertEquals(listOf(false), attempts)
+        click("wifi-submit")
+        assertEquals(listOf(false, true), attempts)
     }
 
     @Test
@@ -292,11 +344,20 @@ class DeviceLinkHomeScreenTest {
     @Test
     fun networkListScansOnceAndDoesNotRescanOnBack() {
         var scans = 0
-        render(connectedState(), callbacks = TestCallbacks().apply { onStartScan = { scans++ } })
+        val snapshot = androidx.compose.runtime.mutableStateOf(connectedState())
+        render(snapshot.value, callbacks = TestCallbacks().apply {
+            onStartScan = {
+                scans++
+                snapshot.value = snapshot.value.copy(wifiSelection = WifiNetworkSelectionState(phase = WifiScanPhase.COMPLETE))
+            }
+        }) { snapshot.value }
         manual()
         composeRule.onNodeWithTag("back").performClick()
         composeRule.onAllNodesWithTag("wifi-scan").assertCountEquals(1)
         assertEquals(1, scans)
+        composeRule.runOnIdle { snapshot.value = connectedState() }
+        composeRule.waitForIdle()
+        assertEquals(2, scans)
     }
 
     @Test
@@ -316,6 +377,29 @@ class DeviceLinkHomeScreenTest {
         click("nav-wifi")
         composeRule.onNodeWithText("上次扫描结果").assertExists()
         composeRule.onNodeWithText("Home").assertExists()
+    }
+
+    @Test
+    fun recoveredNetworksStayReadOnlyAndRejectedScanRequiresManualRetry() {
+        val history = WifiNetworkSelectionState(networks = listOf(home))
+        val snapshot = androidx.compose.runtime.mutableStateOf(connectedState().copy(wifiSelection = history))
+        var scans = 0
+        render(snapshot.value, callbacks = TestCallbacks().apply {
+            onStartScan = {
+                scans++
+                snapshot.value = snapshot.value.copy(wifiSelection = history.copy(phase = WifiScanPhase.INTERRUPTED))
+            }
+        }) { snapshot.value }
+        click("nav-wifi")
+        composeRule.onNodeWithText("上次扫描结果").assertExists()
+        composeRule.onNodeWithTag("network").assertIsNotEnabled()
+        composeRule.runOnIdle { snapshot.value = snapshot.value.copy(busy = true) }
+        composeRule.waitForIdle()
+        composeRule.runOnIdle { snapshot.value = snapshot.value.copy(busy = false) }
+        composeRule.waitForIdle()
+        assertEquals(1, scans)
+        click("wifi-scan")
+        assertEquals(2, scans)
     }
 
     @Test
@@ -465,6 +549,28 @@ class DeviceLinkHomeScreenTest {
     }
 
     @Test
+    fun whitespaceOnlyNetworkNameRemainsSelectableAndUnchanged() {
+        val spaces = "  "
+        val network = V1ScanNetwork(spaces.encodeToByteArray(), WifiSecurity.OPEN, -45)
+        val snapshot = androidx.compose.runtime.mutableStateOf(connectedState().copy(
+            wifiSelection = WifiNetworkSelectionState(networks = listOf(network), phase = WifiScanPhase.COMPLETE),
+        ))
+        var sent: String? = null
+        render(snapshot.value, callbacks = TestCallbacks().apply {
+            onSelectWifiNetwork = { ssid, security ->
+                snapshot.value = snapshot.value.copy(wifiSelection = snapshot.value.wifiSelection.copy(
+                    selectedSsid = ssid, selectedSecurity = security,
+                ))
+            }
+            onProvisionWifi = { ssid, _, _, _ -> sent = ssid; true }
+        }) { snapshot.value }
+        click("nav-wifi")
+        composeRule.onNodeWithText("空白网络名（2 个字符）").performScrollTo().performClick()
+        click("wifi-submit")
+        assertEquals(spaces, sent)
+    }
+
+    @Test
     fun clearingAllNetworksRequiresConfirmation() {
         var count = 0
         render(connectedState(saved), callbacks = TestCallbacks().apply { onForget = { count++ } })
@@ -472,6 +578,9 @@ class DeviceLinkHomeScreenTest {
         click("forget")
         composeRule.onNodeWithText("所有已保存", substring = true).assertExists()
         assertEquals(0, count)
+        composeRule.onNodeWithTag("cancel").performClick()
+        assertEquals(0, count)
+        click("forget")
         composeRule.onNodeWithTag("confirm").performClick()
         assertEquals(1, count)
     }

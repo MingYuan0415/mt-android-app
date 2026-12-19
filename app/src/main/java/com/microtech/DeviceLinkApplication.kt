@@ -15,6 +15,8 @@ open class DeviceLinkApplication : Application() {
         V1DeviceLinkClient(V1BleTransport(this))
     }
 
+    internal var retentionNoticePending = false
+
     val preferredDeviceStore: PreferredDeviceStore by lazy {
         SharedPreferencesDeviceStore(getSharedPreferences("device_link_preferences", MODE_PRIVATE))
     }

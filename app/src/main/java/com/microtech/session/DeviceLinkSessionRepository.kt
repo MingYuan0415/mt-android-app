@@ -23,6 +23,12 @@ interface DeviceLinkSessionActions {
     fun setKeepConnected(enabled: Boolean)
     fun retryWeather()
     fun setWeatherSharing(address: String, enabled: Boolean)
+    fun completeWeatherPermission(authorizationId: String, granted: Boolean) {
+        val snapshot = state.value
+        if (snapshot.canControlDevice && snapshot.pairing.authorizationId == authorizationId) {
+            snapshot.selectedDeviceAddress?.let { setWeatherSharing(it, granted) }
+        }
+    }
     fun beginBondReplacement()
     fun refresh()
     fun startWifiScan()

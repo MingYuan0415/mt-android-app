@@ -11,8 +11,8 @@ The first connection requires selection. Successful synchronization saves the ad
 | Transition | Behavior |
 | --- | --- |
 | Ordinary background | Cancel work and disconnect |
-| System pairing | Defer background disconnect during the [pairing deadline](../link/ble/README.md). Keep the service through initial synchronization. Returning to foreground cancels the deferred disconnect |
-| Keep connected | Available after synchronization. A foreground service and notification retain the session across unbind. Backgrounding pauses polling and stops reconnection. Background link loss or exhausted foreground retries end retention |
+| System pairing | Defer background disconnect during the [pairing deadline](../link/ble/README.md). Keep the service through initial synchronization. Returning to foreground cancels the deferred disconnect. Retiring the connection releases temporary retention even if the disconnect event arrives later |
+| Keep connected | Available after synchronization. A foreground service and notification retain the session across unbind. Backgrounding pauses polling and stops reconnection. Background link loss or exhausted foreground retries end retention. If Android denies startup or promotion, cancel retention and show a retry hint in the foreground |
 | Configuration change | Retain the service for up to five seconds for UI rebind. An active foreground service can outlive that window |
 | Bluetooth off or permission loss | Clear keep-connected and tear down the link |
 | Event stream ends | Close the client and offer retry. Replace the engine and its in-memory history while keeping the repository and StateFlow. Restore the saved device when available |
@@ -20,7 +20,7 @@ The first connection requires selection. Successful synchronization saves the ad
 
 ## Concurrency and recovery
 
-The engine serializes work. When both mutexes are needed, session work precedes the connection lock. Only the current address and connection generation can change the live [operation slot](DeviceOperationState.kt). Late results can update history for their device. Reconnection reads info, operation and status before enabling commands. Eligible foreground losses retry after 500, 1,000 and 2,000 ms.
+The engine serializes work. When both mutexes are needed, session work precedes the connection lock. Only the current address and connection generation can change the live [operation slot](DeviceOperationState.kt). Late results can update history only for the last generation of a known device. Only scans submitted under the current pairing on this connection can produce selectable networks. Recovered results are acknowledged but remain read-only. After a rejected scan, retry is manual. Explicit bond replacement discards the device’s history and selection; re-pairing on the same link makes earlier scans read-only. Reconnection reads info, operation and status before enabling commands. Eligible foreground losses retry after 500, 1,000 and 2,000 ms.
 
 - After ACCEPTED, wait five seconds for an indication before querying. After ACTIVE or a busy ACK, query after one second, then two, then five seconds repeatedly. Delays leave the command channel free for read-only queries. Concurrent queries share one exchange.
 - Stop automatic queries after 420 seconds of foreground recovery or on a query error. Keep the slot occupied and offer a manual query. Elapsed time alone cannot determine the device outcome. A busy submission queries the existing slot without resubmitting.
@@ -30,15 +30,15 @@ The engine serializes work. When both mutexes are needed, session work precedes 
 
 [Weather location](WeatherLocation.kt) stores the sharing choice and pending clear per device. After consent and synchronization, a foreground connection uses the newest valid approximate location from the system cache. If none qualifies, it requests fused and network locations concurrently and takes the first valid result within 15 seconds. It requests GPS only when neither provider is enabled. Both cached and live fixes must be at most two minutes old. The app does not persist coordinates.
 
-Wi-Fi commands remain available during lookup. The engine checks the connection generation, permission and consent before sending. Backgrounding or switching devices cancels the lookup.
+Wi-Fi commands remain available during lookup. A permission result applies only to the synchronized pairing that requested it. The engine checks connection, pairing revision, foreground state, permission and consent before each position write. Backgrounding or switching devices cancels the lookup. A missing, rejected or stale bond and a new pairing invalidate previous sharing consent, preserving any pending clear.
 
 A temporary location failure leaves the device location intact. Resume retries a missing fix. Settings can request a new fix or retry a pending clear. Declining sharing or location permission, disabling sharing or losing permission queues a clear even if Android has no saved choice for the device. Opening the permission prompt leaves the device location intact. Only a successful response completes the clear. An offline or failed clear is retried on reconnection. If a location write breaks the transport, the immediate recovery restores Wi-Fi controls and leaves the interrupted write for a manual retry or the next connection.
 
 ## Wi-Fi provisioning
 
-One user confirmation starts [provisioning](WifiProvision.kt). If the device came online before submission, require the switch warning and confirmation before saving. Save the profile first. If the user agreed to switch and the device is still connected, disconnect Wi-Fi before connecting. Each step waits for a matching successful operation, refreshed status and an OK response to ACK_OPERATION. NOT_FOUND on a query or ACK clears the local slot and stops the sequence.
+One user confirmation starts [provisioning](WifiProvision.kt). Recheck Wi-Fi state under the command lock before each write. If the device came online while waiting, require switch confirmation before saving. Save the profile first. If the user agreed to switch and the device is still connected, disconnect Wi-Fi before connecting. Each step waits for a matching successful operation, refreshed status and an OK response to ACK_OPERATION. NOT_FOUND on a query or ACK clears the local slot and stops the sequence.
 
-The reported profile can differ from a live link after saving. Only a successful CONNECT with a matching connected snapshot completes setup. A different profile reports fallback. Backgrounding or link loss stops automatic advancement. A query can recover an outstanding operation without repeating the write.
+The reported profile can differ from a live link after saving. Only a successful CONNECT with a matching connected snapshot completes setup. A different profile reports fallback. Backgrounding, link loss or re-pairing stops automatic advancement. After re-pairing, a new submission requires user confirmation. A query can recover an outstanding operation without repeating the write.
 
 ## Test boundary
 

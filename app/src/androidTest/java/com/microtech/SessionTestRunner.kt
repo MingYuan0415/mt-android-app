@@ -32,12 +32,18 @@ internal class TestTransport : V1Transport {
     override val events = channel.receiveAsFlow()
     val identity = V1ConnectionIdentity("00:11:22:33:44:55", 1)
     val commands = LinkedBlockingQueue<Int>()
-    override suspend fun discoverDevices() = listOf(V1DeviceCandidate("00:11:22:33:44:55", "Test", -42, false))
+    var discoveryCount = 0
+        private set
+    override suspend fun discoverDevices(): List<V1DeviceCandidate> {
+        discoveryCount++
+        return listOf(V1DeviceCandidate(identity.address, "Test", -42, false))
+    }
     override suspend fun connect(address: String, requireBond: Boolean) = identity
     override suspend fun disconnect() = Unit
     override fun close() = closed.countDown()
 
-    override suspend fun exchange(request: ByteArray): ByteArray {
+    override suspend fun exchange(request: ByteArray, beforeWrite: () -> Unit): ByteArray {
+        beforeWrite()
         val opcode = request[0].toInt()
         commands.add(opcode)
         val result = when (opcode) {

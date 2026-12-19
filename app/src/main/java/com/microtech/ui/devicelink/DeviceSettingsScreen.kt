@@ -1,8 +1,6 @@
 package com.microtech.ui.devicelink
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -23,21 +21,21 @@ import com.microtech.session.*
 internal fun DeviceSettingsScreen(state: DeviceLinkSessionState, go: (String) -> Unit,
     keep: (Boolean) -> Unit, bluetooth: () -> Unit, weather: (Boolean) -> Unit, retryWeather: () -> Unit,
     replace: () -> Unit) {
-    var confirm by remember { mutableStateOf(false) }
+    var confirm by remember(state.pairing.authorizationId) { mutableStateOf(false) }
     Page("settings-screen") {
         GroupTitle(stringResource(R.string.preferences))
         Panel {
             if (state.connected) {
                 ToggleRow(stringResource(R.string.keep), state.keepConnected, "keep-connected-switch",
-                    enabled = state.keepConnected || !state.busy, detail = stringResource(R.string.keep_hint), change = keep)
+                    enabled = state.keepConnected || state.canControlDevice && !state.busy, detail = stringResource(R.string.keep_hint), change = keep)
             }
             val sharing = state.weatherSharing == WeatherSharing.ON
             val clearing = state.weatherSharing == WeatherSharing.CLEAR_PENDING
             if (state.selectedDeviceAddress != null && (state.connected || sharing || clearing)) {
                 ToggleRow(stringResource(R.string.weather_share), sharing,
-                    "weather-switch", enabled = state.connected || sharing,
+                    "weather-switch", enabled = state.canControlDevice || sharing,
                     detail = stringResource(weatherDetail(state)), change = weather)
-                if (state.connected && (sharing || clearing) && state.weatherUpdate != WeatherUpdate.SYNCING) {
+                if (state.canControlDevice && (sharing || clearing) && state.weatherUpdate != WeatherUpdate.SYNCING) {
                     Link(stringResource(if (clearing) R.string.weather_retry_clear else R.string.weather_update),
                         "weather-retry", onClick = retryWeather)
                 }
@@ -71,10 +69,10 @@ private fun weatherDetail(state: DeviceLinkSessionState): Int = when {
 
 @Composable
 internal fun WeatherConsentDialog(choose: (Boolean) -> Unit) {
-    AlertDialog(
-        onDismissRequest = { choose(false) },
-        title = { Text(stringResource(R.string.weather_title)) },
-        text = { Text(stringResource(R.string.weather_consent), Modifier.verticalScroll(rememberScrollState())) },
+    MessageDialog(
+        title = stringResource(R.string.weather_title),
+        message = stringResource(R.string.weather_consent),
+        onDismiss = { choose(false) },
         confirmButton = {
             TextButton({ choose(true) }, Modifier.testTag("weather-allow")) { Text(stringResource(R.string.weather_allow)) }
         },

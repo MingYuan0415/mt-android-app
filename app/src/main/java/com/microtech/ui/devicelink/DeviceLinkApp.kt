@@ -60,8 +60,14 @@ fun DeviceLinkApp(
     }
     // The activity unbinds while system settings cover it. Preserve navigation, never passwords.
     pages.SaveableStateProvider("pages") {
+        val displayed = state
+        fun samePairing(): Boolean {
+            val current = session.state.value
+            return displayed.selectedDeviceAddress == current.selectedDeviceAddress &&
+                displayed.pairing.authorizationId == current.pairing.authorizationId
+        }
         DeviceLinkHomeScreen(
-            state = state,
+            state = displayed,
             hostState = hostState,
             onOpenHostSettings = onOpenHostSettings,
             onOpenBondSettings = {
@@ -71,23 +77,27 @@ fun DeviceLinkApp(
             onOpenPairingSettings = onOpenPairingSettings,
             onConnect = session::connectSelected,
             onConnectDevice = session::connect,
-            onConnectWifi = session::connectWifi,
-            onDisconnectWifi = session::disconnectWifi,
-            onForget = session::forget,
+            onConnectWifi = { if (samePairing()) session.connectWifi() },
+            onDisconnectWifi = { if (samePairing()) session.disconnectWifi() },
+            onForget = { if (samePairing()) session.forget() },
             onGetOperation = session::getOperation,
             onAckOperation = session::ackOperation,
             onStartDeviceScan = session::startDeviceScan,
             onRefresh = session::refresh,
-            onStartScan = session::startWifiScan,
-            onSelectWifiNetwork = session::selectWifiNetwork,
+            onStartScan = { if (samePairing()) session.startWifiScan() },
+            onSelectWifiNetwork = { ssid, security -> if (samePairing()) session.selectWifiNetwork(ssid, security) },
             onClearWifiNetworkSelection = session::clearWifiNetworkSelection,
             onRetryWeather = session::retryWeather,
-            onWeatherSharing = onSetWeatherSharing ?: session::setWeatherSharing,
+            onWeatherSharing = { address, enabled ->
+                if (samePairing()) (onSetWeatherSharing ?: session::setWeatherSharing)(address, enabled)
+            },
             onKeepConnected = { enabled ->
-                onSetKeepConnected?.invoke(enabled) ?: session.setKeepConnected(enabled)
+                if (samePairing()) (onSetKeepConnected ?: session::setKeepConnected)(enabled)
             },
             onDisconnectSession = session::disconnect,
-            onProvisionWifi = session::provisionWifi,
+            onProvisionWifi = { ssid, password, security, switching ->
+                samePairing() && session.provisionWifi(ssid, password, security, switching)
+            },
             onDismissProvision = session::dismissProvision,
             onClearError = session::clearError,
         )

@@ -68,7 +68,9 @@ data class DeviceLinkSessionState(
     val error: String? = null,
     val lastCommand: String? = null,
 ) {
-    val canStartWifi: Boolean get() = connected && !busy && operationPhase == DeviceOperationPhase.IDLE &&
+    val canControlDevice: Boolean get() = connected && pairing.phase == V1PairingPhase.AUTHENTICATED
+
+    val canStartWifi: Boolean get() = canControlDevice && !busy && operationPhase == DeviceOperationPhase.IDLE &&
         provisioning?.running != true && when (wifi?.state) {
             WifiState.IDLE, WifiState.ERROR, WifiState.CONNECTED -> true
             else -> false

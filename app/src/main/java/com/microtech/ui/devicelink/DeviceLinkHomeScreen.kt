@@ -60,7 +60,8 @@ fun DeviceLinkHomeScreen(
     val route = entry?.destination?.route ?: "home"
     val ready = hostState.bluetoothPermissionGranted && hostState.bluetoothEnabled
     var configureAfterPairing by rememberSaveable { mutableStateOf<String?>(null) }
-    var retrySsid by remember(state.selectedDeviceAddress) { mutableStateOf("") }
+    val authorization = state.pairing.authorizationId
+    var retryNetwork by remember(state.selectedDeviceAddress, authorization) { mutableStateOf<WifiProvision?>(null) }
     val go: (String) -> Unit = { target -> nav.navigate(target) { launchSingleTop = true } }
     val home: () -> Unit = { nav.popBackStack("home", false) }
     val discover: () -> Unit = {
@@ -100,8 +101,10 @@ fun DeviceLinkHomeScreen(
         }
     }
     val address = state.selectedDeviceAddress
-    var askWeather by rememberSaveable(address) { mutableStateOf(false) }
-    if (address != null && state.connected && (askWeather || state.weatherSharing == WeatherSharing.ASK)) {
+    var askWeather by rememberSaveable(address, authorization) { mutableStateOf(false) }
+    if (address != null && state.canControlDevice &&
+        (askWeather || state.weatherSharing == WeatherSharing.ASK)
+    ) {
         WeatherConsentDialog { enabled ->
             askWeather = false
             onWeatherSharing(address, enabled)
@@ -187,15 +190,15 @@ fun DeviceLinkHomeScreen(
                 }
                 composable("networks") {
                     NetworkList(state, retry, onStartScan, onGetOperation, onRefresh) { network ->
-                        retrySsid = ""
+                        retryNetwork = null
                         if (network == null) onClearWifiNetworkSelection()
                         else onSelectWifiNetwork(network.ssid.decodeToString(), network.security)
                         go("credentials")
                     }
                 }
                 composable("credentials") {
-                    key(state.selectedDeviceAddress) {
-                        Credentials(state, retry, retrySsid) { ssid, password, security, switching ->
+                    key(state.selectedDeviceAddress, authorization) {
+                        Credentials(state, retry, retryNetwork) { ssid, password, security, switching ->
                             val started = onProvisionWifi(ssid, password, security, switching)
                             if (started) nav.navigate("result") { popUpTo("home") }
                             started
@@ -205,8 +208,10 @@ fun DeviceLinkHomeScreen(
                 composable("result") {
                     BackHandler(onBack = exitResult)
                     ProvisionResult(state, retry, onGetOperation, networks, exitResult, {
-                        retrySsid = state.provisioning?.ssid.orEmpty()
-                        if (state.wifiSelection.selectedSecurity == WifiSecurity.OPEN) onClearWifiNetworkSelection()
+                        retryNetwork = state.provisioning
+                        if (state.provisioning?.stage != ProvisionStage.CONFIRM_SWITCH &&
+                            state.wifiSelection.selectedSecurity == WifiSecurity.OPEN
+                        ) onClearWifiNetworkSelection()
                         onDismissProvision()
                         nav.navigate("credentials") { popUpTo("home") }
                     }, review = {

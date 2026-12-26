@@ -7,6 +7,8 @@ data class PreferredDevice(val address: String, val name: String?)
 
 interface PreferredDeviceStore {
     var device: PreferredDevice?
+    fun keepConnected(peer: String): Boolean
+    fun setKeepConnected(peer: String, enabled: Boolean)
 }
 
 internal class SharedPreferencesDeviceStore(
@@ -20,6 +22,14 @@ internal class SharedPreferencesDeviceStore(
                 putString(NAME, value?.name)
             }
         }
+
+    override fun keepConnected(peer: String) = preferences.getBoolean("keep_connected.$peer", false)
+
+    override fun setKeepConnected(peer: String, enabled: Boolean) {
+        preferences.edit {
+            if (enabled) putBoolean("keep_connected.$peer", true) else remove("keep_connected.$peer")
+        }
+    }
 
     private companion object {
         const val ADDRESS = "preferred_device_address"

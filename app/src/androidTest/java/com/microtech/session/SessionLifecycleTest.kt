@@ -25,13 +25,23 @@ import com.microtech.FailureScreenshot
 import com.microtech.MainActivity
 import com.microtech.SessionTestApplication
 import com.microtech.TestTransport
+import com.microtech.link.network.NetworkControl
+import com.microtech.link.network.NetworkRoute
+import com.microtech.link.network.NetworkSnapshot
+import com.microtech.link.stream.DeviceStream
+import com.microtech.link.stream.StreamEndpoint
+import com.microtech.link.stream.StreamInfo
+import com.microtech.link.stream.StreamPurpose
 import com.microtech.link.v1.V1Codec
 import com.microtech.link.v1.V1DisconnectReason
 import com.microtech.link.v1.V1TransportEvent
 import com.microtech.storage.PreferredDevice
 import com.microtech.storage.SharedPreferencesDeviceStore
+import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -56,6 +66,11 @@ class SessionLifecycleTest {
     private val app = ApplicationProvider.getApplicationContext<SessionTestApplication>()
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val intent = Intent(app, DeviceLinkSessionService::class.java)
+
+    @After
+    fun clearTestRetention() {
+        app.preferredDeviceStore.setKeepConnected("00:11:22:33:44:55", false)
+    }
 
     private fun nextClient(): TestTransport = checkNotNull(app.clients.poll(8, TimeUnit.SECONDS))
 
@@ -397,6 +412,64 @@ class SessionLifecycleTest {
                 app.preferredDeviceStore.device = null
             }
         }
+    }
+
+    @Test
+    fun reconnectRestoresTogglesAndNotificationOnlyForTheSameBinding() {
+        val original = UUID.randomUUID()
+        val other = UUID.randomUUID()
+        val notifications = app.getSystemService(NotificationManager::class.java)
+        var generation = 0
+        fun connect(binding: UUID, expected: Boolean, changeTo: Boolean? = null) {
+            lateinit var peer: TestTransport
+            withBinding { binder ->
+                val session = binder.repository()
+                peer = nextClient()
+                instrumentation.runOnMainSync {
+                    peer.streamEndpoint = SharingEndpoint(binding, ++generation)
+                    if (generation == 1) session.connectTestDevice() else session.onAppForegrounded(DeviceLinkHostState())
+                    val sharing = session.network.state.value
+                    assertEquals(binding, sharing.binding)
+                    assertEquals(expected, session.state.value.keepConnected)
+                    assertEquals(expected, sharing.enabled)
+                    assertEquals(!expected, sharing.allowMetered)
+                    if (changeTo != null) {
+                        session.setKeepConnected(changeTo)
+                        session.network.setEnabled(binding, changeTo)
+                        session.network.setAllowMetered(binding, !changeTo)
+                    }
+                }
+                awaitNotification(notifications, visible = changeTo ?: expected)
+                instrumentation.runOnMainSync { session.disconnect() }
+                awaitNotification(notifications, visible = false)
+                assertNull(session.network.state.value.binding)
+            }
+            assertTrue(peer.closed.await(8, TimeUnit.SECONDS))
+        }
+        ActivityScenario.launch(ComponentActivity::class.java).use {
+            try {
+                connect(original, expected = false, changeTo = true)
+                connect(original, expected = true)
+                connect(other, expected = false)
+                connect(original, expected = true, changeTo = false)
+                connect(original, expected = false)
+            } finally {
+                app.stopService(intent)
+                app.preferredDeviceStore.device = null
+                app.preferredDeviceStore.setKeepConnected(original.toString(), false)
+                app.getSharedPreferences("network_sharing", Context.MODE_PRIVATE).edit()
+                    .remove("$original.enabled").remove("$original.metered").apply()
+            }
+        }
+    }
+
+    private class SharingEndpoint(binding: UUID, generation: Int) : StreamEndpoint, NetworkControl {
+        override val info = StreamInfo(239, 5)
+        override val network: NetworkControl get() = this
+        override val snapshots = MutableStateFlow(NetworkSnapshot(binding, generation, 0, NetworkRoute.WIFI, false, false))
+        override suspend fun write(value: ByteArray) = Unit
+        override suspend fun <T> withStream(purpose: StreamPurpose, use: suspend (DeviceStream) -> T): T =
+            error("No stream requested")
     }
 
     @Test

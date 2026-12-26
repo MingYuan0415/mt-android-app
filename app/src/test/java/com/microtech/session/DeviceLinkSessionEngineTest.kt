@@ -41,7 +41,10 @@ class DeviceLinkSessionEngineTest {
         client: V1DeviceLinkClient,
         store: PreferredDeviceStore = TestPreferredDeviceStore(),
         weather: TestWeather = TestWeather(),
-    ) = DeviceLinkSessionEngine(client, store, weather, dispatcher) { dispatcher.scheduler.currentTime }.also(engines::add)
+        canPostNotifications: () -> Boolean = { true },
+    ) = DeviceLinkSessionEngine(client, store, weather, dispatcher, canPostNotifications) {
+        dispatcher.scheduler.currentTime
+    }.also(engines::add)
 
     private fun DeviceLinkSessionEngine.openSession(host: DeviceLinkHostState) {
         onAppForegrounded(host)
@@ -1587,7 +1590,7 @@ class DeviceLinkSessionEngineTest {
     }
 
     @Test
-    fun backgroundLossStopsRetentionUntilForegroundReconnects() = runTest(dispatcher) {
+    fun backgroundLossStopsRetentionAndForegroundReconnectRestoresIt() = runTest(dispatcher) {
         with(Recovery()) {
             engine.setKeepConnected(true)
             engine.onAppBackgrounded()
@@ -1599,9 +1602,89 @@ class DeviceLinkSessionEngineTest {
             engine.onAppForegrounded(DeviceLinkHostState())
             runCurrent()
             assertTrue(state.connected)
-            assertFalse(state.keepConnected)
+            assertTrue(state.keepConnected)
             assertEquals(2, peer.connectCount)
         }
+    }
+
+    @Test
+    fun retentionRestoresOnlyAfterSyncAndUserOptOutSurvivesRestart() = runTest(dispatcher) {
+        val store = TestPreferredDeviceStore()
+        val first = newEngine(V1DeviceLinkClient(FakeV1Transport { readyResponse(it) }), store)
+        first.openSession(DeviceLinkHostState())
+        first.setKeepConnected(true)
+        first.disconnect()
+        assertFalse(first.state.value.keepConnected)
+        first.close()
+
+        val status = CompletableDeferred<Unit>()
+        val peer = FakeV1Transport { request ->
+            if (request.first().toInt() == V1Contract.GET_STATUS) status.await()
+            readyResponse(request)
+        }
+        val next = newEngine(V1DeviceLinkClient(peer), store)
+        next.onAppForegrounded(DeviceLinkHostState())
+        runCurrent()
+        assertFalse(next.state.value.keepConnected)
+        status.complete(Unit)
+        runCurrent()
+        assertTrue(next.state.value.keepConnected)
+        next.setKeepConnected(false)
+        next.close()
+
+        val last = newEngine(V1DeviceLinkClient(FakeV1Transport { readyResponse(it) }), store)
+        last.onAppForegrounded(DeviceLinkHostState())
+        runCurrent()
+        assertTrue(last.state.value.connected)
+        assertFalse(last.state.value.keepConnected)
+    }
+
+    @Test
+    fun notificationDenialSuspendsRetentionWithoutForgettingTheChoice() = runTest(dispatcher) {
+        var allowed = true
+        val peer = FakeV1Transport { readyResponse(it) }
+        val engine = newEngine(V1DeviceLinkClient(peer), canPostNotifications = { allowed })
+        engine.openSession(DeviceLinkHostState())
+        engine.setKeepConnected(true)
+        engine.onRetentionDenied()
+        assertFalse(engine.state.value.keepConnected)
+        for (permission in listOf(false, true)) {
+            allowed = permission
+            engine.onHostStateChanged(DeviceLinkHostState(bluetoothEnabled = false))
+            runCurrent()
+            engine.onHostStateChanged(DeviceLinkHostState())
+            runCurrent()
+            assertTrue(engine.state.value.connected)
+            assertEquals(permission, engine.state.value.keepConnected)
+        }
+    }
+
+    @Test
+    fun controlOnlyPeersKeepSeparateChoicesAndReplacementClearsTheSelectedOne() = runTest(dispatcher) {
+        val first = V1DeviceCandidate("00:11:22:33:44:55", "First", -40, true)
+        val second = V1DeviceCandidate("00:11:22:33:44:66", "Second", -45, true)
+        val peer = FakeV1Transport(candidates = listOf(first, second)) { readyResponse(it) }
+        val engine = newEngine(V1DeviceLinkClient(peer))
+        engine.onAppForegrounded(DeviceLinkHostState())
+        engine.startDeviceScan()
+        runCurrent()
+        engine.connect(first.address)
+        runCurrent()
+        engine.setKeepConnected(true)
+        engine.connect(second.address)
+        runCurrent()
+        assertFalse(engine.state.value.keepConnected)
+        engine.connect(first.address)
+        runCurrent()
+        assertTrue(engine.state.value.keepConnected)
+        engine.beginBondReplacement()
+        runCurrent()
+        engine.startDeviceScan()
+        runCurrent()
+        engine.connect(first.address)
+        runCurrent()
+        assertTrue(engine.state.value.connected)
+        assertFalse(engine.state.value.keepConnected)
     }
 
     @Test
@@ -2701,7 +2784,13 @@ class DeviceLinkSessionEngineTest {
 
     private class TestPreferredDeviceStore(
         override var device: PreferredDevice? = null,
-    ) : PreferredDeviceStore
+    ) : PreferredDeviceStore {
+        private val retained = mutableSetOf<String>()
+        override fun keepConnected(peer: String) = peer in retained
+        override fun setKeepConnected(peer: String, enabled: Boolean) {
+            if (enabled) retained.add(peer) else retained.remove(peer)
+        }
+    }
 
     private fun FakeV1Transport.requireConnection(): V1ConnectionIdentity =
         currentConnection ?: error("missing test connection")

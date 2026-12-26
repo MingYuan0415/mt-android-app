@@ -64,15 +64,19 @@ class FileSessionHardwareTest : PairedSessionHardware() {
                 record("PASS resumed activity")
                 assertTrue(app.bindService(Intent(app, DeviceLinkSessionService::class.java), connection, Context.BIND_AUTO_CREATE))
                 var observing = true
+                var originalKeep: Boolean? = null
+                var peerKey: String? = null
                 try {
                     session = requireNotNull(binding.poll(10, TimeUnit.SECONDS))
                     await("connected") { session.state.value.canControlDevice && files.connected }
                     val mode = args.getString("probe")
                     val retain = mode in setOf("keep", "complete", "sleepKeep", "sleepToggle")
-                    if (retain) {
+                    peerKey = session.network.state.value.binding?.toString() ?: session.state.value.selectedDeviceAddress
+                    originalKeep = session.state.value.keepConnected
+                    if (originalKeep != retain) {
                         click("nav-settings")
                         click("keep-connected-switch")
-                        await("keepConnected") { session.state.value.keepConnected }
+                        await("keepConnected") { session.state.value.keepConnected == retain }
                         click("back")
                     }
                     click("nav-files")
@@ -244,9 +248,12 @@ class FileSessionHardwareTest : PairedSessionHardware() {
                 } finally {
                     if (!app.getSystemService(PowerManager::class.java).isInteractive) shell("cmd power wakeup")
                     if (observing) {
-                        if (::session.isInitialized) instrumentation.runOnMainSync { session.setKeepConnected(false) }
+                        if (originalKeep != null && session.state.value.canControlDevice) {
+                            instrumentation.runOnMainSync { session.setKeepConnected(originalKeep) }
+                        }
                         app.unbindService(connection)
                     }
+                    if (peerKey != null && originalKeep != null) app.preferredDeviceStore.setKeepConnected(peerKey, originalKeep)
                 }
             }
         } finally {

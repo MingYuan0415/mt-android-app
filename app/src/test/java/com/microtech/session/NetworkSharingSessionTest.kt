@@ -9,6 +9,7 @@ import com.microtech.link.stream.DeviceStream
 import com.microtech.link.stream.StreamEndpoint
 import com.microtech.link.stream.StreamInfo
 import com.microtech.link.stream.StreamPurpose
+import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -44,13 +45,20 @@ class NetworkSharingSessionTest {
         override val snapshots = MutableStateFlow(NetworkSnapshot(binding, 7, 0, NetworkRoute.WIFI, false, false))
         val writes = mutableListOf<ByteArray>()
         var delayEnable: CompletableDeferred<Unit>? = null
+        var failNextEnable = false
         var opens = 0
         var closes = 0
         val states get() = writes.filter { it[0].toInt() == 1 }.map { it.last().toInt() }
 
         override suspend fun write(value: ByteArray) {
             writes += value
-            if (value[0].toInt() == 1 && value.last().toInt() > 0) delayEnable?.await()
+            if (value[0].toInt() == 1 && value.last().toInt() > 0) {
+                if (failNextEnable) {
+                    failNextEnable = false
+                    throw IOException("temporary GATT failure")
+                }
+                delayEnable?.await()
+            }
         }
 
         override suspend fun <T> withStream(purpose: StreamPurpose, use: suspend (DeviceStream) -> T): T {
@@ -101,6 +109,53 @@ class NetworkSharingSessionTest {
         assertTrue(restarted.state.value.available)
         restarted.attach(Endpoint(info = StreamInfo(239, 1)))
         assertEquals(NetworkSharingState(), restarted.state.value)
+    }
+
+    @Test
+    fun restoredPolicyUsesNewGenerationAndRetriesTransientFailureWithoutAnotherToggle() = runTest {
+        val owner = session()
+        owner.setEnabled(binding, true)
+        owner.setAllowMetered(binding, false)
+        runCurrent()
+        owner.attach(null)
+        val fresh = Endpoint(binding = binding)
+        fresh.snapshots.value = fresh.snapshots.value.copy(generation = 8)
+        fresh.failNextEnable = true
+        routes.value = network.copy(metered = true)
+        owner.attach(fresh)
+        runCurrent()
+        assertTrue(owner.state.value.enabled)
+        assertFalse(owner.state.value.allowMetered)
+        assertFalse(owner.state.value.available)
+        assertEquals(0, fresh.states.last())
+        routes.value = network
+        runCurrent()
+        assertFalse(owner.state.value.available)
+        advanceTimeBy(1500)
+        assertTrue(owner.state.value.available)
+        assertEquals(null, owner.state.value.error)
+        assertEquals(listOf(1, 1), fresh.states.takeLast(2))
+        assertEquals(8, fresh.writes.last()[1].toInt())
+        owner.attach(null)
+    }
+
+    @Test
+    fun retryCannotRestoreSharingAfterOptOutOrDetach() = runTest {
+        val owner = session()
+        endpoint.failNextEnable = true
+        owner.setEnabled(binding, true)
+        runCurrent()
+        owner.setEnabled(binding, false)
+        advanceTimeBy(2000)
+        assertEquals(0, endpoint.states.last())
+        assertFalse(owner.state.value.enabled)
+        endpoint.failNextEnable = true
+        owner.setEnabled(binding, true)
+        runCurrent()
+        owner.attach(null)
+        val count = endpoint.writes.size
+        advanceTimeBy(2000)
+        assertEquals(count, endpoint.writes.size)
     }
 
     @Test

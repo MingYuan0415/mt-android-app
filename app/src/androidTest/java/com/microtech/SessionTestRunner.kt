@@ -3,6 +3,7 @@ package com.microtech
 import android.app.Application
 import android.content.Context
 import androidx.test.runner.AndroidJUnitRunner
+import com.microtech.link.stream.StreamEndpoint
 import com.microtech.link.v1.V1ConnectionIdentity
 import com.microtech.link.v1.V1Contract
 import com.microtech.link.v1.V1DeviceCandidate
@@ -29,6 +30,7 @@ class SessionTestApplication : DeviceLinkApplication() {
 }
 
 internal class TestTransport : V1Transport {
+    override var streamEndpoint: StreamEndpoint? = null
     val closed = CountDownLatch(1)
     val channel = Channel<V1TransportEvent>(Channel.UNLIMITED)
     override val events = channel.receiveAsFlow()

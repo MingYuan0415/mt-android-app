@@ -12,15 +12,17 @@ The first connection requires selection. Successful synchronization saves the ad
 | --- | --- |
 | Ordinary background | Cancel work and disconnect |
 | System pairing | Defer background disconnect during the [pairing deadline](../link/ble/README.md). Keep the service through initial synchronization. Returning to foreground cancels the deferred disconnect. Retiring the connection releases temporary retention even if the disconnect event arrives later |
-| Keep connected | Available after synchronization. A foreground service and notification retain the session across unbind. Backgrounding pauses polling and stops reconnection. Background link loss or exhausted foreground retries end retention. If Android denies startup or promotion, cancel retention and show a retry hint in the foreground |
+| Keep connected | Save the user's choice for the authenticated binding. Restore it after synchronization when notification permission is available. A foreground service and notification retain the session across unbind. Backgrounding pauses polling and stops reconnection. Background link loss, exhausted retries or denied foreground service startup end active retention and preserve the choice |
 | Configuration change | Retain the service for up to five seconds for UI rebind. An active foreground service can outlive that window |
-| Bluetooth off or permission loss | Clear keep-connected and tear down the link |
+| Bluetooth off or permission loss | Release active retention and tear down the link |
 | Event stream ends | Close the client and offer retry. Replace the engine and its in-memory history while keeping the repository and StateFlow. Restore the saved device when available |
 | Service destruction | Cancel service work and close the engine and client once |
 
+The Network snapshot supplies the persistent binding ID. For peers without Network Control, the store keys retention by Bluetooth address and clears it on evidence of a missing or replaced bond. A manual disconnect releases the current connection. Turning off **后台保持连接** removes the saved preference.
+
 ## Phone network sharing
 
-[NetworkSharingSession](NetworkSharingSession.kt) keys sharing, metered access and traffic totals by the synchronized device's persistent binding. Each new binding starts with sharing off and metered access allowed. The endpoint reads state after subscription and opens the [relay](../link/network/README.md) on demand. Selecting the phone route prompts the session to send Android network time. If Android has no network time yet, the session checks again each minute while that route is selected.
+[NetworkSharingSession](NetworkSharingSession.kt) keys sharing, metered access and traffic totals by the synchronized device's persistent binding. Each new binding starts with sharing off and metered access allowed. Each reconnect publishes the effective policy for the new connection generation. A failed policy write retries once after one second. A new policy, network change or disconnect supersedes the retry. The endpoint reads state after subscription and opens the [relay](../link/network/README.md) on demand. Selecting the phone route prompts the session to send Android network time. If Android has no network time yet, the session checks again each minute while that route is selected.
 
 Revoking sharing or network eligibility and replacing the default network retire the old relay. Background retention follows the device session. On a single channel, files reclaim idle capacity and report busy during playback. Peers advertising simultaneous file and network support can open both. While a logical network connection is active, the file client spaces upload frames by 15 ms and limits each frame to two SDUs. It resumes normal writes when the network becomes idle. NetworkSharingSessionTest and DeviceFileClientTest cover policy changes, binding isolation and file scheduling.
 

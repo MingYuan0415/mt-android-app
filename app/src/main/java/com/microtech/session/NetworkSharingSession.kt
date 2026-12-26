@@ -213,8 +213,17 @@ internal class NetworkSharingSession(
                                 }
                             }
                         }
+                        var retry: Job? = null
                         combine(networks.onStart { emit(null) }, policies.receiveAsFlow()) { net, policy -> net to policy }
-                            .collect { (net, policy) -> applyPolicy(net, policy) }
+                            .collect { (net, policy) ->
+                                retry?.cancelAndJoin()
+                                applyPolicy(net, policy)
+                                // A failed GATT write can leave a restored switch on with no further network event.
+                                if (!published) retry = launch {
+                                    delay(1000)
+                                    if (options === policy) applyPolicy(net, policy)
+                                }
+                            }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -282,7 +291,8 @@ internal class NetworkSharingSession(
             }
             val device = control.snapshots.value
             if (changed && lastAdvertised != null && allowed != null) {
-                if (!write(NetworkProtocol.state(device, false, false))) return
+                published = write(NetworkProtocol.state(device, false, false))
+                if (!published) return
                 lastAdvertised = null
             }
             if (current !== this || options !== policy) return
@@ -291,7 +301,7 @@ internal class NetworkSharingSession(
             lastAdvertised = allowed
             if (current !== this || options !== policy) return
             route = allowed
-            show { copy(available = allowed != null) }
+            show { copy(available = allowed != null, error = null) }
             if (allowed != null) {
                 serve(control.snapshots.value)
                 syncClock(control.snapshots.value)

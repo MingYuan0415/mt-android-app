@@ -89,6 +89,10 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
         val client = app.deviceLinkClientFactory.create()
         engine = DeviceLinkSessionEngine(
             client, app.preferredDeviceStore, AndroidWeatherLocation(app),
+            canPostNotifications = {
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+                    PackageManager.PERMISSION_GRANTED
+            },
         )
         val host = readHostState()
         if (uiForeground) engine.onAppForegrounded(host) else engine.onHostStateChanged(host)

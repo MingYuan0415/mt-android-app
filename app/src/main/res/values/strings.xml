@@ -119,7 +119,7 @@
     <string name="success_detail">已完成“%1$s”的网络配置。</string>
     <string name="preferences">连接偏好</string>
     <string name="keep">后台保持连接</string>
-    <string name="keep_hint">离开 App 后保持连接，并显示通知。</string>
+    <string name="keep_hint">离开 App 后保持连接并显示通知。下次连接此设备时自动恢复。</string>
     <string name="keep_permission_denied">未获得通知权限，无法在后台保持连接。可在系统设置中允许通知后重试。</string>
     <string name="keep_unavailable">系统未允许后台连接。请保持 App 在前台，并检查蓝牙权限后重试。</string>
     <string name="device">设备</string>
@@ -187,7 +187,7 @@
     <string name="files_reading">正在读取目录…</string>
     <string name="share_internet">共享手机网络</string>
     <string name="sharing_toggle">允许共享</string>
-    <string name="sharing_detail">设备优先使用 Wi-Fi，无法联网时通过蓝牙使用本机网络。</string>
+    <string name="sharing_detail">设备优先使用 Wi-Fi，无法联网时通过蓝牙使用本机网络。下次连接此设备时自动恢复共享设置。</string>
     <string name="sharing_metered">允许使用计费网络</string>
     <string name="sharing_metered_detail">包括移动数据，可能产生流量费用。</string>
     <string name="sharing_disabled">已关闭</string>
@@ -207,7 +207,7 @@
     <string name="sharing_receive">设备下载</string>
     <string name="sharing_send">设备上传</string>
     <string name="sharing_totals">%1$s/s · 累计 %2$s</string>
-    <string name="sharing_background">如需在后台继续共享，请在设置中开启「保持连接」。</string>
+    <string name="sharing_background">如需在后台继续共享，请在设置中开启「后台保持连接」。</string>
     <string name="sharing_unsupported">当前设备固件不支持网络共享</string>
     <string name="sharing_reconnect">重新连接设备后可查看网络共享设置</string>
     <string name="sharing_probe">测试 HTTPS 连接</string>

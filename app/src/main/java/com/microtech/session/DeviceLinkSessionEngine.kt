@@ -58,6 +58,7 @@ internal class DeviceLinkSessionEngine(
     private val preferredDeviceStore: PreferredDeviceStore,
     private val weather: WeatherLocationAccess,
     dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val canPostNotifications: () -> Boolean,
     private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : DeviceLinkSessionActions, AutoCloseable {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -203,7 +204,7 @@ internal class DeviceLinkSessionEngine(
             }
             try {
                 val discovered = connectionMutex.withLock { client.discoverDevices() }
-                discovered.forEach { if (!it.bonded) invalidateWeatherConsent(it.address) }
+                discovered.forEach { if (!it.bonded) invalidatePairingPreferences(it.address) }
                 val preferredAddress = preferredDeviceStore.device?.address
                 val candidates = discovered.sortedWith(
                     compareByDescending<V1DeviceCandidate> {
@@ -299,15 +300,26 @@ internal class DeviceLinkSessionEngine(
             update { copy(error = "设备连接并完成同步后才能开启后台保持连接") }
             return
         }
+        val address = state.value.selectedDeviceAddress ?: return
+        if (enabled && !canPostNotifications()) return
+        preferredDeviceStore.setKeepConnected(retentionKey(address), enabled)
         update { copy(keepConnected = enabled) }
     }
+
+    // A Network snapshot identifies the bond across connections. Control-only peers expose just the address.
+    private fun retentionKey(address: String): String =
+        client.streamEndpoint?.network?.snapshots?.value?.binding?.toString() ?: deviceKey(address)
+
+    private fun restoreKeepConnected(address: String): Boolean =
+        !client.pairingInProgress && authenticatedRevision == client.pairingRevision &&
+            preferredDeviceStore.keepConnected(retentionKey(address)) && canPostNotifications()
 
     fun onRetentionDenied() {
         backgroundDisconnectPending = false
         if (!foreground || pairing.state.value.retainService) {
             stopForegroundSession()
         } else {
-            setKeepConnected(false)
+            update { copy(keepConnected = false) }
         }
     }
 
@@ -336,8 +348,9 @@ internal class DeviceLinkSessionEngine(
         syncWeather()
     }
 
-    private fun invalidateWeatherConsent(address: String) {
+    private fun invalidatePairingPreferences(address: String) {
         val key = deviceKey(address)
+        if (preferredDeviceStore.keepConnected(key)) preferredDeviceStore.setKeepConnected(key, false)
         if (weather.sharing(key) != WeatherSharing.ON) return
         weather.save(key, WeatherSharing.ASK)
         if (isSelectedAddress(address)) {
@@ -458,6 +471,7 @@ internal class DeviceLinkSessionEngine(
 
     override fun beginBondReplacement() {
         backgroundDisconnectPending = false
+        state.value.selectedDeviceAddress?.let { preferredDeviceStore.setKeepConnected(retentionKey(it), false) }
         pairing.reset()
         if (preferredDeviceStore.device?.address?.let(::isSelectedAddress) == true) {
             preferredDeviceStore.device = null
@@ -653,11 +667,14 @@ internal class DeviceLinkSessionEngine(
             is V1TransportEvent.Authenticated -> {
                 if (isCurrentOrSelected(event.connection)) {
                     authenticatedRevision = event.revision
+                    val finishedPairing = pairing.state.value.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
                     // Keep the system pairing lease until the initial snapshot is confirmed.
                     pairing.authenticated(retainUntilSync = !sessionSynced && pairing.state.value.retainService)
                     update {
                         copy(
                             pairing = this@DeviceLinkSessionEngine.pairing.state.value,
+                            keepConnected = keepConnected || (finishedPairing && connected && sessionSynced &&
+                                foreground && restoreKeepConnected(event.connection.address)),
                             streamInfo = if (sessionSynced) client.streamEndpoint?.info else null,
                             connectionPhase = if (sessionSynced) DeviceConnectionPhase.CONNECTED
                                 else DeviceConnectionPhase.CONNECTING,
@@ -670,7 +687,7 @@ internal class DeviceLinkSessionEngine(
                 }
             }
             is V1TransportEvent.PairingRequired -> {
-                if (acceptGeneration(event.connection)) invalidateWeatherConsent(event.connection.address)
+                if (acceptGeneration(event.connection)) invalidatePairingPreferences(event.connection.address)
                 if (isCurrentOrSelected(event.connection)) {
                     if (pairing.state.value.phase != V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION) {
                         pairing.systemPairingStarted()
@@ -688,7 +705,7 @@ internal class DeviceLinkSessionEngine(
             is V1TransportEvent.PairingFailed -> {
                 if (acceptGeneration(event.connection) &&
                     (event.reason == V1PairingFailureReason.STALE_BOND || event.reason == V1PairingFailureReason.SYSTEM_REJECTED)
-                ) invalidateWeatherConsent(event.connection.address)
+                ) invalidatePairingPreferences(event.connection.address)
                 if (isCurrentOrSelected(event.connection)) {
                     pairing.failed(event.reason, event.message)
                     interruptProvision()
@@ -887,7 +904,7 @@ internal class DeviceLinkSessionEngine(
     }
 
     private fun recordMissingBond(address: String, missing: MissingBondException) {
-        invalidateWeatherConsent(address)
+        invalidatePairingPreferences(address)
         pairing.failed(V1PairingFailureReason.STALE_BOND, missing.message.orEmpty())
         update { copy(pairing = this@DeviceLinkSessionEngine.pairing.state.value, error = missing.message) }
     }
@@ -953,6 +970,7 @@ internal class DeviceLinkSessionEngine(
                     update {
                         copy(
                             connected = true,
+                            keepConnected = !confirming && restoreKeepConnected(address),
                             streamInfo = client.streamEndpoint?.info,
                             streamTestRunning = false,
                             streamReport = null,

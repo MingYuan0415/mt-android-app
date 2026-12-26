@@ -41,6 +41,7 @@ fun DeviceLinkApp(
     onOpenPairingSettings: () -> Unit = {},
     onSetWeatherSharing: ((String, Boolean) -> Unit)? = null,
     onSetKeepConnected: ((Boolean) -> Unit)? = null,
+    onChooseUpload: () -> Unit = {},
     sessionUnavailableMessage: String? = null,
     onRetrySession: () -> Unit = {},
 ) {
@@ -84,6 +85,9 @@ fun DeviceLinkApp(
             onAckOperation = session::ackOperation,
             onStartDeviceScan = session::startDeviceScan,
             onRefresh = session::refresh,
+            onTestStream = session::testStream,
+            files = session.files,
+            onChooseUpload = { if (samePairing()) onChooseUpload() },
             onStartScan = { if (samePairing()) session.startWifiScan() },
             onSelectWifiNetwork = { ssid, security -> if (samePairing()) session.selectWifiNetwork(ssid, security) },
             onClearWifiNetworkSelection = session::clearWifiNetworkSelection,

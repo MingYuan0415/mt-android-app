@@ -24,6 +24,7 @@ import com.microtech.DeviceLinkApplication
 import com.microtech.MainActivity
 import com.microtech.R
 import com.microtech.link.v1.WifiSecurity
+import com.microtech.storage.AndroidTransferStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,6 +45,8 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
     private var uiForeground = false
     private var foregroundRequested = false
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private lateinit var fileSession: FileTransferSession
+    override val files: FileActions get() = fileSession
     private var notificationText: String? = null
     private val foregroundStarted get() = notificationText != null
     private var configurationRetentionJob: Job? = null
@@ -62,6 +65,8 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
 
     override fun onCreate() {
         super.onCreate()
+        fileSession = FileTransferSession(serviceScope, AndroidTransferStore(this),
+            (application as DeviceLinkApplication).fileOperationLock)
         ContextCompat.registerReceiver(
             this,
             bluetoothStateReceiver,
@@ -73,13 +78,15 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
 
     private fun createEngine() {
         val app = application as DeviceLinkApplication
+        val client = app.deviceLinkClientFactory.create()
         engine = DeviceLinkSessionEngine(
-            app.deviceLinkClientFactory.create(), app.preferredDeviceStore, AndroidWeatherLocation(app),
+            client, app.preferredDeviceStore, AndroidWeatherLocation(app),
         )
         val host = readHostState()
         if (uiForeground) engine.onAppForegrounded(host) else engine.onHostStateChanged(host)
         observation = serviceScope.launch {
             engine.state.collect { snapshot ->
+                fileSession.attach(if (snapshot.canControlDevice && snapshot.hostReady) client.streamEndpoint else null)
                 sessionState.value = snapshot
                 reconcileNotification(snapshot)
             }
@@ -167,6 +174,7 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
 
     override fun onDestroy() {
         configurationRetentionJob?.cancel()
+        fileSession.attach(null)
         runCatching { unregisterReceiver(bluetoothStateReceiver) }
         serviceScope.cancel()
         engine.close()
@@ -281,6 +289,7 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
     override fun setWeatherSharing(address: String, enabled: Boolean) = engine.setWeatherSharing(address, enabled)
     override fun beginBondReplacement() = engine.beginBondReplacement()
     override fun refresh() = engine.refresh()
+    override fun testStream() = engine.testStream()
     override fun startWifiScan() = engine.startWifiScan()
     override fun selectWifiNetwork(ssid: String, security: WifiSecurity) =
         engine.selectWifiNetwork(ssid, security)

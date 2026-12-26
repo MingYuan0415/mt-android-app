@@ -13,6 +13,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.microtech.BuildConfig
 import com.microtech.R
+import com.microtech.link.stream.StreamPurpose
 import com.microtech.link.v1.OperationPhase
 import com.microtech.link.v1.WifiFailure
 import com.microtech.session.*
@@ -111,7 +112,8 @@ internal fun DeviceInfo(state: DeviceLinkSessionState, disconnect: () -> Unit) {
 }
 
 @Composable
-internal fun Diagnostics(state: DeviceLinkSessionState, refresh: () -> Unit, query: () -> Unit, ack: (Long) -> Unit) {
+internal fun Diagnostics(state: DeviceLinkSessionState, refresh: () -> Unit, query: () -> Unit, ack: (Long) -> Unit,
+    testStream: () -> Unit) {
     val enabled = state.connected && !state.busy
     Page("diagnostics-screen") {
         GroupTitle(stringResource(R.string.connection))
@@ -119,6 +121,14 @@ internal fun Diagnostics(state: DeviceLinkSessionState, refresh: () -> Unit, que
             Item(connectionPhaseLabel(state.connectionPhase), Icons.Rounded.Bluetooth, pairingPhaseLabel(state.pairing.phase))
             state.error?.let { Item(stringResource(R.string.last_error), Icons.Rounded.ErrorOutline, it) }
             Item(stringResource(R.string.refresh), Icons.Rounded.Refresh, tag = "refresh", enabled = enabled, onClick = refresh)
+        }
+        if (BuildConfig.DEBUG && state.canControlDevice && state.streamInfo?.supports(StreamPurpose.DIAGNOSTICS) == true) {
+            GroupTitle("BLE Stream · PSM ${state.streamInfo.psm}")
+            Panel {
+                Item(if (state.streamTestRunning) "停止检测" else "检测双向传输", Icons.Rounded.Speed,
+                    tag = "stream-probe", onClick = testStream)
+                state.streamReport?.let { Hint(it) }
+            }
         }
         GroupTitle(stringResource(R.string.operations))
         Panel {

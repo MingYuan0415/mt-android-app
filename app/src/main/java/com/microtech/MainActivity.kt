@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
@@ -31,6 +32,7 @@ import com.microtech.session.DeviceLinkSessionRepository
 import com.microtech.session.DeviceLinkSessionService
 import com.microtech.ui.devicelink.DeviceLinkApp
 import com.microtech.ui.theme.MicroTechTheme
+import java.util.UUID
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -46,6 +48,8 @@ class MainActivity : ComponentActivity() {
     private var keepPermissionJob: Job? = null
     private var pendingWeatherAuthorization: String? = null
     private var weatherPermissionResult: Boolean? = null
+    private var pickerBinding: String? = null
+    private var pickerPath: String? = null
 
     private var sessionRepository by mutableStateOf<DeviceLinkSessionRepository?>(null)
     private var sessionUnavailableMessage by mutableStateOf<String?>(null)
@@ -108,6 +112,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val uploadLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val binding = pickerBinding
+        val path = pickerPath
+        pickerBinding = null
+        pickerPath = null
+        if (uri == null || binding == null || path == null) return@registerForActivityResult
+        val files = sessionRepository?.files
+        if (files?.state?.value?.directory == null) {
+            Toast.makeText(this, R.string.files_choose_again, Toast.LENGTH_LONG).show()
+        } else {
+            files.upload(UUID.fromString(binding), path, uri.toString())
+        }
+    }
+
+    private fun chooseUpload() {
+        if (pickerBinding != null) return
+        val files = sessionRepository?.files?.state?.value ?: return
+        val directory = files.directory ?: return
+        if (!files.connected || files.busy || files.transfer != null) return
+        pickerPath = directory.path
+        pickerBinding = directory.bindingId.toString()
+        try {
+            uploadLauncher.launch(arrayOf("*/*"))
+        } catch (_: android.content.ActivityNotFoundException) {
+            pickerBinding = null
+            pickerPath = null
+            Toast.makeText(this, R.string.files_picker_unavailable, Toast.LENGTH_LONG).show()
+        }
+    }
+
     private val bluetoothPermissionLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions(),
     ) { result ->
@@ -154,6 +188,8 @@ class MainActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        pickerBinding = savedInstanceState?.getString(KEY_PICKER_BINDING)
+        pickerPath = savedInstanceState?.getString(KEY_PICKER_PATH)
         pendingKeepAuthorization = savedInstanceState?.getString(KEY_KEEP_AUTHORIZATION)
         keepPermissionGranted = savedInstanceState?.getBoolean(KEY_KEEP_GRANTED) == true
         pendingWeatherAuthorization = savedInstanceState?.getString(KEY_WEATHER_AUTHORIZATION)
@@ -174,6 +210,7 @@ class MainActivity : ComponentActivity() {
                     onOpenPairingSettings = ::openPairingSettings,
                     onSetKeepConnected = ::setKeepConnected,
                     onSetWeatherSharing = ::setWeatherSharing,
+                    onChooseUpload = ::chooseUpload,
                     sessionUnavailableMessage = sessionUnavailableMessage,
                     onRetrySession = ::rebindSessionService,
                 )
@@ -188,6 +225,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString(KEY_PICKER_BINDING, pickerBinding)
+        outState.putString(KEY_PICKER_PATH, pickerPath)
         outState.putString(KEY_KEEP_AUTHORIZATION, pendingKeepAuthorization)
         outState.putBoolean(KEY_KEEP_GRANTED, keepPermissionGranted)
         outState.putString(KEY_WEATHER_AUTHORIZATION, pendingWeatherAuthorization)
@@ -210,6 +249,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         keepPermissionJob?.cancel()
+        unregisterReceiver(bluetoothStateReceiver)
+        // OpenDocument covers this activity. Keep its idle directory bound until the picker returns.
+        if (pickerBinding != null && !isChangingConfigurations && !isFinishing) {
+            super.onStop()
+            return
+        }
         if (isChangingConfigurations) {
             sessionBinder?.let { binder ->
                 binder.retainForConfigurationChange()
@@ -222,14 +267,25 @@ class MainActivity : ComponentActivity() {
             clearKeepRequest()
             sessionRepository?.onAppBackgrounded()
         }
-        unregisterReceiver(bluetoothStateReceiver)
+        releaseBinding()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        if (serviceBound) {
+            sessionRepository?.onAppBackgrounded()
+            releaseBinding()
+        }
+        super.onDestroy()
+    }
+
+    private fun releaseBinding() {
         if (serviceBound) {
             unbindService(sessionConnection)
             serviceBound = false
             sessionRepository = null
             sessionBinder = null
         }
-        super.onStop()
     }
 
     private fun updateHostEnvironment(allowInitialPrompt: Boolean = false) {
@@ -397,6 +453,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private companion object {
+        const val KEY_PICKER_BINDING = "upload_binding"
+        const val KEY_PICKER_PATH = "upload_path"
         const val KEY_KEEP_AUTHORIZATION = "keep_connected_authorization"
         const val KEY_KEEP_GRANTED = "keep_connected_granted"
         const val KEY_WEATHER_AUTHORIZATION = "weather_permission_authorization"

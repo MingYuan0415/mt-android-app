@@ -18,6 +18,16 @@ The first connection requires selection. Successful synchronization saves the ad
 | Event stream ends | Close the client and offer retry. Replace the engine and its in-memory history while keeping the repository and StateFlow. Restore the saved device when available |
 | Service destruction | Cancel service work and close the engine and client once |
 
+## File transfers
+
+[FileTransferSession](FileTransferSession.kt) owns the active transfer and the current SD directory.
+The activity keeps the idle session bound while the Android document picker is open.
+Ordinary backgrounding pauses the transfer unless keep-connected is active.
+The [file client](../link/file/DeviceFileClient.kt) checks the persistent binding on each
+transaction and verifies the source and prefix on resume. The [Android store](../storage/AndroidTransferStore.kt)
+uses a retained document grant or a private copy for uploads and a pending MediaStore
+download until verification. Reopen the file page on the same binding to resume manually.
+
 ## Concurrency and recovery
 
 The engine serializes work. When both mutexes are needed, session work precedes the connection lock. Only the current address and connection generation can change the live [operation slot](DeviceOperationState.kt). Late results can update history only for the last generation of a known device. Only scans submitted under the current pairing on this connection can produce selectable networks. Recovered results are acknowledged but remain read-only. After a rejected scan, retry is manual. Explicit bond replacement discards the device’s history and selection; re-pairing on the same link makes earlier scans read-only. Reconnection reads info, operation and status before enabling commands. Eligible foreground losses retry after 500, 1,000 and 2,000 ms.

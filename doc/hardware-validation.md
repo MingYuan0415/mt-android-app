@@ -66,6 +66,34 @@ Record an observed result for each applicable scenario below.
   and automatic reconnection only on foreground return. Confirm that a manual
   disconnect suppresses automatic recovery for the current foreground session.
 
+## Stream and file profiles
+
+Install both debug APKs, open the app and synchronize a paired test device.
+Select the phone explicitly with the ADB serial in `$serial`. The runner uses
+the app's saved peer. Echo and stress require the diagnostic firmware with
+`CONFIG_BLE_RUNTIME_STREAM_DIAGNOSTICS` enabled. File probes use the file
+capability on the normal firmware.
+
+~~~powershell
+$runner = "com.microtech.test/com.microtech.SessionTestRunner"
+$stream = "com.microtech.link.StreamHardwareTest"
+$file = "com.microtech.link.FileHardwareTest"
+$tag = [guid]::NewGuid().ToString("N").Substring(0, 12)
+adb -s $serial shell am instrument -w -r -e class $stream -e hardware stream -e probe echo $runner
+adb -s $serial shell am instrument -w -r -e class $stream -e hardware stream -e probe stress -e runs 3 $runner
+adb -s $serial shell am instrument -w -r -e class $file -e hardware file -e probe browse $runner
+adb -s $serial shell am instrument -w -r -e class $file -e hardware file -e probe large -e tag $tag $runner
+~~~
+
+`browse` reads the root and sample subdirectories. `large` commits a synthetic
+10 MiB file on the test card, replays the receipt, downloads and hashes the
+published copy, then removes the phone copy. The card retains the upload and
+receipt. With the same tag, `FileSessionHardwareTest` accepts `-e hardware file-ui`
+and `-e probe buttons` to exercise pause, resume, navigation, recreation and
+cancellation. Use `resume` on the file probe for interruptions at 25%, 50%
+and 90%. Record byte counts, elapsed time, checksums, concurrent status queries
+and memory samples for each direction.
+
 ## Evidence
 
 - Record Android, firmware, and contract commits plus device/OS identifiers.

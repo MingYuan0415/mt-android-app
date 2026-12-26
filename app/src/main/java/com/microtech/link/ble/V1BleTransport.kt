@@ -23,6 +23,10 @@ import android.os.ParcelUuid
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.microtech.BuildConfig
+import com.microtech.link.stream.StreamConnection
+import com.microtech.link.stream.StreamEndpoint
+import com.microtech.link.stream.StreamInfo
 import com.microtech.link.v1.V1AttException
 import com.microtech.link.v1.MissingBondException
 import com.microtech.link.v1.V1BleException
@@ -37,12 +41,14 @@ import com.microtech.link.v1.V1Transport
 import com.microtech.link.v1.V1TransportEvent
 import com.microtech.link.v1.V1WriteSkipped
 import com.microtech.link.v1.responseCorrelationError
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -50,6 +56,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -202,12 +209,20 @@ internal class V1PairingCycle(initiallyBonded: Boolean = false) {
 }
 
 internal class V1IndicationSetup {
+    private var legacyRefreshAttempted = false
     var mtu = V1Contract.MIN_ATT_MTU
         private set
     var profileReady = false
         private set
     var started = false
         private set
+
+    // The same bonded peer can upgrade its attribute table between two connections.
+    fun beginLegacyRefresh(): Boolean {
+        if (profileReady || legacyRefreshAttempted) return false
+        legacyRefreshAttempted = true
+        return true
+    }
 
     fun onProfileReady() {
         profileReady = true
@@ -328,6 +343,10 @@ class V1BleTransport(
     private var eventCharacteristic: BluetoothGattCharacteristic? = null
     private var ready: CompletableDeferred<Unit>? = null
     private var pendingExchange: PendingExchange? = null
+    private var infoRead: CompletableDeferred<StreamInfo?>? = null
+    private var consumedWrite: CompletableDeferred<Unit>? = null
+    private var streams: StreamConnection? = null
+    override val streamEndpoint: StreamEndpoint? get() = synchronized(gattLock) { streams }
     private var scanner: BluetoothLeScanner? = null
     private var scanCallback: ScanCallback? = null
     private var abortActiveScan: (() -> Unit)? = null
@@ -422,6 +441,9 @@ class V1BleTransport(
             if (initialState == BluetoothDevice.BOND_BONDING) beginPairing(identity)
             awaitSubscription(identity, connected)
             if (!isDeviceBonded(device)) staleBond(identity)
+            emitAuthenticatedOnce(identity)
+            readStreamInfo(created, identity)
+            if (!isCurrentGatt(created)) throw V1BleException("读取数据通道参数时连接已断开")
         } catch (error: TimeoutCancellationException) {
             timeout(identity, "v1 BLE 连接超时", error)
         } catch (error: CancellationException) {
@@ -431,13 +453,74 @@ class V1BleTransport(
             closeGatt(V1DisconnectReason.TRANSPORT_FAILURE, error)
             throw if (error is V1BleException || error is MissingBondException) error else V1BleException("v1 BLE 连接失败", error)
         }
-        emitAuthenticatedOnce(identity)
         emitConnectedOnce(identity)
         return identity
     }
 
     private fun isDeviceBonded(device: BluetoothDevice): Boolean =
         readBondState(device) == BluetoothDevice.BOND_BONDED
+
+    /** Runs under operationMutex, after the authenticated subscription, before the first command. */
+    @SuppressLint("MissingPermission")
+    private suspend fun readStreamInfo(current: BluetoothGatt, identity: V1ConnectionIdentity) {
+        val characteristic = current.streamCharacteristic()
+        if (BuildConfig.DEBUG) {
+            Log.d(TAG, "stream discovery services=${current.services.size} available=${characteristic != null}")
+        }
+        val consumed = current.streamConsumedCharacteristic() ?: return
+        if (characteristic == null) return
+        val pending = CompletableDeferred<StreamInfo?>()
+        synchronized(gattLock) {
+            if (currentIdentity != identity || gatt !== current) return
+            infoRead = pending
+        }
+        try {
+            if (!current.readCharacteristic(characteristic)) return
+            val info = withTimeout(commandTimeoutMillis) { pending.await() } ?: return
+            synchronized(gattLock) {
+                if (gatt === current && currentIdentity == identity && !pairing.active) {
+                    streams = current.streamConnection(info) { value ->
+                        reportStreamRead(current, identity, consumed, value)
+                    }
+                }
+            }
+        } finally {
+            synchronized(gattLock) {
+                if (infoRead === pending) infoRead = null
+            }
+        }
+    }
+
+    /** Only one short write goes through the control queue per receive step. */
+    private suspend fun reportStreamRead(
+        current: BluetoothGatt,
+        identity: V1ConnectionIdentity,
+        characteristic: BluetoothGattCharacteristic,
+        value: ByteArray,
+    ) = operationMutex.withLock {
+        val pending = CompletableDeferred<Unit>()
+        try {
+            synchronized(gattLock) {
+                if (gatt !== current || currentIdentity != identity || pairing.active) {
+                    throw IOException("设备连接已变更")
+                }
+                consumedWrite = pending
+                if (!current.writeCommand(characteristic, value)) throw IOException("设备接收进度发送失败")
+            }
+            // The Android callback carries no request ID. Drain an accepted write before a
+            // cancelled stream releases the GATT queue to the next operation.
+            withContext(NonCancellable) {
+                withTimeout(commandTimeoutMillis) { pending.await() }
+            }
+        } catch (error: TimeoutCancellationException) {
+            failConnection(current, error)
+            throw IOException("数据通道进度确认超时", error)
+        } finally {
+            synchronized(gattLock) {
+                if (consumedWrite === pending) consumedWrite = null
+            }
+        }
+    }
 
     override suspend fun exchange(request: ByteArray, beforeWrite: () -> Unit): ByteArray = operationMutex.withLock {
         require(request.size in V1Contract.REQUEST_HEADER_BYTES..V1Contract.MAX_ATT_VALUE_BYTES) {
@@ -700,15 +783,22 @@ class V1BleTransport(
     private fun closeGatt(
         reason: V1DisconnectReason,
         cause: Throwable? = null,
+        expectedGatt: BluetoothGatt? = null,
+        expectedIdentity: V1ConnectionIdentity? = null,
     ) {
         val current: BluetoothGatt?
         val identity: V1ConnectionIdentity?
         val readyWaiter: CompletableDeferred<Unit>?
         val exchange: PendingExchange?
+        val streamWaiter: CompletableDeferred<StreamInfo?>?
+        val creditWaiter: CompletableDeferred<Unit>?
+        val retiredStreams: StreamConnection?
         val bond: CompletableDeferred<Unit>?
         val shouldEmitDisconnected: Boolean
         val checkRemoval: Boolean
         synchronized(gattLock) {
+            if (expectedGatt != null && gatt !== expectedGatt) return
+            if (expectedIdentity != null && currentIdentity != expectedIdentity) return
             mtuSettleRunnable?.let(handler::removeCallbacks)
             mtuSettleRunnable = null
             current = gatt
@@ -721,6 +811,12 @@ class V1BleTransport(
             clearPairingDeadline()
             commandCharacteristic = null
             eventCharacteristic = null
+            retiredStreams = streams
+            streams = null
+            streamWaiter = infoRead
+            infoRead = null
+            creditWaiter = consumedWrite
+            consumedWrite = null
             indications = V1IndicationSetup()
             bond = bondWaiter
             bondWaiter = null
@@ -731,6 +827,8 @@ class V1BleTransport(
             shouldEmitDisconnected = identity != null && disconnectedGeneration != identity.generation
             if (shouldEmitDisconnected) disconnectedGeneration = checkNotNull(identity).generation
         }
+        retiredStreams?.close()
+        streamWaiter?.complete(null)
         unregisterBondReceiver()
         if (checkRemoval && current != null && identity != null &&
             runCatching { readBondState(current.device) }.getOrNull() == BluetoothDevice.BOND_NONE
@@ -740,6 +838,7 @@ class V1BleTransport(
         }
         val failure = cause ?: V1BleException("v1 BLE 连接已关闭：$reason")
         completeWaiterForClose(readyWaiter, failure)
+        completeWaiterForClose(creditWaiter, failure)
         completeWaiterForClose(exchange?.writeWaiter, failure)
         completeWaiterForClose(exchange?.responseWaiter, failure)
         completeWaiterForClose(bond, failure)
@@ -781,8 +880,11 @@ class V1BleTransport(
     }
 
     private fun beginPairing(identity: V1ConnectionIdentity) {
+        val revokedStreams: StreamConnection?
         synchronized(gattLock) {
             if (currentIdentity != identity || !pairing.begin()) return
+            revokedStreams = streams
+            streams = null
             val deadline = pairingDeadlineMillis ?: (elapsedRealtime() + pairingTimeoutMillis)
             pairingDeadlineMillis = deadline
             if (connectedGeneration == identity.generation) {
@@ -791,12 +893,13 @@ class V1BleTransport(
                         if (currentIdentity != identity || !pairing.active || pairingDeadlineMillis != deadline) return@Runnable
                     }
                     emitPairingFailedOnce(identity, V1PairingFailureReason.TIMEOUT, "系统配对确认超时")
-                    closeGatt(V1DisconnectReason.PAIRING_FAILED, V1TimeoutException("系统配对确认超时"))
+                    closeGatt(V1DisconnectReason.PAIRING_FAILED, V1TimeoutException("系统配对确认超时"), expectedIdentity = identity)
                 }
                 pairingTimeout = timeout
                 handler.postDelayed(timeout, remainingTimeout(deadline))
             }
         }
+        revokedStreams?.close()
         emitEvent(V1TransportEvent.PairingRequired(identity))
     }
 
@@ -915,8 +1018,10 @@ class V1BleTransport(
             val actual = try {
                 current.bondState
             } catch (error: SecurityException) {
-                failConnection(
+                closeGatt(
+                    V1DisconnectReason.TRANSPORT_FAILURE,
                     V1BleException("Bluetooth 连接权限不可用", error),
+                    expectedIdentity = identity,
                 )
                 return
             }
@@ -936,13 +1041,16 @@ class V1BleTransport(
                 BluetoothDevice.BOND_NONE -> {
                     Log.w(TAG, "pairing phase=FAILED bondState=BOND_NONE")
                     val error = V1BleException("LE Secure Connections 配对失败")
-                    val removed = synchronized(gattLock) { pairing.bondRemoved(bondState) }
+                    val removed = synchronized(gattLock) {
+                        if (currentIdentity != identity) return
+                        pairing.bondRemoved(bondState)
+                    }
                     emitPairingFailedOnce(
                         identity,
                         if (removed) V1PairingFailureReason.STALE_BOND else V1PairingFailureReason.SYSTEM_REJECTED,
                         if (removed) "系统配对记录已移除，请重新配对" else "配对被拒绝或取消",
                     )
-                    closeGatt(V1DisconnectReason.PAIRING_FAILED, error)
+                    closeGatt(V1DisconnectReason.PAIRING_FAILED, error, expectedIdentity = identity)
                 }
             }
         }
@@ -969,16 +1077,20 @@ class V1BleTransport(
         synchronized(gattLock) { this.gatt === gatt }
 
     private fun failConnection(
+        gatt: BluetoothGatt,
         error: Throwable,
         reason: V1DisconnectReason = V1DisconnectReason.TRANSPORT_FAILURE,
-    ) {
-        synchronized(gattLock) {
-            ready?.completeExceptionally(error)
-            pendingExchange?.responseWaiter?.completeExceptionally(error)
-            pendingExchange?.writeWaiter?.completeExceptionally(error)
-            bondWaiter?.completeExceptionally(error)
+    ) = closeGatt(reason, error, expectedGatt = gatt)
+
+    private fun discoverServices(gatt: BluetoothGatt) {
+        if (!isCurrentGatt(gatt)) return
+        try {
+            if (!gatt.discoverServices()) {
+                failConnection(gatt, V1BleException("服务发现请求被拒绝"))
+            }
+        } catch (error: SecurityException) {
+            failConnection(gatt, V1BleException("Bluetooth 连接权限不可用", error))
         }
-        closeGatt(reason, error)
     }
 
     private val callback = object : BluetoothGattCallback() {
@@ -1004,24 +1116,33 @@ class V1BleTransport(
                         if (removed) V1PairingFailureReason.STALE_BOND else V1PairingFailureReason.LINK_LOSS,
                         if (removed) "系统配对记录已移除，请重新配对" else "配对期间 Bluetooth 连接丢失",
                     )
-                    failConnection(error, V1DisconnectReason.PAIRING_FAILED)
+                    failConnection(gatt, error, V1DisconnectReason.PAIRING_FAILED)
                     return
                 }
-                failConnection(error, V1DisconnectReason.LINK_LOSS)
+                failConnection(gatt, error, V1DisconnectReason.LINK_LOSS)
                 return
             }
-            if (!gatt.discoverServices()) {
-                failConnection(V1BleException("服务发现请求被拒绝"))
-            }
+            discoverServices(gatt)
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
             if (!isCurrentGatt(gatt)) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                failConnection(V1BleException("服务发现失败：$status"))
+                failConnection(gatt, V1BleException("服务发现失败：$status"))
                 return
             }
             val service = gatt.getService(SERVICE_UUID)
+            val incompleteStream = gatt.streamCharacteristic() != null && gatt.streamConsumedCharacteristic() == null
+            if (service != null && (gatt.services.size == 1 || incompleteStream)) {
+                val refresh = synchronized(gattLock) {
+                    this@V1BleTransport.gatt === gatt && pairing.bonded && indications.beginLegacyRefresh()
+                }
+                if (refresh && gatt.invalidateLegacyTable()) {
+                    if (BuildConfig.DEBUG) Log.d(TAG, "refreshing bonded legacy service table")
+                    handler.postDelayed({ discoverServices(gatt) }, 500L)
+                    return
+                }
+            }
             val command = service?.getCharacteristic(COMMAND_RX_UUID)
             val event = service?.getCharacteristic(SERVER_TX_UUID)
             val cccd = event?.getDescriptor(CCCD_UUID)
@@ -1038,7 +1159,7 @@ class V1BleTransport(
             val profileError = validateV1GattProfile(profile)
             if (profileError != null) {
                 Log.w(TAG, "v1 GATT profile rejected: $profileError")
-                failConnection(V1BleException("v1 GATT profile 被拒绝：$profileError"))
+                failConnection(gatt, V1BleException("v1 GATT profile 被拒绝：$profileError"))
                 return
             }
             val mtuReady = synchronized(gattLock) {
@@ -1052,14 +1173,14 @@ class V1BleTransport(
             if (mtuReady) {
                 startCccdWrite(gatt)
             } else if (!gatt.requestMtu(V1Contract.REQUIRED_ATT_MTU)) {
-                failConnection(V1BleException("MTU 请求被拒绝"))
+                failConnection(gatt, V1BleException("MTU 请求被拒绝"))
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             if (!isCurrentGatt(gatt)) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                failConnection(V1BleException("MTU 协商失败：$status"))
+                failConnection(gatt, V1BleException("MTU 协商失败：$status"))
                 return
             }
             synchronized(gattLock) {
@@ -1091,11 +1212,50 @@ class V1BleTransport(
             else waiter.completeExceptionally(attException("CCCD 写入失败", status))
         }
 
+        override fun onCharacteristicRead(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+            status: Int,
+        ) {
+            if (characteristic.uuid != StreamInfo.INFO_UUID || characteristic.service?.uuid != StreamInfo.SERVICE_UUID) return
+            if (BuildConfig.DEBUG) Log.d(TAG, "stream info status=$status size=${value.size}")
+            val pending = synchronized(gattLock) {
+                if (this@V1BleTransport.gatt !== gatt) return
+                infoRead
+            }
+            pending?.complete(if (status == BluetoothGatt.GATT_SUCCESS) StreamInfo.parse(value) else null)
+        }
+
+        override fun onServiceChanged(gatt: BluetoothGatt) {
+            // A bonded phone can still have the previous attribute table after an upgrade.
+            failConnection(gatt, V1BleException("设备服务已更新，请重新连接"))
+        }
+
+        override fun onPhyRead(gatt: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
+            if (isCurrentGatt(gatt) && BuildConfig.DEBUG) {
+                Log.d(TAG, "LE PHY tx=$txPhy rx=$rxPhy status=$status")
+            }
+        }
+
+        override fun onPhyUpdate(gatt: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
+            onPhyRead(gatt, txPhy, rxPhy, status)
+        }
+
         override fun onCharacteristicWrite(
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
+            if (characteristic.uuid == StreamInfo.CONSUMED_UUID && characteristic.service?.uuid == StreamInfo.SERVICE_UUID) {
+                val pending = synchronized(gattLock) {
+                    if (this@V1BleTransport.gatt !== gatt) return
+                    consumedWrite ?: return
+                }
+                if (status == BluetoothGatt.GATT_SUCCESS) pending.complete(Unit)
+                else pending.completeExceptionally(IOException("设备拒绝接收进度，状态 $status"))
+                return
+            }
             val (current, command, exchange) = synchronized(gattLock) {
                 Triple(this@V1BleTransport.gatt, commandCharacteristic, pendingExchange)
             }
@@ -1150,7 +1310,7 @@ class V1BleTransport(
                     "Device Link 数据包格式无效",
                 ),
             )
-            retireForProtocolError()
+            retireForProtocolError(gatt)
             return
         }
         if (packet.event) {
@@ -1166,7 +1326,7 @@ class V1BleTransport(
             val error = V1BleException(protocolError)
             exchange?.responseWaiter?.completeExceptionally(error)
             emitEvent(V1TransportEvent.ProtocolError(identity, protocolError))
-            retireForProtocolError()
+            retireForProtocolError(gatt)
             return
         }
         checkNotNull(exchange).responseWaiter.complete(value.copyOf())
@@ -1213,8 +1373,8 @@ class V1BleTransport(
         }
     }
 
-    private fun retireForProtocolError() {
-        if (!closed.get()) closeGatt(V1DisconnectReason.PROTOCOL_ERROR)
+    private fun retireForProtocolError(gatt: BluetoothGatt) {
+        if (!closed.get()) closeGatt(V1DisconnectReason.PROTOCOL_ERROR, expectedGatt = gatt)
     }
 
     @SuppressLint("MissingPermission")

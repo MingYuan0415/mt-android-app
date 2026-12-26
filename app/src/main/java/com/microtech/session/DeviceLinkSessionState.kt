@@ -1,5 +1,6 @@
 package com.microtech.session
 
+import com.microtech.link.stream.StreamInfo
 import com.microtech.link.v1.Operation
 import com.microtech.link.v1.OperationCompleteResult
 import com.microtech.link.v1.OperationPhase
@@ -45,6 +46,9 @@ data class DeviceLinkSessionState(
     val recoveryRequired: Boolean = false,
     val hostReady: Boolean = false,
     val connected: Boolean = false,
+    val streamInfo: StreamInfo? = null,
+    val streamTestRunning: Boolean = false,
+    val streamReport: String? = null,
     val busy: Boolean = false,
     val deviceScanInProgress: Boolean = false,
     val scanPhase: DeviceScanPhase = DeviceScanPhase.IDLE,

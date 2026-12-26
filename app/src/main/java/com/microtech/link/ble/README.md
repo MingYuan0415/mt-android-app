@@ -12,6 +12,21 @@ Discovery matches the complete advertised service UUID. Connect owns GATT discov
 
 A mutex serializes operations. Callback handling checks the active GATT and identity. Connection and resubscription normally have 20 seconds and commands have 12 seconds. Initial subscription, resubscription, authentication retries, command writes and responses use the same remaining 120-second budget during pairing. Each command attempt checks the current system bond. A delayed broadcast still records a pairing change. Only a connection without a prior bond can initiate bonding. Confirmed removal requires user action; a failed state read stops the write without claiming removal. [TransportEventHub](TransportEventHub.kt) coalesces Wi-Fi status per connection and reports bounded queue overflow through disconnection. Disconnect retires the connection. Close releases transport resources.
 
+## Optional data channel
+
+After authenticated subscription the GATT queue reads Stream Info when available.
+The [socket adapter](BleStream.kt) creates a secure LE L2CAP socket using the advertised
+PSM. A cached legacy table or incomplete Stream service can trigger one best-effort
+Android cache refresh per connection to a bonded peer. Platform support varies.
+
+[StreamConnection](../stream/StreamConnection.kt) owns one full-duplex channel and
+the binding returned by OPEN. Retries of explicit resource refusals share one 20-second opening deadline.
+Closing the socket interrupts blocking calls. GATT disconnect and pairing changes
+retire the endpoint. File I/O runs outside the GATT operation queue. Android reports
+cumulative reads at 64 KiB boundaries through the authenticated Stream Consumed
+characteristic. The device limits unconsumed data to 128 KiB even when Android
+continues issuing native CoC credits. Each report identifies its open channel.
+
 ## Test boundary
 
 DeviceLinkV1Test covers profile validation, event delivery, pairing deadlines and overflow. Actual GATT timing, bond security and vendor UI require [hardware evidence](../../../../../../../../doc/hardware-validation.md).

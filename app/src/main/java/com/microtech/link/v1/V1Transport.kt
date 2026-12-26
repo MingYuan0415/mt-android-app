@@ -1,5 +1,6 @@
 package com.microtech.link.v1
 
+import com.microtech.link.stream.StreamEndpoint
 import kotlinx.coroutines.flow.Flow
 
 data class V1ConnectionIdentity(
@@ -53,6 +54,7 @@ sealed interface V1TransportEvent {
 /** BLE adapter boundary. Implementations move complete ATT values only. */
 interface V1Transport : AutoCloseable {
     val events: Flow<V1TransportEvent>
+    val streamEndpoint: StreamEndpoint? get() = null
     val attMtu: Int get() = V1Contract.REQUIRED_ATT_MTU
     val pairingInProgress: Boolean get() = false
     val pairingRevision: Long get() = 0L

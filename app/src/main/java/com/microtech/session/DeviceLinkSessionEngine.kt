@@ -1,5 +1,10 @@
 package com.microtech.session
 
+import com.microtech.BuildConfig
+import com.microtech.link.stream.BENCHMARK_BYTES
+import com.microtech.link.stream.Probe
+import com.microtech.link.stream.StreamPurpose
+import com.microtech.link.stream.measure
 import com.microtech.link.v1.MissingBondException
 import com.microtech.link.v1.Operation
 import com.microtech.link.v1.OperationCompleteResult
@@ -78,6 +83,7 @@ internal class DeviceLinkSessionEngine(
     private var activeConnection: V1ConnectionIdentity? = null
     private var authenticatedRevision = 0L
     private var pendingWeather: Job? = null
+    private var streamTest: Job? = null
     private var weatherRevision = 0L
     // A transport failure must not replay the same write on each automatic reconnection.
     private var interruptedWeatherWrite: WeatherSharing? = null
@@ -587,6 +593,41 @@ internal class DeviceLinkSessionEngine(
 
     override fun clearError() = update { copy(error = null, wifiProblem = null) }
 
+    override fun testStream() {
+        if (!BuildConfig.DEBUG || !state.value.canControlDevice) return
+        val endpoint = client.streamEndpoint ?: return
+        if (!endpoint.info.supports(StreamPurpose.DIAGNOSTICS)) return
+        if (streamTest?.isActive == true) {
+            streamTest?.cancel()
+            return
+        }
+        streamTest = scope.launch {
+            val results = mutableListOf<String>()
+            fun report(line: String) {
+                if (client.streamEndpoint === endpoint) {
+                    update { copy(streamReport = (results + line).joinToString("\n")) }
+                }
+            }
+            update { copy(streamTestRunning = true, streamReport = "正在打开数据通道") }
+            try {
+                for (probe in Probe.entries) {
+                    val size = if (probe == Probe.ECHO) 4097 else BENCHMARK_BYTES
+                    val result = endpoint.measure(probe, size, progress = ::report)
+                    results += result.summary()
+                    report("可用内部 RAM ${result.freeInternal} B · 最低 ${result.minimumInternal} B")
+                    delay(300)
+                }
+            } catch (cancelled: CancellationException) {
+                report("已停止")
+                throw cancelled
+            } catch (error: Exception) {
+                report("检测失败 · ${error.javaClass.simpleName}")
+            } finally {
+                if (client.streamEndpoint === endpoint) update { copy(streamTestRunning = false) }
+            }
+        }
+    }
+
     // Service destruction and terminal stream failure share this main-thread cleanup.
     override fun close() {
         if (!scope.isActive) return
@@ -617,6 +658,7 @@ internal class DeviceLinkSessionEngine(
                     update {
                         copy(
                             pairing = this@DeviceLinkSessionEngine.pairing.state.value,
+                            streamInfo = if (sessionSynced) client.streamEndpoint?.info else null,
                             connectionPhase = if (sessionSynced) DeviceConnectionPhase.CONNECTED
                                 else DeviceConnectionPhase.CONNECTING,
                         )
@@ -911,6 +953,9 @@ internal class DeviceLinkSessionEngine(
                     update {
                         copy(
                             connected = true,
+                            streamInfo = client.streamEndpoint?.info,
+                            streamTestRunning = false,
+                            streamReport = null,
                             pairing = this@DeviceLinkSessionEngine.pairing.state.value,
                             connectionPhase = if (confirming) DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION
                                 else DeviceConnectionPhase.CONNECTED,
@@ -1514,7 +1559,10 @@ internal class DeviceLinkSessionEngine(
 
     private fun update(transform: DeviceLinkSessionState.() -> DeviceLinkSessionState) {
         synchronized(stateLock) {
-            mutableState.value = mutableState.value.transform()
+            val next = mutableState.value.transform()
+            mutableState.value = if (!next.canControlDevice && next.streamInfo != null) {
+                next.copy(streamInfo = null, streamTestRunning = false, streamReport = null)
+            } else next
         }
     }
 

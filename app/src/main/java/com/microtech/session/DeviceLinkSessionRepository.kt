@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.StateFlow
 
 /** UI-facing session boundary. The BLE client is owned by the session service. */
 interface DeviceLinkSessionRepository : DeviceLinkSessionActions {
+    val files: FileActions
     fun retrySession()
 }
 
@@ -31,6 +32,7 @@ interface DeviceLinkSessionActions {
     }
     fun beginBondReplacement()
     fun refresh()
+    fun testStream()
     fun startWifiScan()
     fun selectWifiNetwork(ssid: String, security: WifiSecurity) = Unit
     fun clearWifiNetworkSelection() = Unit

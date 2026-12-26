@@ -39,6 +39,9 @@ fun DeviceLinkHomeScreen(
     onConnectDevice: (String) -> Unit,
     onStartDeviceScan: () -> Unit = {},
     onRefresh: () -> Unit,
+    onTestStream: () -> Unit = {},
+    files: FileActions? = null,
+    onChooseUpload: () -> Unit = {},
     onStartScan: () -> Unit,
     onRetryWeather: () -> Unit = {},
     onWeatherSharing: (String, Boolean) -> Unit = { _, _ -> },
@@ -117,6 +120,7 @@ fun DeviceLinkHomeScreen(
         "diagnostics" -> stringResource(R.string.diagnostics)
         "about" -> stringResource(R.string.about)
         "wifi" -> stringResource(R.string.wifi)
+        "files" -> stringResource(R.string.file_transfer)
         "networks" -> stringResource(R.string.setup_wifi)
         "credentials" -> stringResource(R.string.join)
         "result" -> stringResource(R.string.wifi)
@@ -174,7 +178,8 @@ fun DeviceLinkHomeScreen(
                     DeviceOverviewScreen(state, ready, discover, retry, {
                         configureAfterPairing = null
                         onDisconnectSession()
-                    }, onOpenPairingSettings, onOpenBondSettings, openWifi, onConnectWifi, onGetOperation) { go("info") }
+                    }, onOpenPairingSettings, onOpenBondSettings, openWifi, onConnectWifi, onGetOperation,
+                        { go("files") }) { go("info") }
                 }
                 composable("discover") {
                     DeviceDiscoveryScreen(state, hostState, onOpenHostSettings, onStartDeviceScan) { address ->
@@ -184,6 +189,9 @@ fun DeviceLinkHomeScreen(
                             onConnectDevice(address)
                         }
                     }
+                }
+                composable("files") {
+                    FileTransferScreen(files, state, onChooseUpload, retry)
                 }
                 composable("wifi") {
                     WifiDetails(state, retry, onRefresh, onConnectWifi, onDisconnectWifi, onForget, onGetOperation, networks)
@@ -228,7 +236,7 @@ fun DeviceLinkHomeScreen(
                     }
                 }
                 composable("info") { DeviceInfo(state, onDisconnectSession) }
-                composable("diagnostics") { Diagnostics(state, onRefresh, onGetOperation, onAckOperation) }
+                composable("diagnostics") { Diagnostics(state, onRefresh, onGetOperation, onAckOperation, onTestStream) }
                 composable("about") { About() }
             }
         }

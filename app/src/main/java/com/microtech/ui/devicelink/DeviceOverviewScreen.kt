@@ -12,6 +12,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.microtech.R
+import com.microtech.link.stream.StreamPurpose
 import com.microtech.link.v1.WifiState
 import com.microtech.session.*
 import com.microtech.ui.theme.DeviceStatusTone
@@ -29,6 +30,7 @@ internal fun DeviceOverviewScreen(
     wifi: () -> Unit,
     connectSaved: () -> Unit,
     query: () -> Unit,
+    files: () -> Unit,
     info: () -> Unit,
 ) {
     if (state.selectedDeviceAddress == null) {
@@ -108,7 +110,12 @@ internal fun DeviceOverviewScreen(
                 }
             }
         }
-        Panel { Item(stringResource(R.string.info), Icons.Rounded.Info, tag = "device-info", onClick = info) }
+        Panel {
+            if (connected && state.streamInfo?.supports(StreamPurpose.FILES) == true) {
+                Item(stringResource(R.string.file_transfer), Icons.Rounded.Folder, tag = "nav-files", onClick = files)
+            }
+            Item(stringResource(R.string.info), Icons.Rounded.Info, tag = "device-info", onClick = info)
+        }
     }
 }
 

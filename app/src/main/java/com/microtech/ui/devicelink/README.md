@@ -14,6 +14,13 @@ The user can return home during provisioning or query an unresolved result direc
 
 The first connection asks for weather sharing consent. The host requests approximate location permission only when the user enables sharing. Settings shows synchronization, failure and pending removal for the selected device and offers manual update and removal retries.
 
+## File transfer
+
+The [file page](FileTransferScreen.kt) is available on a synchronized device advertising
+the file capability. Directory entries load in batches with folders first. Upload uses
+the system document picker. Selecting a file downloads it to `Download/MicroTech/`.
+The service owns progress and pause state across navigation and configuration changes.
+
 ## Test boundary
 
 DeviceLinkPresentationTest checks mapping. DeviceLinkHomeScreenTest exercises Compose semantics and actions. Review visible layout and accessibility separately using the [design matrix](../../../../../../../../doc/design/README.md).

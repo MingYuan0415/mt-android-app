@@ -21,8 +21,10 @@ class SessionTestRunner : AndroidJUnitRunner() {
 
 class SessionTestApplication : DeviceLinkApplication() {
     internal val clients = LinkedBlockingQueue<TestTransport>()
+    @Volatile internal var usePairedDevice = false
     override val deviceLinkClientFactory = DeviceLinkClientFactory {
-        V1DeviceLinkClient(TestTransport().also(clients::add))
+        if (usePairedDevice) super.deviceLinkClientFactory.create()
+        else V1DeviceLinkClient(TestTransport().also(clients::add))
     }
 }
 

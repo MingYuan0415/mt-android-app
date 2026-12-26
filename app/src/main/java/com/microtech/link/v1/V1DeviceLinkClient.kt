@@ -21,6 +21,7 @@ class V1DeviceLinkClient(
     private var activeConnection: V1ConnectionIdentity? = null
 
     val attMtu: Int get() = transport.attMtu
+    val streamEndpoint get() = transport.streamEndpoint
     val pairingInProgress: Boolean get() = transport.pairingInProgress
     val pairingRevision: Long get() = transport.pairingRevision
 

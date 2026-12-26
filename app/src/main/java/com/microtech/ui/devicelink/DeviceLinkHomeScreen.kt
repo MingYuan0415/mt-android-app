@@ -89,6 +89,14 @@ fun DeviceLinkHomeScreen(
         home()
         if (state.provisioning?.running == false) onDismissProvision()
     }
+    val back: () -> Unit = {
+        val parent = if (route == "files") files?.state?.value?.parentPath else null
+        when {
+            route == "result" -> exitResult()
+            parent != null -> files?.list(parent)
+            else -> nav.navigateUp()
+        }
+    }
     val openWifi: () -> Unit = {
         when {
             state.provisioning != null -> go("result")
@@ -140,7 +148,7 @@ fun DeviceLinkHomeScreen(
                 navigationIcon = {
                     if (route == "home") Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_brand_mark), null,
                         Modifier.padding(start = 12.dp).size(36.dp), tint = MaterialTheme.colorScheme.primary)
-                    else IconButton({ if (route == "result") exitResult() else nav.navigateUp() }, Modifier.testTag("back")) {
+                    else IconButton(back, Modifier.testTag("back")) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, stringResource(R.string.back))
                     }
                 },

@@ -153,7 +153,9 @@
     <string name="file_transfer">文件传输</string>
     <string name="files_sd">SD 卡</string>
     <string name="files_root">根目录</string>
-    <string name="files_capacity">可用 %1$s，共 %2$s</string>
+    <string name="files_used">已用 %1$d%%</string>
+    <string name="files_free">可用 %1$s</string>
+    <string name="files_total">共 %1$s</string>
     <string name="files_capacity_unknown">暂时无法读取容量</string>
     <string name="files_upload">上传文件</string>
     <string name="files_download_name">下载 %1$s</string>
@@ -183,7 +185,8 @@
     <string name="files_pausing">正在保存进度…</string>
     <string name="files_paused">已暂停</string>
     <string name="files_speed">%1$s/s</string>
-    <string name="files_progress">%1$d%% · %2$s / %3$s</string>
+    <string name="files_percent">%1$d%%</string>
+    <string name="files_progress">%1$s / %2$s</string>
     <string name="files_reading">正在读取目录…</string>
     <string name="share_internet">共享手机网络</string>
     <string name="sharing_toggle">允许共享</string>

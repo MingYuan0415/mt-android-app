@@ -21,9 +21,12 @@ The [sharing screen](NetworkSharingScreen.kt) exposes sharing and metered access
 ## File transfer
 
 The [file page](FileTransferScreen.kt) is available on a synchronized device advertising
-the file capability. Directory entries load in batches with folders first. Upload uses
-the system document picker. Selecting a file downloads it to `Download/MicroTech/`.
-The service owns progress and pause state across navigation and configuration changes.
+the file capability. Directory entries load in batches with folders first. The path stays
+visible while scrolling. Tap an ancestor to jump to it. Toolbar and system Back go up one
+directory when browsing is available. The upload button and transfer controls sit below
+the list or beside it in wide layouts. Upload uses the system document picker. Selecting
+a file downloads it to `Download/MicroTech/`. The service owns progress and pause state
+across navigation and configuration changes.
 
 ## Test boundary
 

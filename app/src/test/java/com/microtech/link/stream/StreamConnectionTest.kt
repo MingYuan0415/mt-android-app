@@ -75,6 +75,37 @@ class StreamConnectionTest {
     }
 
     @Test
+    fun overlappingChannelsHoldOnePriorityLeaseUntilTheLastClose() = runBlocking {
+        val transitions = mutableListOf<Boolean>()
+        val endpoint = StreamConnection(StreamInfo(239, 13), onActivityChanged = { transitions += it }) {
+            TestSocket(ByteArrayInputStream(golden.bytes("accepted")))
+        }
+        endpoint.withStream(StreamPurpose.NETWORK) {
+            endpoint.withStream(StreamPurpose.FILES) {
+                assertEquals(listOf(true), transitions)
+            }
+            assertEquals(listOf(true), transitions)
+        }
+        assertEquals(listOf(true, false), transitions)
+        endpoint.withStream(StreamPurpose.FILES) { endpoint.close() }
+        assertEquals(listOf(true, false, true, false), transitions)
+    }
+
+    @Test
+    fun failedSocketConnectReleasesPriorityAndClosesExactlyOnce() = runBlocking {
+        val transitions = mutableListOf<Boolean>()
+        val socket = object : TestSocket(ByteArrayInputStream(byteArrayOf())) {
+            override fun connect() = throw IOException("connect failed")
+        }
+        val endpoint = StreamConnection(info, onActivityChanged = { transitions += it }) { socket }
+        val result = runCatching { endpoint.withStream(StreamPurpose.FILES) { error("unexpected") } }
+        assertEquals("connect failed", result.exceptionOrNull()?.message)
+        endpoint.close()
+        assertEquals(listOf(true, false), transitions)
+        assertEquals(1, socket.closes.get())
+    }
+
+    @Test
     fun reportsOnlyCompleteReadStepsWithoutCountingTheHandshake() = runBlocking {
         val step = StreamInfo.CONSUMED_STEP
         val reply = golden.bytes("accepted") + ByteArray(step * 3 + 42)
@@ -167,11 +198,13 @@ class StreamConnectionTest {
         val accepted = golden.bytes("accepted")
         val busy = golden.bytes("unsupported").also { it[0] = 2 }
         val attempts = AtomicInteger()
-        val endpoint = StreamConnection(info) {
+        val transitions = mutableListOf<Boolean>()
+        val endpoint = StreamConnection(info, onActivityChanged = { transitions += it }) {
             TestSocket(ByteArrayInputStream(if (attempts.incrementAndGet() == 1) busy else accepted))
         }
         val outcome = runCatching { endpoint.withStream(StreamPurpose.FILES) { throw StreamRefused(2) } }
         assertTrue(outcome.exceptionOrNull() is StreamRefused)
+        assertEquals(listOf(true, false), transitions)
         assertEquals(2, attempts.get())
     }
 

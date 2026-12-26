@@ -1,5 +1,10 @@
 package com.microtech.session
 
+import com.microtech.link.network.NetworkControl
+import com.microtech.link.network.NetworkRoute
+import com.microtech.link.network.NetworkSnapshot
+import com.microtech.link.stream.StreamConnection
+import com.microtech.link.stream.StreamInfo
 import com.microtech.link.v1.FakeV1Transport
 import com.microtech.link.v1.V1BleException
 import com.microtech.link.v1.V1ConnectionIdentity
@@ -10,13 +15,16 @@ import com.microtech.link.v1.V1DisconnectReason
 import com.microtech.link.v1.V1PairingFailureReason
 import com.microtech.link.v1.V1Status
 import com.microtech.link.v1.WifiSecurity
+import com.microtech.link.v1.V1Transport
 import com.microtech.link.v1.V1TransportEvent
 import com.microtech.link.v1.v1EchoResponse
 import com.microtech.link.v1.v1Hex
 import com.microtech.storage.PreferredDevice
 import com.microtech.storage.PreferredDeviceStore
+import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -1586,6 +1594,115 @@ class DeviceLinkSessionEngineTest {
             complete()
             assertEquals(listOf(3, 2, 9), commands)
             assertNull(state.pendingOperationId)
+        }
+    }
+
+    private inner class Playback {
+        val binding = UUID.randomUUID()
+        var notifications = true
+        var sharing = true
+        val peer = FakeV1Transport { readyResponse(it) }
+        val snapshots = MutableStateFlow(NetworkSnapshot(binding, 7, 0, NetworkRoute.PHONE, true, true))
+        private val control = object : NetworkControl {
+            override val snapshots = this@Playback.snapshots
+            override suspend fun write(value: ByteArray) = Unit
+        }
+        private val endpoint = StreamConnection(StreamInfo(239, 5), network = control) { error("No data expected") }
+        private val transport = object : V1Transport by peer {
+            override var streamEndpoint: StreamConnection? = endpoint
+        }
+        val engine = DeviceLinkSessionEngine(
+            V1DeviceLinkClient(transport), TestPreferredDeviceStore(), TestWeather(), dispatcher,
+            canPostNotifications = { notifications },
+            playbackBinding = { if (sharing) binding else null },
+            canRetainPlayback = { it == binding && sharing },
+        ).also(engines::add)
+        val state get() = engine.state.value
+
+        init {
+            engine.openSession(DeviceLinkHostState())
+            engine.setKeepConnected(true)
+            assertTrue(state.keepConnected)
+            peer.requests.clear()
+        }
+
+        suspend fun loseLink() {
+            transport.streamEndpoint = null
+            peer.emit(V1TransportEvent.Disconnected(peer.requireConnection(), V1DisconnectReason.LINK_LOSS))
+            dispatcher.scheduler.runCurrent()
+            snapshots.value = snapshots.value.copy(generation = 8, active = false, playback = false)
+            transport.streamEndpoint = endpoint
+        }
+    }
+
+    @Test
+    fun retainedPlaybackCanRecoverAfterLockingBeforeOrDuringBackoff() = runTest(dispatcher) {
+        for (locked in listOf(true, false)) with(Playback()) {
+            if (locked) engine.onAppBackgrounded()
+            peer.connectFailuresRemaining = 1
+            loseLink()
+            if (!locked) engine.onAppBackgrounded()
+            assertFalse(state.connected)
+            assertTrue(state.keepConnected)
+            advanceTimeBy(1_501)
+            assertTrue(state.connected)
+            assertTrue(state.keepConnected)
+            assertEquals(3, peer.connectCount)
+            assertEquals(listOf(V1Contract.GET_INFO, V1Contract.GET_OPERATION, V1Contract.GET_STATUS), peer.opcodes())
+        }
+    }
+
+    @Test
+    fun retainedPlaybackStopsAtDeadlineOrThreeFailures() = runTest(dispatcher) {
+        for (stalled in listOf(true, false)) with(Playback()) {
+            engine.onAppBackgrounded()
+            if (stalled) peer.connectGate = CompletableDeferred() else peer.connectFailuresRemaining = 5
+            loseLink()
+            advanceTimeBy(30_001)
+            assertEquals(if (stalled) 2 else 4, peer.connectCount)
+            assertFalse(state.keepConnected)
+            assertFalse(state.connected)
+            assertFalse(state.busy)
+            assertEquals(DeviceConnectionPhase.FAILED, state.connectionPhase)
+            peer.connectGate?.complete(Unit)
+            runCurrent()
+            assertFalse(state.connected)
+        }
+    }
+
+    @Test
+    fun retainedPlaybackCancelsOnWithdrawalOrHostLoss() = runTest(dispatcher) {
+        for (reason in listOf("disconnect", "host", "retention", "notifications", "sharing", "service")) {
+            with(Playback()) {
+                engine.onAppBackgrounded()
+                loseLink()
+                when (reason) {
+                    "disconnect" -> engine.disconnect()
+                    "host" -> engine.onHostStateChanged(DeviceLinkHostState(bluetoothEnabled = false))
+                    "retention" -> engine.setKeepConnected(false)
+                    "notifications" -> notifications = false
+                    "sharing" -> sharing = false
+                    "service" -> engine.onRetentionDenied()
+                }
+                advanceTimeBy(35_000)
+                assertEquals(reason, 1, peer.connectCount)
+                assertFalse(reason, state.keepConnected)
+                assertFalse(reason, state.connected)
+            }
+        }
+    }
+
+    @Test
+    fun retainedPlaybackRejectsChangedBindingBeforeSynchronization() = runTest(dispatcher) {
+        with(Playback()) {
+            engine.onAppBackgrounded()
+            loseLink()
+            snapshots.value = snapshots.value.copy(binding = UUID.randomUUID())
+            advanceTimeBy(35_000)
+            assertFalse(state.keepConnected)
+            assertFalse(state.connected)
+            assertEquals(2, peer.connectCount)
+            assertTrue(peer.requests.isEmpty())
         }
     }
 

@@ -907,6 +907,9 @@ class V1BleTransport(
             runCatching { current.close() }
         }
         if (shouldEmitDisconnected && identity != null) {
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG, "retired generation=${identity.generation} reason=$reason elapsed_ms=${elapsedRealtime()}")
+            }
             emitEvent(V1TransportEvent.Disconnected(identity, reason))
         }
     }
@@ -1157,8 +1160,13 @@ class V1BleTransport(
     private val callback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            val current = synchronized(gattLock) { this@V1BleTransport.gatt }
-            if (current !== gatt) return
+            val generation = synchronized(gattLock) {
+                if (this@V1BleTransport.gatt !== gatt) return
+                currentIdentity?.generation
+            }
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG, "GATT generation=$generation state=$newState status=$status elapsed_ms=${elapsedRealtime()}")
+            }
             if (status != BluetoothGatt.GATT_SUCCESS ||
                 newState != android.bluetooth.BluetoothProfile.STATE_CONNECTED
             ) {

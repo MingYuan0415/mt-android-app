@@ -106,6 +106,15 @@ internal class NetworkSharingSession(
     override val state = mutable.asStateFlow()
     private var current: Sharing? = null
 
+    // GATT retires the stream before reporting link loss. The attached control
+    // still holds the last authenticated snapshot until the service detaches it.
+    fun playbackBinding(): UUID? {
+        val snapshot = current?.control?.snapshots?.value ?: return null
+        return snapshot.binding.takeIf { snapshot.playback && state.value.enabled && state.value.available }
+    }
+
+    fun sharingEnabled(binding: UUID): Boolean = store.load(binding).enabled
+
     fun attach(endpoint: StreamEndpoint?) {
         if (endpoint === current?.endpoint) return
         val previous = current
@@ -173,6 +182,7 @@ internal class NetworkSharingSession(
         private val down = AtomicLong()
         private var savedUp = 0L
         private var savedDown = 0L
+        private var requestError: String? = null
         private var previousTime = nowMs()
         var tunnel: Job? = null
         private var session: Job? = null
@@ -271,10 +281,13 @@ internal class NetworkSharingSession(
             savedUp += upBytes
             savedDown += downBytes
             if (upBytes + downBytes > 0) store.add(binding, upBytes, downBytes)
+            // Other sockets on the same CoC can keep receiving after one request fails.
             show {
                 copy(uploaded = uploaded + upBytes, downloaded = downloaded + downBytes,
-                    uploadRate = upBytes * 1000 / elapsed, downloadRate = downBytes * 1000 / elapsed)
+                    uploadRate = upBytes * 1000 / elapsed, downloadRate = downBytes * 1000 / elapsed,
+                    error = if (downBytes > 0 && error == requestError) null else error)
             }
+            if (downBytes > 0) requestError = null
         }
 
         private suspend fun applyPolicy(net: PhoneNetwork?, policy: SharingOptions) {
@@ -339,6 +352,7 @@ internal class NetworkSharingSession(
             show { copy(busy = false, error = null) }
             val started = nowMs()
             val worker = scope.launch(start = CoroutineStart.LAZY) {
+                val owner = coroutineContext[Job]
                 try {
                     endpoint.withStream(StreamPurpose.NETWORK) { stream ->
                         if (stream.bindingId != binding) throw IOException("设备绑定已变化")
@@ -348,7 +362,10 @@ internal class NetworkSharingSession(
                             down.addAndGet(received.toLong())
                         }, { reason ->
                             scope.launch {
-                                if (route == net) show { copy(error = networkFailureText(reason)) }
+                                if (route == net && tunnel === owner) {
+                                    requestError = networkFailureText(reason)
+                                    show { copy(error = requestError) }
+                                }
                             }
                         }).run()
                     }
@@ -361,7 +378,8 @@ internal class NetworkSharingSession(
                         val latest = control.snapshots.value
                         if (latest.request == device.request) write(NetworkProtocol.reject(device, reason))
                         if (busy || latest.active || latest.request != 0) {
-                            show { copy(busy = busy, error = networkFailureText(reason)) }
+                            requestError = null
+                            show { copy(busy = busy, error = if (busy) "设备数据通道忙，请稍后重试" else "数据通道已中断") }
                         }
                     }
                 } finally {
@@ -380,13 +398,13 @@ internal class NetworkSharingSession(
 internal class NetworkPlaybackBusy : IOException("设备正在通过手机网络播放，请先停止播放")
 
 private fun networkFailureText(reason: NetworkError): String = when (reason) {
-    NetworkError.BUSY -> "设备数据通道忙，请稍后重试"
+    NetworkError.BUSY -> "网络请求繁忙，请稍后重试"
     NetworkError.DENIED -> "仅支持公网域名的 443 端口"
     NetworkError.DNS -> "域名解析失败"
     NetworkError.TIMEOUT -> "网络连接超时"
     NetworkError.OFFLINE -> "手机网络不可用"
     NetworkError.CONNECT -> "无法连接远端服务器"
     NetworkError.INVALID -> "网络共享协议错误"
-    NetworkError.IO -> "数据通道已中断"
+    NetworkError.IO -> "网络请求中断"
     NetworkError.RESOURCES -> "可用连接不足"
 }

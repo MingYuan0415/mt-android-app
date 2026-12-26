@@ -62,9 +62,15 @@ Record an observed result for each applicable scenario below.
   With a saved profile exercise scan, save, connect, disconnect and forget. Without a profile
   check that an idle radio permits scanning. Check the location name after a delayed lookup.
 - With keep-connected enabled, finish an operation in the background and verify
-  ACK on return. Drop the link in the background and verify notification removal
-  and automatic reconnection only on foreground return. Confirm that a manual
-  disconnect suppresses automatic recovery for the current foreground session.
+  ACK on return. Drop an idle link in the background and verify notification
+  removal and automatic reconnection on foreground return. Confirm that a
+  manual disconnect suppresses automatic recovery for the current foreground session.
+- During playback over phone sharing, drop the link in the foreground, in the
+  background and with the screen locked. With retention enabled, verify that the
+  ongoing notification survives up to three attempts in 30 seconds, the binding
+  matches and a fresh generation receives the sharing policy. Repeat with
+  retention disabled, notification permission revoked and an unavailable peer.
+  Check that retries stop and the foreground service releases retention.
 
 ## Stream and file profiles
 

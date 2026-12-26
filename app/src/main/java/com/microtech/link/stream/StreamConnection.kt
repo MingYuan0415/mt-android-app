@@ -33,6 +33,7 @@ internal class StreamConnection(
     private val handshakeMillis: Long = 20_000,
     private val idleMillis: Long = 60_000,
     override val network: NetworkControl? = null,
+    private val onActivityChanged: (Boolean) -> Unit = {},
     private val createSocket: () -> StreamSocket,
 ) : StreamEndpoint, Closeable {
     private var retired = false
@@ -59,7 +60,9 @@ internal class StreamConnection(
             }
         } finally {
             channel.close()
-            synchronized(this) { current.remove(purpose, channel) }
+            synchronized(this) {
+                if (current.remove(purpose, channel) && current.isEmpty()) onActivityChanged(false)
+            }
         }
     }
 
@@ -70,7 +73,11 @@ internal class StreamConnection(
         if (current[purpose] !== replacing || (exclusive && replacing == null && current.isNotEmpty())) {
             throw StreamRefused(2)
         }
-        Channel(createSocket(), replacing?.lastIo ?: System.nanoTime()).also { current[purpose] = it }
+        Channel(createSocket(), replacing?.lastIo ?: System.nanoTime()).also {
+            // Keep the priority lease across resource-refusal retries for the same purpose.
+            if (current.isEmpty()) onActivityChanged(true)
+            current[purpose] = it
+        }
     }
 
     private suspend fun <T> runChannel(
@@ -109,7 +116,10 @@ internal class StreamConnection(
     override fun close() {
         val channels = synchronized(this) {
             retired = true
-            current.values.toList()
+            current.values.toList().also {
+                current.clear()
+                if (it.isNotEmpty()) onActivityChanged(false)
+            }
         }
         channels.forEach { it.close() }
     }

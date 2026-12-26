@@ -20,6 +20,7 @@ PSM. A cached legacy table or incomplete Stream service can trigger one best-eff
 Android cache refresh per connection to a bonded peer. Platform support varies.
 
 [StreamConnection](../stream/StreamConnection.kt) owns each full-duplex channel and the binding returned by OPEN. The dual-channel capability permits one file and one network stream at the same time. Retries of explicit resource refusals share one 20-second opening deadline.
+The first channel on a GATT generation requests the 2M PHY once. The adapter requests high priority when a first channel opens and returns to balanced priority after the last closes. Concurrent channels and resource-refusal retries share that priority request.
 Closing the socket interrupts blocking calls. GATT disconnect and pairing changes
 retire the endpoint. File I/O runs outside the GATT operation queue. Android reports
 cumulative reads at 64 KiB boundaries through the authenticated Stream Consumed

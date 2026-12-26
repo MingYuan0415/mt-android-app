@@ -89,6 +89,8 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
         val client = app.deviceLinkClientFactory.create()
         engine = DeviceLinkSessionEngine(
             client, app.preferredDeviceStore, AndroidWeatherLocation(app),
+            playbackBinding = sharing::playbackBinding,
+            canRetainPlayback = { binding -> foregroundStarted && sharing.sharingEnabled(binding) },
             canPostNotifications = {
                 ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
                     PackageManager.PERMISSION_GRANTED
@@ -98,8 +100,11 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
         if (uiForeground) engine.onAppForegrounded(host) else engine.onHostStateChanged(host)
         observation = serviceScope.launch {
             engine.state.collect { snapshot ->
-                val endpoint = if (snapshot.canControlDevice && snapshot.hostReady) client.streamEndpoint else null
-                sharing.attach(endpoint)
+                val sessionReady = snapshot.canControlDevice && snapshot.hostReady
+                val endpoint = if (sessionReady) client.streamEndpoint else null
+                // GATT can retire the endpoint before the engine processes its disconnect.
+                // Keep the last playback snapshot through any intervening state updates.
+                if (!sessionReady || endpoint != null) sharing.attach(endpoint)
                 fileSession.attach(endpoint)
                 sessionState.value = snapshot
                 reconcileNotification(snapshot)

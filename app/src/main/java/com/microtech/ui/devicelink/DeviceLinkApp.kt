@@ -87,6 +87,7 @@ fun DeviceLinkApp(
             onRefresh = session::refresh,
             onTestStream = session::testStream,
             files = session.files,
+            sharing = session.network,
             onChooseUpload = { if (samePairing()) onChooseUpload() },
             onStartScan = { if (samePairing()) session.startWifiScan() },
             onSelectWifiNetwork = { ssid, security -> if (samePairing()) session.selectWifiNetwork(ssid, security) },

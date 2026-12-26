@@ -19,13 +19,14 @@ The [socket adapter](BleStream.kt) creates a secure LE L2CAP socket using the ad
 PSM. A cached legacy table or incomplete Stream service can trigger one best-effort
 Android cache refresh per connection to a bonded peer. Platform support varies.
 
-[StreamConnection](../stream/StreamConnection.kt) owns one full-duplex channel and
-the binding returned by OPEN. Retries of explicit resource refusals share one 20-second opening deadline.
+[StreamConnection](../stream/StreamConnection.kt) owns each full-duplex channel and the binding returned by OPEN. The dual-channel capability permits one file and one network stream at the same time. Retries of explicit resource refusals share one 20-second opening deadline.
 Closing the socket interrupts blocking calls. GATT disconnect and pairing changes
 retire the endpoint. File I/O runs outside the GATT operation queue. Android reports
 cumulative reads at 64 KiB boundaries through the authenticated Stream Consumed
 characteristic. The device limits unconsumed data to 128 KiB even when Android
 continues issuing native CoC credits. Each report identifies its open channel.
+
+[Network Control](BleNetworkControl.kt) subscribes, reads and writes policy on the same GATT queue. Callbacks match the connection generation, characteristic and CCCD. A read after subscription recovers pending requests.
 
 ## Test boundary
 

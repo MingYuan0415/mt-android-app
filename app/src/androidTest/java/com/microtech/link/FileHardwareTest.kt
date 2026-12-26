@@ -292,7 +292,9 @@ class FileHardwareTest {
     private fun newPut(directory: DeviceDirectory, size: Int, name: String) =
         FileTransfer(UUID.randomUUID(), directory.bindingId, FileDirection.UPLOAD, directory.child(name),
             directory.cursor.generation, directory.cursor.revision, size.toLong(),
-            sha256().digest(content(size)).toHexString())
+            sha256().digest(content(size)).toHexString()).also {
+            record("fixture=$name transfer=${it.id} bytes=$size digest=${it.digest}")
+        }
 
     private suspend fun interruptUpload(task: FileTransfer, percent: Int, persist: Boolean): FileTransfer {
         val bytes = content(task.size.toInt())

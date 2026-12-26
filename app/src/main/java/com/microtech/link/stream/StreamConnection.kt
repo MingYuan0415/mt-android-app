@@ -1,5 +1,6 @@
 package com.microtech.link.stream
 
+import com.microtech.link.network.NetworkControl
 import java.io.Closeable
 import java.io.FilterOutputStream
 import java.io.IOException
@@ -26,19 +27,20 @@ internal interface StreamSocket : Closeable {
     val output: OutputStream
 }
 
-/** The endpoint and its one socket are retired together with their GATT generation. */
+/** Every socket belongs to the authenticated GATT generation that published this endpoint. */
 internal class StreamConnection(
     override val info: StreamInfo,
     private val handshakeMillis: Long = 20_000,
     private val idleMillis: Long = 60_000,
+    override val network: NetworkControl? = null,
     private val createSocket: () -> StreamSocket,
 ) : StreamEndpoint, Closeable {
     private var retired = false
-    private var current: Channel? = null
+    private val current = mutableMapOf<StreamPurpose, Channel>()
 
     override suspend fun <T> withStream(purpose: StreamPurpose, use: suspend (DeviceStream) -> T): T {
         if (!info.supports(purpose)) throw StreamRefused(1)
-        var channel = acquire()
+        var channel = acquire(purpose)
         try {
             // A stalled writer can leave Android draining the old CoC even after close().
             // Only retry explicit resource refusals within the original OPEN deadline.
@@ -52,19 +54,23 @@ internal class StreamConnection(
                     if (elapsed + backoff >= handshakeMillis) throw error
                     delay(backoff)
                     backoff = minOf(backoff * 2, 2000L)
-                    channel = acquire(replacing = channel)
+                    channel = acquire(purpose, replacing = channel)
                 }
             }
         } finally {
             channel.close()
-            synchronized(this) { current = null }
+            synchronized(this) { current.remove(purpose, channel) }
         }
     }
 
-    private fun acquire(replacing: Channel? = null) = synchronized(this) {
+    private fun acquire(purpose: StreamPurpose, replacing: Channel? = null) = synchronized(this) {
         if (retired) throw IOException("设备连接已变更")
-        if (current !== replacing) throw StreamRefused(2)
-        Channel(createSocket(), replacing?.lastIo ?: System.nanoTime()).also { current = it }
+        val exclusive = !info.simultaneousFilesAndNetwork || purpose == StreamPurpose.DIAGNOSTICS ||
+            StreamPurpose.DIAGNOSTICS in current
+        if (current[purpose] !== replacing || (exclusive && replacing == null && current.isNotEmpty())) {
+            throw StreamRefused(2)
+        }
+        Channel(createSocket(), replacing?.lastIo ?: System.nanoTime()).also { current[purpose] = it }
     }
 
     private suspend fun <T> runChannel(
@@ -101,11 +107,11 @@ internal class StreamConnection(
     }
 
     override fun close() {
-        val channel = synchronized(this) {
+        val channels = synchronized(this) {
             retired = true
-            current
+            current.values.toList()
         }
-        channel?.close()
+        channels.forEach { it.close() }
     }
 
     private class Channel(private val socket: StreamSocket, @Volatile var lastIo: Long) : DeviceStream {

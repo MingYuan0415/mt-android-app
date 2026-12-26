@@ -18,6 +18,12 @@ The first connection requires selection. Successful synchronization saves the ad
 | Event stream ends | Close the client and offer retry. Replace the engine and its in-memory history while keeping the repository and StateFlow. Restore the saved device when available |
 | Service destruction | Cancel service work and close the engine and client once |
 
+## Phone network sharing
+
+[NetworkSharingSession](NetworkSharingSession.kt) keys sharing, metered access and traffic totals by the synchronized device's persistent binding. Each new binding starts with sharing off and metered access allowed. The endpoint reads state after subscription and opens the [relay](../link/network/README.md) on demand. Selecting the phone route prompts the session to send Android network time. If Android has no network time yet, the session checks again each minute while that route is selected.
+
+Revoking sharing or network eligibility and replacing the default network retire the old relay. Background retention follows the device session. On a single channel, files reclaim idle capacity and report busy during playback. Peers advertising simultaneous file and network support can open both. While a logical network connection is active, the file client spaces upload frames by 15 ms and limits each frame to two SDUs. It resumes normal writes when the network becomes idle. NetworkSharingSessionTest and DeviceFileClientTest cover policy changes, binding isolation and file scheduling.
+
 ## File transfers
 
 [FileTransferSession](FileTransferSession.kt) owns the active transfer and the current SD directory.

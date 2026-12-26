@@ -1,5 +1,6 @@
 package com.microtech.link.stream
 
+import com.microtech.link.network.NetworkControl
 import java.io.Closeable
 import java.io.EOFException
 import java.io.IOException
@@ -10,8 +11,9 @@ import java.util.UUID
 /** Valid for the authenticated connection on which the endpoint was discovered. */
 interface StreamEndpoint {
     val info: StreamInfo
+    val network: NetworkControl? get() = null
 
-    /** Opens the one data channel, runs [use] on an I/O dispatcher and always closes it. */
+    /** Opens a channel for [purpose], runs [use] on an I/O dispatcher and always closes it. */
     suspend fun <T> withStream(purpose: StreamPurpose, use: suspend (DeviceStream) -> T): T
 }
 
@@ -24,10 +26,12 @@ interface DeviceStream : Closeable {
 enum class StreamPurpose(val code: Int, val capability: Int) {
     FILES(1, 1),
     DIAGNOSTICS(2, 2),
+    NETWORK(4, 4),
 }
 
 data class StreamInfo(val psm: Int, val capabilities: Int) {
     fun supports(purpose: StreamPurpose) = capabilities and purpose.capability != 0
+    val simultaneousFilesAndNetwork: Boolean get() = capabilities and 8 != 0
 
     companion object {
         val SERVICE_UUID: UUID = UUID.fromString("8f2a8c20-65f6-4f44-9c04-9c4c2f7b6a31")

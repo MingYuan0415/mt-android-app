@@ -72,6 +72,7 @@ internal class FileTransferSession(
     private val store: TransferStore,
     private val fileLock: Mutex,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val beforeFile: suspend (StreamEndpoint) -> Unit = {},
 ) : FileActions {
     private val mutable = MutableStateFlow(FileSessionState())
     override val state = mutable.asStateFlow()
@@ -214,6 +215,7 @@ internal class FileTransferSession(
             fileLock.withLock {
                 try {
                     currentCoroutineContext().ensureActive()
+                    beforeFile(selected)
                     work.action()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -289,7 +291,7 @@ internal class FileTransferSession(
 }
 
 private fun describeFileFailure(error: Exception): String = when (error) {
-    is FileTransferException, is StreamRefused -> error.message.orEmpty()
+    is FileTransferException, is StreamRefused, is NetworkPlaybackBusy -> error.message.orEmpty()
     is SecurityException -> "文件访问权限已失效，请取消任务后重新选择"
     is FileNotFoundException -> "手机文件不可用，请取消任务后重新选择"
     is IOException -> when {

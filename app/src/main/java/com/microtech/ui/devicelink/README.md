@@ -8,11 +8,15 @@
 
 The host requests nearby-device permissions when the user adds a device. [Discovery](DeviceDiscoveryScreen.kt) scans once per session, shows each full Bluetooth address on its own line and connects on selection. The home screen restores the last synchronized device without a scan. Switching a connected device requires confirmation. Android handles pairing. The host preserves navigation across temporary unbinding. A failed session can be retried.
 
-[Overview](DeviceOverviewScreen.kt) separates Bluetooth and device Wi-Fi. A newly selected device without a saved network opens the [Wi-Fi flow](DeviceWifiScreen.kt) after synchronization. Scan automatically once per connection. Old results remain read-only, and a rejected scan requires a manual retry. All-whitespace SSIDs get a visible label without changing the name sent to the device. When switching networks, the keyboard action dismisses the keyboard. Only the switch button authorizes a disconnect. Keep the form open if the session declines to start. Clear passwords on accepted submission, open security, device switch, re-pairing or exit. An authentication retry reuses the network name and never restores the password.
+[Overview](DeviceOverviewScreen.kt) separates Bluetooth and device Wi-Fi. A new sharing-capable peer stays on the overview for the user to choose Wi-Fi or phone sharing. A legacy peer without saved networks opens the [Wi-Fi flow](DeviceWifiScreen.kt) after synchronization. Scan automatically once per connection. Old results remain read-only, and a rejected scan requires a manual retry. All-whitespace SSIDs get a visible label without changing the name sent to the device. When switching networks, the keyboard action dismisses the keyboard. Only the switch button authorizes a disconnect. Keep the form open if the session declines to start. Clear passwords on accepted submission, open security, device switch, re-pairing or exit. An authentication retry reuses the network name and never restores the password.
 
 The user can return home during provisioning or query an unresolved result directly. [Settings](DeviceSettingsScreen.kt) groups background retention, device information, diagnostics and bond replacement. Clearing Wi-Fi removes all saved networks. Pending notification and location permission requests survive rotation and apply only to the same synchronized pairing. Dialog bodies scroll independently of the actions.
 
 The first connection asks for weather sharing consent. The host requests approximate location permission only when the user enables sharing. Settings shows synchronization, failure and pending removal for the selected device and offers manual update and removal retries.
+
+## Phone sharing
+
+The [sharing screen](NetworkSharingScreen.kt) exposes sharing and metered access. It shows the phone network, device route, rates and traffic totals in each direction. Session state drives eligibility, channel contention and background retention hints. The debug build exposes a connection test when the peer advertises diagnostics. NetworkSharingScreenTest exercises switches, status and recreation.
 
 ## File transfer
 

@@ -23,6 +23,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.microtech.R
+import com.microtech.link.stream.StreamPurpose
 import com.microtech.link.v1.WifiSecurity
 import com.microtech.link.v1.WifiState
 import com.microtech.session.*
@@ -41,6 +42,7 @@ fun DeviceLinkHomeScreen(
     onRefresh: () -> Unit,
     onTestStream: () -> Unit = {},
     files: FileActions? = null,
+    sharing: NetworkSharingActions? = null,
     onChooseUpload: () -> Unit = {},
     onStartScan: () -> Unit,
     onRetryWeather: () -> Unit = {},
@@ -100,7 +102,9 @@ fun DeviceLinkHomeScreen(
             state.connected && route == "home" && state.wifi != null
         ) {
             configureAfterPairing = null
-            if (state.wifi.profileSsid.isEmpty() && state.wifi.state == WifiState.IDLE) openWifi()
+            if (state.streamInfo?.supports(StreamPurpose.NETWORK) != true &&
+                state.wifi.profileSsid.isEmpty() && state.wifi.state == WifiState.IDLE
+            ) openWifi()
         }
     }
     val address = state.selectedDeviceAddress
@@ -121,6 +125,7 @@ fun DeviceLinkHomeScreen(
         "about" -> stringResource(R.string.about)
         "wifi" -> stringResource(R.string.wifi)
         "files" -> stringResource(R.string.file_transfer)
+        "sharing" -> stringResource(R.string.share_internet)
         "networks" -> stringResource(R.string.setup_wifi)
         "credentials" -> stringResource(R.string.join)
         "result" -> stringResource(R.string.wifi)
@@ -179,7 +184,7 @@ fun DeviceLinkHomeScreen(
                         configureAfterPairing = null
                         onDisconnectSession()
                     }, onOpenPairingSettings, onOpenBondSettings, openWifi, onConnectWifi, onGetOperation,
-                        { go("files") }) { go("info") }
+                        { go("files") }, sharing, { go("sharing") }) { go("info") }
                 }
                 composable("discover") {
                     DeviceDiscoveryScreen(state, hostState, onOpenHostSettings, onStartDeviceScan) { address ->
@@ -192,6 +197,9 @@ fun DeviceLinkHomeScreen(
                 }
                 composable("files") {
                     FileTransferScreen(files, state, onChooseUpload, retry)
+                }
+                composable("sharing") {
+                    NetworkSharingScreen(sharing, state, retry)
                 }
                 composable("wifi") {
                     WifiDetails(state, retry, onRefresh, onConnectWifi, onDisconnectWifi, onForget, onGetOperation, networks)

@@ -11,6 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.microtech.R
 import com.microtech.link.stream.StreamPurpose
 import com.microtech.link.v1.WifiState
@@ -31,6 +32,8 @@ internal fun DeviceOverviewScreen(
     connectSaved: () -> Unit,
     query: () -> Unit,
     files: () -> Unit,
+    sharing: NetworkSharingActions?,
+    openSharing: () -> Unit,
     info: () -> Unit,
 ) {
     if (state.selectedDeviceAddress == null) {
@@ -50,6 +53,7 @@ internal fun DeviceOverviewScreen(
     val name = selectedDeviceLabel(state)
     val waiting = connection.canCancel
     val connected = state.canControlDevice && ready
+    val supportsSharing = state.streamInfo?.supports(StreamPurpose.NETWORK) == true && sharing != null
     val scene = when {
         connected -> Scene.DEVICE
         waiting -> Scene.PAIR
@@ -98,7 +102,8 @@ internal fun DeviceOverviewScreen(
                 state.recoveryRequired -> Recovery(state, query)
                 state.provisioning != null -> Primary(if (state.provisioning.running) stringResource(R.string.see_progress)
                     else stringResource(R.string.see_result), "nav-wifi", onClick = wifi)
-                network.action == WifiStatusAction.SCAN_NETWORKS || network.action == WifiStatusAction.CONFIGURE_NETWORK ->
+                !supportsSharing && (network.action == WifiStatusAction.SCAN_NETWORKS ||
+                    network.action == WifiStatusAction.CONFIGURE_NETWORK) ->
                     Primary(stringResource(R.string.setup_wifi), "nav-wifi", state.canStartWifi, wifi)
                 else -> {
                     if (network.action == WifiStatusAction.CONNECT_SAVED || network.action == WifiStatusAction.RETRY_CONNECTION) {
@@ -106,17 +111,28 @@ internal fun DeviceOverviewScreen(
                     }
                     Panel {
                         Item(stringResource(R.string.wifi), Icons.Rounded.Wifi, networkSummary(state), "nav-wifi", onClick = wifi)
+                        if (supportsSharing) SharingEntry(requireNotNull(sharing), openSharing)
                     }
                 }
             }
         }
         Panel {
+            if (connected && supportsSharing && (state.recoveryRequired || state.provisioning != null)) {
+                SharingEntry(requireNotNull(sharing), openSharing)
+            }
             if (connected && state.streamInfo?.supports(StreamPurpose.FILES) == true) {
                 Item(stringResource(R.string.file_transfer), Icons.Rounded.Folder, tag = "nav-files", onClick = files)
             }
             Item(stringResource(R.string.info), Icons.Rounded.Info, tag = "device-info", onClick = info)
         }
     }
+}
+
+@Composable
+private fun SharingEntry(sharing: NetworkSharingActions, openSharing: () -> Unit) {
+    val current by sharing.state.collectAsStateWithLifecycle()
+    Item(stringResource(R.string.share_internet), Icons.Rounded.Public,
+        current.error ?: sharingSummary(current), "nav-sharing", onClick = openSharing)
 }
 
 @Composable

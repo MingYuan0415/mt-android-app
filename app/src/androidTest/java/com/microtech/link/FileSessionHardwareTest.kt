@@ -12,19 +12,13 @@ import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.net.toUri
 import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.lifecycle.Lifecycle
-import androidx.test.platform.app.InstrumentationRegistry
-import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
-import androidx.test.runner.lifecycle.Stage
-import com.microtech.MainActivity
 import com.microtech.SessionTestApplication
 import com.microtech.link.file.DeviceFile
 import com.microtech.link.file.FileDirection
@@ -42,14 +36,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
-import org.junit.Rule
 import org.junit.Test
 
 /** Opt-in real activity + service tests. Only the preceding hardware run's synthetic file is selected. */
-class FileSessionHardwareTest {
-    @get:Rule val compose = createEmptyComposeRule()
-    private val instrumentation = InstrumentationRegistry.getInstrumentation()
-    private val args = InstrumentationRegistry.getArguments()
+class FileSessionHardwareTest : PairedSessionHardware() {
     private lateinit var session: DeviceLinkSessionRepository
     private val files get() = session.files.state.value
     private val tag get() = requireNotNull(args.getString("tag")).also { require(it.matches(Regex("[a-zA-Z0-9]{4,24}"))) }
@@ -357,49 +347,6 @@ class FileSessionHardwareTest {
         }
     }
 
-    private fun shell(command: String) {
-        val output = instrumentation.uiAutomation.executeShellCommand(command)
-        android.os.ParcelFileDescriptor.AutoCloseInputStream(output).use { it.readBytes() }
-    }
-
-    // Physical ROMs may disallow background Activity starts from the test process.
-    private inner class PhoneActivity : AutoCloseable {
-        private var current: MainActivity? = null
-        val state get() = current?.lifecycle?.currentState
-
-        fun foreground() {
-            val initial = if (current == null) "-f 0x10008000 " else ""
-            shell("am start ${initial}-n com.microtech/.MainActivity")
-            val until = SystemClock.elapsedRealtime() + 12000L
-            while (true) {
-                instrumentation.runOnMainSync {
-                    current = ActivityLifecycleMonitorRegistry.getInstance()
-                        .getActivitiesInStage(Stage.RESUMED).filterIsInstance<MainActivity>().firstOrNull()
-                }
-                if (current != null) break
-                check(SystemClock.elapsedRealtime() < until) { "MainActivity did not resume" }
-                SystemClock.sleep(100)
-            }
-            compose.waitForIdle()
-        }
-
-        fun background() {
-            instrumentation.runOnMainSync { checkNotNull(current).moveTaskToBack(true) }
-            await("activity stopped") { state == Lifecycle.State.CREATED }
-        }
-
-        fun recreate() {
-            val previous = checkNotNull(current)
-            instrumentation.runOnMainSync { previous.recreate() }
-            await("activity destroyed") { previous.lifecycle.currentState == Lifecycle.State.DESTROYED }
-            foreground()
-        }
-
-        override fun close() {
-            instrumentation.runOnMainSync { current?.finish() }
-        }
-    }
-
     private fun selectSynthetic() {
         var page = requireNotNull(files.directory)
         while (page.entries.none { it.name == name } && page.cursor.hasMore) {
@@ -413,26 +360,5 @@ class FileSessionHardwareTest {
         compose.onNodeWithTag("file-list").performScrollToNode(hasText(name))
         compose.onNodeWithText(name).performSemanticsAction(SemanticsActions.OnClick)
         compose.waitForIdle()
-    }
-
-    private fun click(tag: String) {
-        compose.waitUntil(12000) { compose.onAllNodesWithTag(tag).fetchSemanticsNodes().size == 1 }
-        compose.onNodeWithTag(tag).assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
-        compose.waitForIdle()
-    }
-
-    private fun await(label: String, timeout: Long = 30000L, condition: () -> Boolean) {
-        val until = SystemClock.elapsedRealtime() + timeout
-        while (!condition()) {
-            check(SystemClock.elapsedRealtime() < until) {
-                "$label timed out, connected=${files.connected}, phase=${files.transfer?.phase}, error=${files.error}"
-            }
-            compose.mainClock.advanceTimeBy(100L)
-            SystemClock.sleep(100)
-        }
-    }
-
-    private fun record(message: String) {
-        instrumentation.sendStatus(2, Bundle().apply { putString("measurement", message) })
     }
 }

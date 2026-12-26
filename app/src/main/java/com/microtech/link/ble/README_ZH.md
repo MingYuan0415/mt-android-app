@@ -18,11 +18,13 @@
 PSM 建立安全 LE L2CAP 连接。若已绑定设备缓存了旧版单服务表或不完整的 Stream 服务，
 每次连接最多尝试一次缓存刷新。该刷新能力取决于 Android 系统实现。
 
-[StreamConnection](../stream/StreamConnection.kt) 维护一个全双工通道和 OPEN 返回的绑定标识。
+[StreamConnection](../stream/StreamConnection.kt) 按用途维护全双工通道及 OPEN 返回的绑定标识。设备声明双通道能力时允许同时打开文件与网络通道。
 建链期间收到明确的资源不足响应时，所有重试共用 20 秒建链期限。关闭套接字会唤醒阻塞调用。GATT 断开或配对状态
 变更会终止当前通道。文件读写在 GATT 操作队列之外执行。手机每读取 64 KiB 就通过经过认证
 的 Stream Consumed 特征报告通道标识和累计读取量。即使 Android 持续授予 CoC 信用额度，
 设备也将未读数据限制在 128 KiB 以内。
+
+[网络控制](BleNetworkControl.kt)通过同一 GATT 队列完成订阅、读取和策略写入，按连接代次、特征及 CCCD 匹配回调。订阅后读取快照以接收待处理请求。
 
 ## 测试边界
 

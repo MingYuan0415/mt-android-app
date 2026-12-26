@@ -5,11 +5,13 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothSocketException
+import com.microtech.link.network.NetworkControl
 import com.microtech.link.stream.StreamConnection
 import com.microtech.link.stream.StreamInfo
 import com.microtech.link.stream.StreamRefused
 import com.microtech.link.stream.StreamSocket
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 
 internal fun BluetoothGatt.streamCharacteristic(): BluetoothGattCharacteristic? {
     val service = services.singleOrNull { it.uuid == StreamInfo.SERVICE_UUID } ?: return null
@@ -39,11 +41,23 @@ internal fun BluetoothGatt.invalidateLegacyTable(): Boolean = runCatching {
 @SuppressLint("MissingPermission")
 internal fun BluetoothGatt.streamConnection(
     info: StreamInfo,
+    network: NetworkControl?,
     consumed: suspend (ByteArray) -> Unit,
-) = StreamConnection(info) {
+) : StreamConnection {
+    val opened = AtomicInteger()
+    return StreamConnection(info, network = network) { createStreamSocket(info, opened, consumed) }
+}
+
+@SuppressLint("MissingPermission")
+private fun BluetoothGatt.createStreamSocket(
+    info: StreamInfo,
+    opened: AtomicInteger,
+    consumed: suspend (ByteArray) -> Unit,
+): StreamSocket {
     if (device.bondState != BluetoothDevice.BOND_BONDED) throw IOException("设备配对已失效")
     val socket = device.createL2capChannel(info.psm)
-    object : StreamSocket {
+    opened.incrementAndGet()
+    return object : StreamSocket {
         override fun connect() {
             val mask = BluetoothDevice.PHY_LE_2M_MASK
             // The controller negotiates the actual PHY and connection interval.
@@ -68,7 +82,7 @@ internal fun BluetoothGatt.streamConnection(
             try {
                 socket.close()
             } finally {
-                requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+                if (opened.decrementAndGet() == 0) requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
             }
         }
     }

@@ -24,9 +24,11 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.microtech.BuildConfig
+import com.microtech.link.network.NetworkProtocol
 import com.microtech.link.stream.StreamConnection
 import com.microtech.link.stream.StreamEndpoint
 import com.microtech.link.stream.StreamInfo
+import com.microtech.link.stream.StreamPurpose
 import com.microtech.link.v1.V1AttException
 import com.microtech.link.v1.MissingBondException
 import com.microtech.link.v1.V1BleException
@@ -228,6 +230,12 @@ internal class V1IndicationSetup {
         profileReady = true
     }
 
+    fun rediscoverStream() {
+        legacyRefreshAttempted = true
+        profileReady = false
+        started = false
+    }
+
     fun onMtuChanged(value: Int) {
         mtu = maxOf(mtu, value)
     }
@@ -346,6 +354,7 @@ class V1BleTransport(
     private var infoRead: CompletableDeferred<StreamInfo?>? = null
     private var consumedWrite: CompletableDeferred<Unit>? = null
     private var streams: StreamConnection? = null
+    private var networkControl: BleNetworkControl? = null
     override val streamEndpoint: StreamEndpoint? get() = synchronized(gattLock) { streams }
     private var scanner: BluetoothLeScanner? = null
     private var scanCallback: ScanCallback? = null
@@ -462,7 +471,11 @@ class V1BleTransport(
 
     /** Runs under operationMutex, after the authenticated subscription, before the first command. */
     @SuppressLint("MissingPermission")
-    private suspend fun readStreamInfo(current: BluetoothGatt, identity: V1ConnectionIdentity) {
+    private suspend fun readStreamInfo(
+        current: BluetoothGatt,
+        identity: V1ConnectionIdentity,
+        allowRediscovery: Boolean = true,
+    ) {
         val characteristic = current.streamCharacteristic()
         if (BuildConfig.DEBUG) {
             Log.d(TAG, "stream discovery services=${current.services.size} available=${characteristic != null}")
@@ -477,9 +490,34 @@ class V1BleTransport(
         try {
             if (!current.readCharacteristic(characteristic)) return
             val info = withTimeout(commandTimeoutMillis) { pending.await() } ?: return
+            val control = if (info.supports(StreamPurpose.NETWORK)) {
+                val attribute = current.getService(StreamInfo.SERVICE_UUID)?.getCharacteristic(NetworkProtocol.uuid)
+                val descriptor = attribute?.getDescriptor(CCCD_UUID)
+                if (attribute != null && descriptor != null) {
+                    subscribeNetwork(current, identity, attribute, descriptor)
+                } else if (allowRediscovery && current.invalidateLegacyTable()) {
+                    // Info is fresh, but the bonded peer still has a File-only table.
+                    // Rebind the control attributes because discovery replaces their Android objects.
+                    val waiter = CompletableDeferred<Unit>()
+                    synchronized(gattLock) {
+                        if (gatt !== current || currentIdentity != identity) return
+                        indications.rediscoverStream()
+                        ready = waiter
+                        infoRead = null
+                    }
+                    kotlinx.coroutines.delay(500)
+                    discoverServices(current)
+                    awaitSubscription(identity, waiter)
+                    return readStreamInfo(current, identity, allowRediscovery = false)
+                } else null
+            } else null
+            if (BuildConfig.DEBUG) Log.d(TAG, "stream caps=${info.capabilities} network=${control != null}")
+            val usableInfo = if (control != null) info else info.copy(
+                capabilities = info.capabilities and StreamPurpose.NETWORK.capability.inv(),
+            )
             synchronized(gattLock) {
                 if (gatt === current && currentIdentity == identity && !pairing.active) {
-                    streams = current.streamConnection(info) { value ->
+                    streams = current.streamConnection(usableInfo, control) { value ->
                         reportStreamRead(current, identity, consumed, value)
                     }
                 }
@@ -489,6 +527,25 @@ class V1BleTransport(
                 if (infoRead === pending) infoRead = null
             }
         }
+    }
+
+    private suspend fun subscribeNetwork(
+        current: BluetoothGatt,
+        identity: V1ConnectionIdentity,
+        attribute: BluetoothGattCharacteristic,
+        descriptor: BluetoothGattDescriptor,
+    ): BleNetworkControl? {
+        val control = BleNetworkControl(current, attribute, operationMutex, commandTimeoutMillis) {
+            failConnection(current, it)
+        }
+        synchronized(gattLock) {
+            if (gatt !== current || currentIdentity != identity || pairing.active) return null
+            networkControl = control
+        }
+        if (control.subscribe(descriptor)) return control
+        synchronized(gattLock) { if (networkControl === control) networkControl = null }
+        control.close()
+        return null
     }
 
     /** Only one short write goes through the control queue per receive step. */
@@ -813,6 +870,8 @@ class V1BleTransport(
             eventCharacteristic = null
             retiredStreams = streams
             streams = null
+            networkControl?.close()
+            networkControl = null
             streamWaiter = infoRead
             infoRead = null
             creditWaiter = consumedWrite
@@ -885,6 +944,8 @@ class V1BleTransport(
             if (currentIdentity != identity || !pairing.begin()) return
             revokedStreams = streams
             streams = null
+            networkControl?.close()
+            networkControl = null
             val deadline = pairingDeadlineMillis ?: (elapsedRealtime() + pairingTimeoutMillis)
             pairingDeadlineMillis = deadline
             if (connectedGeneration == identity.generation) {
@@ -1206,6 +1267,12 @@ class V1BleTransport(
         ) {
             val waiter = synchronized(gattLock) {
                 if (this@V1BleTransport.gatt !== gatt || descriptor.uuid != CCCD_UUID) return
+                if (descriptor.characteristic !== eventCharacteristic) {
+                    if (descriptor.characteristic === networkControl?.characteristic) {
+                        networkControl?.onSubscribed(status)
+                    }
+                    return
+                }
                 ready ?: return
             }
             if (status == BluetoothGatt.GATT_SUCCESS) waiter.complete(Unit)
@@ -1218,6 +1285,10 @@ class V1BleTransport(
             value: ByteArray,
             status: Int,
         ) {
+            if (characteristic.uuid == NetworkProtocol.uuid) {
+                controlFor(gatt, characteristic)?.onRead(status, value)
+                return
+            }
             if (characteristic.uuid != StreamInfo.INFO_UUID || characteristic.service?.uuid != StreamInfo.SERVICE_UUID) return
             if (BuildConfig.DEBUG) Log.d(TAG, "stream info status=$status size=${value.size}")
             val pending = synchronized(gattLock) {
@@ -1247,6 +1318,10 @@ class V1BleTransport(
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
+            if (characteristic.uuid == NetworkProtocol.uuid) {
+                controlFor(gatt, characteristic)?.onWrite(status)
+                return
+            }
             if (characteristic.uuid == StreamInfo.CONSUMED_UUID && characteristic.service?.uuid == StreamInfo.SERVICE_UUID) {
                 val pending = synchronized(gattLock) {
                     if (this@V1BleTransport.gatt !== gatt) return
@@ -1285,11 +1360,18 @@ class V1BleTransport(
         }
     }
 
+    private fun controlFor(current: BluetoothGatt, attribute: BluetoothGattCharacteristic) =
+        synchronized(gattLock) { networkControl?.takeIf { current === gatt && it.characteristic === attribute } }
+
     private fun onValue(
         gatt: BluetoothGatt,
         characteristic: BluetoothGattCharacteristic,
         value: ByteArray,
     ) {
+        if (characteristic.uuid == NetworkProtocol.uuid) {
+            controlFor(gatt, characteristic)?.onNotify(value)
+            return
+        }
         val (identity, exchange) = synchronized(gattLock) {
             if (this.gatt !== gatt || characteristic !== eventCharacteristic) return
             (currentIdentity ?: return) to pendingExchange

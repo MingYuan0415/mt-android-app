@@ -25,6 +25,8 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.test.core.app.ApplicationProvider
 import com.microtech.FailureScreenshot
 import com.microtech.R
+import com.microtech.link.stream.StreamInfo
+import com.microtech.session.NetworkSharingActions
 import com.microtech.link.v1.Operation
 import com.microtech.link.v1.OperationPhase
 import com.microtech.session.WifiProvision
@@ -94,6 +96,7 @@ class DeviceLinkHomeScreenTest {
         state: DeviceLinkSessionState,
         hostState: DeviceLinkHostState = DeviceLinkHostState(true, true),
         callbacks: TestCallbacks = TestCallbacks(),
+        sharing: NetworkSharingActions? = null,
         current: () -> DeviceLinkSessionState = { state },
     ) {
         composeRule.setContent {
@@ -108,6 +111,7 @@ class DeviceLinkHomeScreenTest {
                     onConnectDevice = callbacks.onConnectDevice,
                     onStartDeviceScan = callbacks.onStartDeviceScan,
                     onRefresh = callbacks.onRefresh,
+                    sharing = sharing,
                     onStartScan = callbacks.onStartScan,
                     onKeepConnected = callbacks.onKeepConnected,
                     onRetryWeather = callbacks.onRetryWeather,
@@ -474,10 +478,30 @@ class DeviceLinkHomeScreenTest {
     }
 
     @Test
+    fun newlyPairedNetworkPeerOffersBothRoutesOnHome() {
+        val device = androidx.compose.runtime.mutableStateOf(DeviceLinkSessionState(devices = candidates))
+        val actions = TestSharing()
+        var scans = 0
+        render(device.value, callbacks = TestCallbacks().apply { onStartScan = { ++scans } },
+            sharing = actions) { device.value }
+        click("add-device")
+        composeRule.onNodeWithText("Kitchen").performScrollTo().performClick()
+        composeRule.runOnIdle { device.value = connectedState().copy(streamInfo = StreamInfo(239, 5)) }
+        composeRule.onNodeWithTag("nav-wifi").performScrollTo().assertIsDisplayed()
+        click("nav-sharing")
+        click("sharing-switch")
+        assertTrue(actions.state.value.enabled)
+        composeRule.onNodeWithTag("back").performClick()
+        composeRule.onNodeWithTag("nav-files").assertExists()
+        assertEquals(0, scans)
+    }
+
+    @Test
     fun connectedHomeOnlyOffersNetworkSetup() {
         render(connectedState())
         composeRule.onNodeWithTag("connect").assertDoesNotExist()
         composeRule.onNodeWithTag("nav-wifi").assertIsEnabled()
+        composeRule.onNodeWithTag("nav-sharing").assertDoesNotExist()
     }
 
     @Test

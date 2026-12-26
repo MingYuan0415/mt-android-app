@@ -35,6 +35,7 @@ android {
         compose = true
     }
     sourceSets {
+        getByName("androidTest").assets.directories.add(layout.buildDirectory.dir("network-fixture").get().asFile.path)
         getByName("main").java.directories.apply {
             clear()
             add("${projectDir}/src/main/java")
@@ -51,7 +52,7 @@ android {
 
 tasks.withType<Test>().configureEach {
     val contract = rootProject.file("contracts/device_link")
-    inputs.files(contract.resolve("stream/vectors/golden.json"), contract.resolve("file/vectors/golden.json"))
+    inputs.files(listOf("stream", "file", "network").map { contract.resolve("$it/vectors/golden.json") })
     systemProperty("deviceLinkContract", contract.absolutePath)
 }
 

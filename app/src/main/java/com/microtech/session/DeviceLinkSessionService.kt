@@ -23,6 +23,8 @@ import androidx.core.content.ContextCompat
 import com.microtech.DeviceLinkApplication
 import com.microtech.MainActivity
 import com.microtech.R
+import com.microtech.link.network.networkUtcMillis
+import com.microtech.link.network.phoneNetworkChanges
 import com.microtech.link.v1.WifiSecurity
 import com.microtech.storage.AndroidTransferStore
 import kotlinx.coroutines.CoroutineScope
@@ -34,6 +36,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Owns the single BLE client independently from Activity recreation. */
 class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
@@ -47,6 +50,8 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var fileSession: FileTransferSession
     override val files: FileActions get() = fileSession
+    private lateinit var sharing: NetworkSharingSession
+    override val network: NetworkSharingActions get() = sharing
     private var notificationText: String? = null
     private val foregroundStarted get() = notificationText != null
     private var configurationRetentionJob: Job? = null
@@ -65,8 +70,11 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
 
     override fun onCreate() {
         super.onCreate()
+        sharing = NetworkSharingSession(serviceScope, AndroidSharingStore(this),
+            phoneNetworkChanges(this), ::networkUtcMillis, { fileSession.state.value.busy })
         fileSession = FileTransferSession(serviceScope, AndroidTransferStore(this),
-            (application as DeviceLinkApplication).fileOperationLock)
+            (application as DeviceLinkApplication).fileOperationLock,
+            beforeFile = { endpoint -> withContext(Dispatchers.Main.immediate) { sharing.beforeFile(endpoint) } })
         ContextCompat.registerReceiver(
             this,
             bluetoothStateReceiver,
@@ -86,7 +94,9 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
         if (uiForeground) engine.onAppForegrounded(host) else engine.onHostStateChanged(host)
         observation = serviceScope.launch {
             engine.state.collect { snapshot ->
-                fileSession.attach(if (snapshot.canControlDevice && snapshot.hostReady) client.streamEndpoint else null)
+                val endpoint = if (snapshot.canControlDevice && snapshot.hostReady) client.streamEndpoint else null
+                sharing.attach(endpoint)
+                fileSession.attach(endpoint)
                 sessionState.value = snapshot
                 reconcileNotification(snapshot)
             }
@@ -96,6 +106,7 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
     override fun retrySession() {
         if (!engine.state.value.sessionUnavailable) return
         observation?.cancel()
+        sharing.attach(null)
         engine.close()
         createEngine()
     }
@@ -175,6 +186,7 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
     override fun onDestroy() {
         configurationRetentionJob?.cancel()
         fileSession.attach(null)
+        sharing.attach(null)
         runCatching { unregisterReceiver(bluetoothStateReceiver) }
         serviceScope.cancel()
         engine.close()

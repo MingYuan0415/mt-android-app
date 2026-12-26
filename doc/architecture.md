@@ -8,7 +8,8 @@ This guide maps the single `:app` module and its runtime owners. Each package RE
 2. [MainActivity](../app/src/main/java/com/microtech/MainActivity.kt) handles Bluetooth, approximate location and notification permissions, system settings, binding and foreground transitions. It hands the bound repository to [Compose](../app/src/main/java/com/microtech/ui/devicelink/README.md).
 3. The [session service](../app/src/main/java/com/microtech/session/README.md) exposes one stable repository and StateFlow across engine replacement. UI actions enter through the repository. The engine serializes session work. If its event stream ends, an explicit retry replaces the engine, client and observation while preserving the UI subscription.
 4. The [v1 client](../app/src/main/java/com/microtech/link/v1/README.md) issues transactions over `V1Transport`. The [Android BLE adapter](../app/src/main/java/com/microtech/link/ble/README.md) implements this boundary and owns GATT resources. Events return through the client to the engine.
-5. Presentation maps the snapshot to the [theme and navigation](design/README.md). Page changes have no ownership of the connection.
+5. [Phone networking](../app/src/main/java/com/microtech/link/network/README.md) binds DNS and TCP to Android's current network. The service scopes its sharing policy to the authenticated binding and opens the relay on demand.
+6. Presentation maps the snapshot to the [theme and navigation](design/README.md). Page changes have no ownership of the connection.
 
 ## Lifetime
 

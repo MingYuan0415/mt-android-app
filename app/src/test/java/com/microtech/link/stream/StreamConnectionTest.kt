@@ -39,7 +39,13 @@ class StreamConnectionTest {
     @Test
     fun infoAndInvalidValuesFromSharedContract() {
         assertEquals(239, info.psm)
-        assertTrue(StreamPurpose.entries.all(info::supports))
+        assertTrue(info.supports(StreamPurpose.FILES))
+        assertTrue(info.supports(StreamPurpose.DIAGNOSTICS))
+        assertTrue(!info.supports(StreamPurpose.NETWORK))
+        val network = requireNotNull(StreamInfo.parse(golden.bytes("network_info")))
+        assertTrue(network.supports(StreamPurpose.FILES))
+        assertTrue(network.supports(StreamPurpose.NETWORK))
+        assertTrue(!network.supports(StreamPurpose.DIAGNOSTICS))
         val invalid = golden.getJSONArray("invalid_info")
         repeat(invalid.length()) { assertNull(StreamInfo.parse(invalid.getString(it).hexToByteArray())) }
     }
@@ -52,7 +58,10 @@ class StreamConnectionTest {
             val socket = TestSocket(object : ByteArrayInputStream(reply) {
                 override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, minOf(len, 3))
             })
-            val endpoint = StreamConnection(info) { socket }
+            val supported = if (purpose == StreamPurpose.NETWORK) {
+                requireNotNull(StreamInfo.parse(golden.bytes("network_info")))
+            } else info
+            val endpoint = StreamConnection(supported) { socket }
             endpoint.withStream(purpose) {
                 assertEquals(UUID.fromString("00010203-0405-0607-0809-0a0b0c0d0e0f"), it.bindingId)
                 val bytes = ByteArray(payload.size)

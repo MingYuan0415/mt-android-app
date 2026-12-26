@@ -11,6 +11,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
@@ -111,7 +112,13 @@ internal class DeviceFileClient(
             progress(position)
             while (position < task.size) {
                 currentCoroutineContext().ensureActive()
-                val count = minOf(FileWire.SEND_PAYLOAD, bytesToBoundary(position, task.size))
+                // Both CoCs share the phone's ACL queue. Leave airtime for the network
+                // on each high-priority connection interval, even if it starts mid-upload.
+                val sharing = endpoint.info.simultaneousFilesAndNetwork &&
+                    endpoint.network?.snapshots?.value?.active == true
+                if (sharing) delay(SHARED_INTERVAL_MS)
+                val payload = if (sharing) SHARED_PAYLOAD else FileWire.SEND_PAYLOAD
+                val count = minOf(payload, bytesToBoundary(position, task.size))
                 source.readFileBytes(wire.bytes, count, FileWire.HEADER)
                 hash.update(wire.bytes, FileWire.HEADER, count)
                 wire.data(count)
@@ -213,6 +220,8 @@ private fun InputStream.readFileBytes(bytes: ByteArray, count: Int, start: Int =
     }
 }
 
+private const val SHARED_INTERVAL_MS = 15L
+private const val SHARED_PAYLOAD = FileWire.SDU_BYTES * 2 - FileWire.HEADER
 private const val PREPARATION_INTERVAL_NANOS = 15_000_000_000L
 
 private suspend fun verifyPrefix(

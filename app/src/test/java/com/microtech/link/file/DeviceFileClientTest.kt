@@ -1,5 +1,8 @@
 package com.microtech.link.file
 
+import com.microtech.link.network.NetworkControl
+import com.microtech.link.network.NetworkRoute
+import com.microtech.link.network.NetworkSnapshot
 import com.microtech.link.stream.DeviceStream
 import com.microtech.link.stream.StreamEndpoint
 import com.microtech.link.stream.StreamInfo
@@ -15,6 +18,7 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -203,6 +207,29 @@ class DeviceFileClientTest {
             }
             assertArrayEquals(content, actual.toByteArray())
         }
+    }
+
+    @Test
+    fun uploadReservesAirtimeOnlyWhileTheNetworkIsActive() = runBlocking {
+        val content = ByteArray(10_000) { it.toByte() }
+        val task = put.copy(size = content.size.toLong(), digest = content.hash())
+        val link = Link(ready(content) + golden.bytes("complete"))
+        val status = MutableStateFlow(NetworkSnapshot(binding, 1, 0, NetworkRoute.PHONE, false, false))
+        val endpoint = object : StreamEndpoint by link {
+            override val info = StreamInfo(239, 13)
+            override val network = object : NetworkControl {
+                override val snapshots = status
+                override suspend fun write(value: ByteArray) = error("unexpected control write")
+            }
+        }
+        val progress = mutableListOf<Long>()
+        DeviceFileClient(endpoint).upload(task, false, { content.inputStream() }, {}) { offset ->
+            progress.add(offset)
+            status.value = status.value.copy(active = progress.size == 2)
+        }
+        val segments = progress.zipWithNext { previous, next -> (next - previous).toInt() }
+        assertEquals(listOf(FileWire.SEND_PAYLOAD, 487, FileWire.SEND_PAYLOAD), segments.take(3))
+        assertEquals(content.size, segments.sum())
     }
 
     @Test

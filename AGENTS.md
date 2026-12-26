@@ -27,7 +27,8 @@ Load only the entries relevant to the task. Follow links to the affected module 
 
 - Keep analysis read-only. Change only the requested scope and preserve unrelated edits.
 - Prefer simple solutions. Avoid redundant checks, abstractions and new build gates.
-- Select checks by impact. Reuse results while their inputs remain unchanged. Report unverified behavior explicitly.
+- Run the smallest set of [checks](doc/verification.md) that covers the change and its actual consumers. Reuse passing results across edits and commits while the relevant inputs stay unchanged.
+- Start with summaries. Read only the relevant patches, failure logs and screenshots. Report results and gaps in the conversation.
 - Use a dedicated emulator for Android tests. Operate physical devices only on explicit instruction.
 
 ## Coding and Documentation Style

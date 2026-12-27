@@ -35,6 +35,18 @@ internal class DeviceFileClient(
         block(FileWire(stream))
     }
 
+    suspend fun wallpaperInfo(bindingId: UUID? = null) =
+        transaction(bindingId) { it.wallpaperInfo() }
+
+    suspend fun prepareWallpaper(bindingId: UUID) =
+        transaction(bindingId) { it.prepareWallpaper() }
+
+    suspend fun applyWallpaper(task: FileTransfer, actualPath: String) =
+        transaction(task.bindingId) { it.applyWallpaper(actualPath, task) }
+
+    suspend fun resetWallpaper(bindingId: UUID) =
+        transaction(bindingId) { it.resetWallpaper() }
+
     suspend fun list(
         path: String = "",
         bindingId: UUID? = null,

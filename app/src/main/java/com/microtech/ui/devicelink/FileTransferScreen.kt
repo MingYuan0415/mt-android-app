@@ -43,6 +43,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.flow.first
 import kotlin.math.roundToInt
 
 @Composable
@@ -63,8 +64,11 @@ internal fun FileTransferScreen(
         }
         return
     }
-    LaunchedEffect(files, session.pairing.authorizationId) {
-        if (files.state.value.directory == null) files.list("")
+    LaunchedEffect(files, session.pairing.authorizationId, state.directory == null) {
+        if (state.directory == null) {
+            val current = files.state.first { !it.busy }
+            if (current.directory == null) files.list("")
+        }
     }
     FileBrowser(state, files, chooseUpload)
 }
@@ -77,11 +81,14 @@ internal fun FileBrowser(state: FileSessionState, files: FileActions, chooseUplo
     val directory = state.directory
     if (directory == null) {
         Page("files-screen", hero = true) {
+            if (state.transfer != null) {
+                TransferPanel(state.transfer, files, enabled = !state.loading)
+            }
             if (state.error != null) {
                 Icon(Icons.Rounded.SdCardAlert, null, Modifier.size(48.dp), tint = MaterialTheme.colorScheme.error)
                 Text(state.error, Modifier.testTag("file-error").semantics { liveRegion = LiveRegionMode.Polite })
                 Primary(stringResource(R.string.files_refresh), "file-refresh", !state.loading) { files.list("") }
-            } else {
+            } else if (state.transfer == null) {
                 CircularProgressIndicator()
                 Hint(stringResource(R.string.files_reading))
             }
@@ -340,7 +347,7 @@ private fun FileControls(state: FileSessionState, files: FileActions, chooseUplo
 }
 
 @Composable
-private fun TransferPanel(status: TransferStatus, files: FileActions, enabled: Boolean) {
+internal fun TransferPanel(status: TransferStatus, files: FileActions, enabled: Boolean) {
     var confirm by rememberSaveable(status.name, status.direction) { mutableStateOf(false) }
     val phase = status.phase
     val uploading = status.direction == FileDirection.UPLOAD
@@ -353,8 +360,9 @@ private fun TransferPanel(status: TransferStatus, files: FileActions, enabled: B
         TransferPhase.PREPARING -> R.string.files_preparing
         TransferPhase.RUNNING -> if (uploading) R.string.files_uploading else R.string.files_downloading
         TransferPhase.VERIFYING -> R.string.files_verifying
+        TransferPhase.APPLYING -> R.string.wallpaper_applying
         TransferPhase.PAUSING -> R.string.files_pausing
-        TransferPhase.PAUSED -> R.string.files_paused
+        TransferPhase.PAUSED -> if (status.applyOnly) R.string.wallpaper_pending else R.string.files_paused
         TransferPhase.CANCELLING -> R.string.files_cancelling
         TransferPhase.CANCEL_PENDING -> R.string.files_cancel_pending
     }
@@ -397,12 +405,17 @@ private fun TransferPanel(status: TransferStatus, files: FileActions, enabled: B
                         enabled = enabled) {
                         Icon(if (paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause, null, Modifier.size(20.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(stringResource(if (paused) R.string.files_continue else R.string.files_pause))
+                        Text(stringResource(when {
+                            status.applyOnly -> R.string.wallpaper_retry_apply
+                            paused -> R.string.files_continue
+                            else -> R.string.files_pause
+                        }))
                     }
                 }
                 if (phase == TransferPhase.CANCEL_PENDING) {
                     Link(stringResource(R.string.files_retry_cancel), "file-cancel", enabled, files::cancel)
-                } else if (phase != TransferPhase.CANCELLING && phase != TransferPhase.PAUSING) {
+                } else if (phase != TransferPhase.CANCELLING && phase != TransferPhase.PAUSING &&
+                    phase != TransferPhase.APPLYING) {
                     TextButton({ confirm = true }, Modifier.testTag("file-cancel").heightIn(min = 48.dp),
                         enabled = enabled, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
                         Text(stringResource(R.string.files_cancel))

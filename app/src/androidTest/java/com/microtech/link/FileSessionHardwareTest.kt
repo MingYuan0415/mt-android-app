@@ -1,15 +1,26 @@
 package com.microtech.link
 
+import android.app.Activity
+import android.app.Instrumentation
 import android.app.KeyguardManager
 import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Shader
 import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.graphics.createBitmap
 import androidx.core.net.toUri
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.hasText
@@ -27,6 +38,8 @@ import com.microtech.session.DeviceLinkSessionRepository
 import com.microtech.session.DeviceLinkSessionService
 import com.microtech.session.TransferPhase
 import com.microtech.storage.AndroidTransferStore
+import com.microtech.ui.devicelink.WallpaperCrop
+import com.microtech.ui.devicelink.WallpaperFrame
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
@@ -38,12 +51,146 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
-/** Opt-in real activity + service tests. Only the preceding hardware run's synthetic file is selected. */
+/** Paired activity and service probes use synthetic files, or the pending wallpaper for an explicit retry. */
 class FileSessionHardwareTest : PairedSessionHardware() {
     private lateinit var session: DeviceLinkSessionRepository
     private val files get() = session.files.state.value
     private val tag get() = requireNotNull(args.getString("tag")).also { require(it.matches(Regex("[a-zA-Z0-9]{4,24}"))) }
     private val name get() = "MT-$tag-large.bin"
+
+    private fun checkWallpaperPreview() {
+        await("saved photo preview") {
+            !files.busy && compose.onAllNodesWithTag("wallpaper-photo").fetchSemanticsNodes().isNotEmpty()
+        }
+        assertTrue(compose.onAllNodesWithTag("wallpaper-set").fetchSemanticsNodes().isEmpty())
+        record("PASS saved wallpaper preview")
+    }
+
+    private fun reopenWallpaper() {
+        click("back")
+        click("nav-wallpaper")
+        checkWallpaperPreview()
+        assertNull(files.error)
+    }
+
+    private fun wallpaper(mode: String) {
+        click("nav-wallpaper")
+        await("native dimensions") { !files.loading && (files.wallpaper != null || files.error != null) }
+        assertNull(files.error)
+        val info = requireNotNull(files.wallpaper)
+        record("INFO ${info.width}x${info.height} active=${info.active} sd=${info.sdReady} custom=${info.filename.isNotEmpty()}")
+        if (mode == "wallpaper-info") {
+            if (files.wallpaperPreview != null) {
+                checkWallpaperPreview()
+                reopenWallpaper()
+                record("PASS local preview after leaving and reopening the editor")
+            }
+            record("INFO pending=${files.transfer?.wallpaper == true} applyOnly=${files.transfer?.applyOnly == true}")
+            return
+        }
+        if (mode == "wallpaper-retry") {
+            val pending = requireNotNull(files.transfer)
+            assertTrue(pending.wallpaper && pending.applyOnly)
+            click("file-resume")
+            await("retry application") { !files.busy }
+            assertNull(files.error)
+            assertTrue(files.wallpaper?.active == true)
+            assertEquals(pending.name, files.wallpaper?.filename)
+            record("PASS receipted file applied after reconnect")
+        } else if (mode == "wallpaper-reset") {
+            val saved = files.wallpaperPreview
+            assertNull(files.transfer)
+            click("wallpaper-restore")
+            click("confirm")
+            await("restore") { !files.loading }
+            assertNull(files.error)
+            assertTrue(files.wallpaper?.active == true && files.wallpaper?.filename == "")
+            assertNull(files.wallpaperPreview)
+            assertFalse(saved?.exists() == true)
+        } else {
+            assertNull(files.transfer)
+            assertTrue(info.sdReady)
+            val picture = createBitmap(1240, 900)
+            val canvas = Canvas(picture)
+            val sky = Paint().apply {
+                shader = LinearGradient(0f, 0f, 0f, 900f,
+                    intArrayOf(0xff151535.toInt(), 0xff69599b.toInt(), 0xffff9d83.toInt(), 0xff143765.toInt()),
+                    floatArrayOf(0f, 0.42f, 0.64f, 1f), Shader.TileMode.CLAMP)
+            }
+            canvas.drawPaint(sky)
+            canvas.drawCircle(740f, 490f, 110f, Paint().apply { color = 0xffffe5ac.toInt() })
+            val expected = WallpaperFrame(picture.width, picture.height, info).encode(picture, WallpaperCrop())
+            val resolver = instrumentation.targetContext.contentResolver
+            val photo = requireNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                ContentValues().apply {
+                    put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }))
+            // Substitute only the picker result. Exercise the production editor and paired session.
+            val result = Instrumentation.ActivityResult(Activity.RESULT_OK, Intent().setData(photo))
+            val picker = instrumentation.addMonitor(android.content.IntentFilter(MediaStore.ACTION_PICK_IMAGES).apply {
+                addDataType("image/*")
+            }, result, true)
+            try {
+                requireNotNull(resolver.openOutputStream(photo)).use {
+                    assertTrue(picture.compress(Bitmap.CompressFormat.PNG, 100, it))
+                }
+                picture.recycle()
+                click("wallpaper-choose")
+                await("photo decoded") { compose.onAllNodesWithTag("wallpaper-set").fetchSemanticsNodes().isNotEmpty() }
+                click("wallpaper-set")
+                await("applied", 60000L) { files.notice != null || files.error != null || !files.connected }
+                assertTrue(files.connected)
+                assertNull(files.error)
+                assertTrue(files.wallpaper?.active == true && files.wallpaper?.filename?.startsWith("MT_WP_") == true)
+            } finally {
+                instrumentation.removeMonitor(picker)
+                resolver.delete(photo, null, null)
+            }
+            assertTrue(expected.contentEquals(requireNotNull(files.wallpaperPreview).readBytes()))
+            reopenWallpaper()
+            val path = "DCIM/${requireNotNull(files.wallpaper).filename}"
+            val store = AndroidTransferStore(instrumentation.targetContext)
+            assertNull(store.load(info.bindingId))
+            instrumentation.runOnMainSync { session.files.list("DCIM") }
+            await("DCIM") { !files.loading && files.directory?.path == "DCIM" }
+            while (requireNotNull(files.directory).let { dir ->
+                    dir.entries.none { dir.child(it.name) == path } && dir.cursor.hasMore
+                }) {
+                instrumentation.runOnMainSync { session.files.list("DCIM", append = true) }
+                await("DCIM page") { !files.loading }
+                assertNull(files.error)
+            }
+            val directory = requireNotNull(files.directory)
+            val entry = directory.entries.single { directory.child(it.name) == path }
+            instrumentation.runOnMainSync { session.files.download(entry) }
+            await("downloaded", 60000L) { files.transfer == null || files.error != null }
+            assertNull(files.error)
+            val savedName = requireNotNull(files.notice).substringAfterLast('/')
+            val downloads = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val uri = resolver.query(downloads, arrayOf(MediaStore.Downloads._ID),
+                "${MediaStore.Downloads.DISPLAY_NAME} = ?", arrayOf(savedName), null)!!.use {
+                assertTrue(it.moveToFirst() && it.count == 1)
+                android.content.ContentUris.withAppendedId(downloads, it.getLong(0))
+            }
+            try {
+                val bytes = requireNotNull(resolver.openInputStream(uri)).use { it.readBytes() }
+                assertTrue(expected.contentEquals(bytes))
+                val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                assertEquals(info.width, decoded.width)
+                assertEquals(info.height, decoded.height)
+                record("PASS crop, PUT, apply, GET exact JPEG ${bytes.size} bytes")
+            } finally {
+                resolver.delete(uri, null, null)
+            }
+        }
+        val updated = files.wallpaper
+        instrumentation.runOnMainSync { session.files.readWallpaper() }
+        await("selection read back") { !files.loading }
+        assertNull(files.error)
+        assertEquals(updated, files.wallpaper)
+        record("PASS wallpaper selection read back")
+    }
 
     @Test
     fun pairedPhoneLifecycle() {
@@ -70,6 +217,10 @@ class FileSessionHardwareTest : PairedSessionHardware() {
                     session = requireNotNull(binding.poll(10, TimeUnit.SECONDS))
                     await("connected") { session.state.value.canControlDevice && files.connected }
                     val mode = args.getString("probe")
+                    if (mode != null && mode in setOf("wallpaper", "wallpaper-info", "wallpaper-reset", "wallpaper-retry")) {
+                        wallpaper(mode)
+                        return@use
+                    }
                     val retain = mode in setOf("keep", "complete", "sleepKeep", "sleepToggle")
                     peerKey = session.network.state.value.binding?.toString() ?: session.state.value.selectedDeviceAddress
                     originalKeep = session.state.value.keepConnected

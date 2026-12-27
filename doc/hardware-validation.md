@@ -103,6 +103,21 @@ cancellation. Use `resume` on the file probe for interruptions at 25%, 50%
 and 90%. Record byte counts, elapsed time, checksums, concurrent status queries
 and memory samples for each direction.
 
+For the photo clock, run `com.microtech.link.FileSessionHardwareTest` with
+`-e hardware file-ui` and one of these `-e probe` values.
+
+- `wallpaper-info` reads the native dimensions, SD availability, selection
+  and pending transfer state. When a local preview exists, it also checks
+  that the photo appears after leaving and reopening the editor.
+- `wallpaper` supplies a synthetic image as the picker result, uses the
+  editor to apply it, then downloads the JPEG and compares its bytes and
+  dimensions. The phone removes the picker and download fixtures and keeps
+  the cropped JPEG as the current private preview. The card retains the JPEG
+  under `DCIM/` and the receipt, and the photo clock stays active.
+- `wallpaper-retry` retries application of a completed upload after reconnect.
+- `wallpaper-reset` activates the built-in lighthouse and clears the private
+  preview for that binding, even without an SD card.
+
 ## Evidence
 
 - Record Android, firmware, and contract commits plus device/OS identifiers.

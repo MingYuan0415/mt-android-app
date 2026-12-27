@@ -11,6 +11,7 @@ import java.util.UUID
 internal enum class FileOpcode(val code: Int) {
     LIST(1), STAT(2), PUT(3), GET(4), READY(5), DATA(6), CHECKPOINT(7), FINISH(8),
     COMPLETE(9), CANCEL(10), ERROR(11),
+    WALLPAPER_INFO(12), WALLPAPER_PREPARE(13), WALLPAPER_APPLY(14), WALLPAPER_RESET(15),
 }
 
 /** One reusable frame buffer per transaction. Neither headers nor payloads need SDU alignment. */
@@ -109,14 +110,57 @@ internal class FileWire(private val stream: DeviceStream) {
     private fun size() = frame.long.also { fileCheck(it >= 0, FileFailure.TOO_LARGE) }
     private fun hash() = ByteArray(32).also { frame.get(it) }.toHexString()
 
-    private fun path(): String {
+    private fun path(allowEmpty: Boolean = false): String {
         val length = frame.short.toInt() and 0xffff
+        if (allowEmpty && length == 0) return ""
         fileCheck(length in 1..minOf(frame.remaining(), 1023))
         val start = frame.position()
         frame.position(start + length)
         val path = bytes.decodeToString(start, start + length, throwOnInvalidSequence = true)
         path.split('/').forEach(::validateName)
         return path
+    }
+
+    private fun flag() = u8().also { fileCheck(it in 0..1) } == 1
+
+    fun wallpaperInfo(): WallpaperInfo {
+        send(FileOpcode.WALLPAPER_INFO, 0)
+        fileCheck(receive() == FileOpcode.WALLPAPER_INFO)
+        return body {
+            val width = frame.short.toInt() and 0xffff
+            val height = frame.short.toInt() and 0xffff
+            fileCheck(width > 0 && height > 0 && width.toLong() * height <= 4 * 1024 * 1024)
+            val active = flag()
+            val sdReady = flag()
+            val name = path(allowEmpty = true)
+            if (name.isNotEmpty()) validateName(name)
+            WallpaperInfo(stream.bindingId, width, height, active, sdReady, name)
+        }
+    }
+
+    fun prepareWallpaper(): DeviceDirectory {
+        send(FileOpcode.WALLPAPER_PREPARE, 0)
+        fileCheck(receive() == FileOpcode.WALLPAPER_PREPARE)
+        return body {
+            DeviceDirectory(stream.bindingId, "DCIM", FileCursor(u32(), u32()), 0, 0, emptyList())
+        }
+    }
+
+    fun applyWallpaper(path: String, task: FileTransfer) {
+        fileCheck(path.substringBeforeLast('/', "") == "DCIM", FileFailure.INVALID)
+        message(FileOpcode.WALLPAPER_APPLY) {
+            putPath(path)
+            putLong(task.size)
+            put(requireNotNull(task.digest).hexToByteArray())
+        }
+        fileCheck(initialResponse() == FileOpcode.WALLPAPER_APPLY)
+        body { Unit }
+    }
+
+    fun resetWallpaper() {
+        send(FileOpcode.WALLPAPER_RESET, 0)
+        fileCheck(receive() == FileOpcode.WALLPAPER_RESET)
+        body { Unit }
     }
 
     fun directory(path: String): DeviceDirectory {

@@ -6,6 +6,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.microtech.link.file.DeviceDirectory
 import com.microtech.link.file.DeviceFile
 import com.microtech.link.file.FileCursor
+import com.microtech.link.file.WallpaperInfo
 import com.microtech.link.file.sha256
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
@@ -83,6 +84,54 @@ class TransferStoreTest {
             }
         } finally {
             for (uri in uris) resolver.delete(uri.toUri(), null, null)
+        }
+    }
+
+    @Test
+    fun wallpaperStagesOnlyTheExportAndRestoresTheReceiptedPath() {
+        val record = store.wallpaper(directory.copy(path = "DCIM"), bytes)
+        try {
+            assertTrue(record.wallpaper)
+            assertTrue(record.task.path.startsWith("DCIM/MT_WP_"))
+            assertTrue(record.task.path.endsWith(".jpg"))
+            assertEquals(sha256().digest(bytes).toHexString(), record.task.digest)
+            assertArrayEquals(bytes, store.source(record).use { it.readBytes() })
+            val pending = record.copy(committedPath = "DCIM/MT_WP_1 (1).jpg")
+            store.save(pending)
+            assertEquals(pending, AndroidTransferStore(context).load(directory.bindingId))
+        } finally {
+            store.remove(record)
+        }
+        assertTrue(runCatching { store.source(record).close() }.isFailure)
+    }
+
+    @Test
+    fun onlyTheLastAppliedJpegIsKeptForTheMatchingBindingAndActualName() {
+        val dcim = directory.copy(path = "DCIM")
+        val info = WallpaperInfo(directory.bindingId, 368, 448, true, true, "MT_WP_1 (1).jpg")
+        try {
+            val upload = store.wallpaper(dcim, bytes).copy(committedPath = dcim.child(info.filename))
+            assertNull(store.wallpaperPreview(info))
+            val retained = requireNotNull(store.retainWallpaperPreview(upload))
+            assertEquals(retained, AndroidTransferStore(context).retainWallpaperPreview(upload))
+            store.remove(upload)
+            val reopened = AndroidTransferStore(context)
+            assertArrayEquals(bytes, requireNotNull(reopened.wallpaperPreview(info)).readBytes())
+            assertNull(reopened.wallpaperPreview(info.copy(bindingId = UUID.randomUUID())))
+            assertNull(reopened.wallpaperPreview(info.copy(filename = "")))
+            assertNull(reopened.wallpaperPreview(info.copy(filename = "MT_WP_1.jpg")))
+
+            val replacement = info.copy(filename = "MT_WP_2.jpg")
+            val next = store.wallpaper(dcim, bytes.reversedArray()).copy(committedPath = dcim.child(replacement.filename))
+            store.retainWallpaperPreview(next)
+            store.remove(next)
+            assertFalse(retained.exists())
+            assertArrayEquals(bytes.reversedArray(), requireNotNull(reopened.wallpaperPreview(replacement)).readBytes())
+            store.clearWallpaperPreview(info.bindingId)
+            assertNull(reopened.wallpaperPreview(replacement))
+        } finally {
+            store.load(info.bindingId)?.let(store::remove)
+            store.clearWallpaperPreview(info.bindingId)
         }
     }
 

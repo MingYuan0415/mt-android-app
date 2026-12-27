@@ -92,6 +92,45 @@ class DeviceFileClientTest {
     }
 
     @Test
+    fun wallpaperUsesAuthenticatedFileStreamsAndTheCommittedPath() = runBlocking {
+        val capability = StreamInfo.parse(vectors("stream").bytes("wallpaper_info"))
+        assertTrue(requireNotNull(capability).supportsWallpaper)
+        assertFalse(StreamInfo(239, 16).supportsWallpaper)
+        val info = Link(frames("wallpaper_info_response"), 1)
+        assertEquals(WallpaperInfo(binding, 368, 448, true, true, "测.jpg"), info.client.wallpaperInfo())
+        assertArrayEquals(frames("wallpaper_info_request"), info.sent)
+        val prepare = Link(frames("wallpaper_prepare_response"))
+        assertEquals(DeviceDirectory(binding, "DCIM", FileCursor(2, 5), 0, 0, emptyList()),
+            prepare.client.prepareWallpaper(binding))
+        assertArrayEquals(frames("wallpaper_prepare_request"), prepare.sent)
+        val apply = Link(frames("preparing", "wallpaper_apply_response"), 2)
+        apply.client.applyWallpaper(put.copy(path = "DCIM/photo.jpg"), "DCIM/测.jpg")
+        assertArrayEquals(frames("wallpaper_apply_request"), apply.sent)
+        val reset = Link(frames("wallpaper_reset_response"))
+        reset.client.resetWallpaper(binding)
+        assertArrayEquals(frames("wallpaper_reset_request"), reset.sent)
+    }
+
+    @Test
+    fun wallpaperRejectsChangedBindingInvalidFlagsWrongPathAndUnexpectedPayload() {
+        val link = Link(frames("wallpaper_apply_response"))
+        assertThrows(FileTransferException::class.java) {
+            runBlocking { link.client.resetWallpaper(UUID.randomUUID()) }
+        }
+        assertThrows(FileTransferException::class.java) {
+            runBlocking { link.client.applyWallpaper(put, "DCIM/extra/photo.jpg") }
+        }
+        assertEquals(0, link.sent.size)
+        for (offset in listOf(7, 8)) {
+            val invalid = frames("wallpaper_info_response").apply { this[offset] = 2 }
+            assertThrows(FileTransferException::class.java) { runBlocking { Link(invalid).client.wallpaperInfo() } }
+        }
+        assertThrows(FileTransferException::class.java) {
+            runBlocking { Link(frame(15, byteArrayOf(1))).client.resetWallpaper(binding) }
+        }
+    }
+
+    @Test
     fun putGetCancelAndAlreadyCommittedUseSharedFrames() = runBlocking {
         val upload = Link(frames("ready", "complete"))
         val result = upload.client.upload(put, false, { data.inputStream() }, {}, {})

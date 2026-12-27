@@ -23,6 +23,7 @@ import com.microtech.link.file.DownloadTarget
 import com.microtech.link.file.FileDirection
 import com.microtech.link.file.FileFailure
 import com.microtech.link.file.FileTransfer
+import com.microtech.link.file.WallpaperInfo
 import com.microtech.link.file.encodePath
 import com.microtech.link.file.fileCheck
 import com.microtech.link.file.sha256
@@ -30,6 +31,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -116,6 +120,50 @@ internal class AndroidTransferStore(context: Context) : TransferStore {
             remove(record)
             throw failure
         }
+    }
+
+    override fun wallpaper(directory: DeviceDirectory, jpeg: ByteArray): PendingTransfer {
+        val name = "MT_WP_${LocalDateTime.now().format(wallpaperTimestamp)}.jpg"
+        val task = FileTransfer(UUID.randomUUID(), directory.bindingId, FileDirection.UPLOAD,
+            directory.child(name), directory.cursor.generation, directory.cursor.revision, jpeg.size.toLong())
+        val record = PendingTransfer(task, uri = null, wallpaper = true)
+        // The staged JPEG is the upload identity, even after picker access expires.
+        save(record)
+        try {
+            staged(task).outputStream().use { output ->
+                output.write(jpeg)
+                output.fd.sync()
+            }
+            return record.copy(task = task.copy(digest = sha256().digest(jpeg).toHexString())).also(::save)
+        } catch (failure: Throwable) {
+            remove(record)
+            throw failure
+        }
+    }
+
+    private fun previewDirectory(binding: UUID) = File(privateFiles, "wallpaper-$binding")
+
+    override fun wallpaperPreview(info: WallpaperInfo): File? {
+        if (info.filename.isEmpty()) return null
+        return File(previewDirectory(info.bindingId), info.filename).takeIf { it.isFile }
+    }
+
+    override fun retainWallpaperPreview(record: PendingTransfer): File? {
+        val directory = previewDirectory(record.task.bindingId)
+        val filename = requireNotNull(record.committedPath).substringAfterLast('/')
+        val preview = File(directory, filename)
+        val upload = staged(record.task)
+        // A retry after process death may already have moved the staged JPEG.
+        if (upload.exists()) {
+            directory.mkdir()
+            if (!upload.renameTo(preview)) return null
+        } else if (!preview.isFile) return null
+        directory.listFiles()?.forEach { if (it != preview) it.delete() }
+        return preview
+    }
+
+    override fun clearWallpaperPreview(binding: UUID) {
+        previewDirectory(binding).deleteRecursively()
     }
 
     private fun seekable(uri: Uri): Boolean = try {
@@ -205,6 +253,7 @@ internal class AndroidTransferStore(context: Context) : TransferStore {
     }
 
     companion object {
+        private val wallpaperTimestamp = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss_SSS", Locale.ROOT)
         val DOWNLOAD_DIRECTORY = "${Environment.DIRECTORY_DOWNLOADS}/MicroTech/"
     }
 }

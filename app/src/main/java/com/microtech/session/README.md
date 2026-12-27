@@ -31,12 +31,24 @@ If the last authenticated snapshot indicated playback over an available phone ne
 ## File transfers
 
 [FileTransferSession](FileTransferSession.kt) owns the active transfer and the current SD directory.
-The activity keeps the idle session bound while the Android document picker is open.
+The activity keeps the idle session bound while the Android document or photo picker is open.
 Ordinary backgrounding pauses the transfer unless keep-connected is active.
 The [file client](../link/file/DeviceFileClient.kt) checks the persistent binding on each
 transaction and verifies the source and prefix on resume. The [Android store](../storage/AndroidTransferStore.kt)
 uses a retained document grant or a private copy for uploads and a pending MediaStore
 download until verification. Reopen the file page on the same binding to resume manually.
+
+Photo clock uploads use the same exclusive file job and per-binding journal.
+The phone stages the cropped JPEG in private storage and requests the device's
+`DCIM` directory. When the device confirms the upload, the journal retains its
+final path until the device accepts the wallpaper. Retrying this step reuses
+the saved path, size and digest. Cancelling after upload keeps the photo on
+the card.
+
+Once the device confirms application, the store moves the staged JPEG into
+private, backup-excluded storage. It keeps one preview per binding under the
+device's final filename. Applying another photo replaces that copy. Restoring
+the built-in wallpaper from the app clears it.
 
 ## Concurrency and recovery
 

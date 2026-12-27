@@ -5,6 +5,8 @@ import com.microtech.link.file.DeviceFile
 import com.microtech.link.file.DownloadTarget
 import com.microtech.link.file.FileDirection
 import com.microtech.link.file.FileTransfer
+import com.microtech.link.file.WallpaperInfo
+import java.io.File
 import java.io.InputStream
 import java.util.UUID
 import org.json.JSONObject
@@ -15,6 +17,8 @@ internal data class PendingTransfer(
     val uri: String?,
     val releaseGrant: Boolean = false,
     val cancelling: Boolean = false,
+    val wallpaper: Boolean = false,
+    val committedPath: String? = null,
 ) {
     fun encode(): String = JSONObject().apply {
         put("id", task.id.toString())
@@ -30,6 +34,8 @@ internal data class PendingTransfer(
         put("uri", uri)
         put("release", releaseGrant)
         put("cancelling", cancelling)
+        put("wallpaper", wallpaper)
+        put("committedPath", committedPath)
     }.toString()
 
     companion object {
@@ -54,6 +60,8 @@ internal data class PendingTransfer(
                 if (json.has("uri")) json.getString("uri") else null,
                 json.getBoolean("release"),
                 json.getBoolean("cancelling"),
+                wallpaper = json.optBoolean("wallpaper"),
+                committedPath = if (json.has("committedPath")) json.getString("committedPath") else null,
             )
         }
     }
@@ -61,6 +69,10 @@ internal data class PendingTransfer(
 
 internal interface TransferStore {
     suspend fun upload(directory: DeviceDirectory, uri: String): PendingTransfer
+    fun wallpaper(directory: DeviceDirectory, jpeg: ByteArray): PendingTransfer
+    fun wallpaperPreview(info: WallpaperInfo): File?
+    fun retainWallpaperPreview(record: PendingTransfer): File?
+    fun clearWallpaperPreview(binding: UUID)
     fun download(directory: DeviceDirectory, file: DeviceFile): PendingTransfer
     fun source(record: PendingTransfer): InputStream
     fun target(record: PendingTransfer): DownloadTarget

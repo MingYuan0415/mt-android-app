@@ -31,6 +31,7 @@ enum class StreamPurpose(val code: Int, val capability: Int) {
 
 data class StreamInfo(val psm: Int, val capabilities: Int) {
     fun supports(purpose: StreamPurpose) = capabilities and purpose.capability != 0
+    val supportsWallpaper: Boolean get() = supports(StreamPurpose.FILES) && capabilities and 16 != 0
     val simultaneousFilesAndNetwork: Boolean get() = capabilities and 8 != 0
 
     companion object {

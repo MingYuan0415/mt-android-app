@@ -32,6 +32,7 @@ internal fun DeviceOverviewScreen(
     connectSaved: () -> Unit,
     query: () -> Unit,
     files: () -> Unit,
+    wallpaper: () -> Unit,
     sharing: NetworkSharingActions?,
     openSharing: () -> Unit,
     info: () -> Unit,
@@ -119,6 +120,10 @@ internal fun DeviceOverviewScreen(
         Panel {
             if (connected && supportsSharing && (state.recoveryRequired || state.provisioning != null)) {
                 SharingEntry(requireNotNull(sharing), openSharing)
+            }
+            if (connected && state.streamInfo?.supportsWallpaper == true) {
+                Item(stringResource(R.string.wallpaper), Icons.Rounded.Wallpaper,
+                    tag = "nav-wallpaper", onClick = wallpaper)
             }
             if (connected && state.streamInfo?.supports(StreamPurpose.FILES) == true) {
                 Item(stringResource(R.string.file_transfer), Icons.Rounded.Folder, tag = "nav-files", onClick = files)

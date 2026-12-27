@@ -44,6 +44,7 @@ fun DeviceLinkHomeScreen(
     files: FileActions? = null,
     sharing: NetworkSharingActions? = null,
     onChooseUpload: () -> Unit = {},
+    onWallpaperPicker: (String?) -> Unit = {},
     onStartScan: () -> Unit,
     onRetryWeather: () -> Unit = {},
     onWeatherSharing: (String, Boolean) -> Unit = { _, _ -> },
@@ -133,6 +134,7 @@ fun DeviceLinkHomeScreen(
         "about" -> stringResource(R.string.about)
         "wifi" -> stringResource(R.string.wifi)
         "files" -> stringResource(R.string.file_transfer)
+        "wallpaper" -> stringResource(R.string.wallpaper)
         "sharing" -> stringResource(R.string.share_internet)
         "networks" -> stringResource(R.string.setup_wifi)
         "credentials" -> stringResource(R.string.join)
@@ -192,7 +194,7 @@ fun DeviceLinkHomeScreen(
                         configureAfterPairing = null
                         onDisconnectSession()
                     }, onOpenPairingSettings, onOpenBondSettings, openWifi, onConnectWifi, onGetOperation,
-                        { go("files") }, sharing, { go("sharing") }) { go("info") }
+                        { go("files") }, { go("wallpaper") }, sharing, { go("sharing") }) { go("info") }
                 }
                 composable("discover") {
                     DeviceDiscoveryScreen(state, hostState, onOpenHostSettings, onStartDeviceScan) { address ->
@@ -202,6 +204,9 @@ fun DeviceLinkHomeScreen(
                             onConnectDevice(address)
                         }
                     }
+                }
+                composable("wallpaper") {
+                    WallpaperScreen(files, state, onWallpaperPicker, retry)
                 }
                 composable("files") {
                     FileTransferScreen(files, state, onChooseUpload, retry)

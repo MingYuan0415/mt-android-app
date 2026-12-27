@@ -8,12 +8,15 @@ import com.microtech.link.file.FileDirection
 import com.microtech.link.file.FileFailure
 import com.microtech.link.file.FileTransfer
 import com.microtech.link.file.FileTransferException
+import com.microtech.link.file.WallpaperInfo
+import com.microtech.link.file.fileCheck
 import com.microtech.link.stream.StreamEndpoint
 import com.microtech.link.stream.StreamPurpose
 import com.microtech.link.stream.StreamRefused
 import com.microtech.storage.LocalFileException
 import com.microtech.storage.PendingTransfer
 import com.microtech.storage.TransferStore
+import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.UUID
@@ -32,7 +35,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-enum class TransferPhase { PREPARING, RUNNING, VERIFYING, PAUSING, PAUSED, CANCELLING, CANCEL_PENDING }
+enum class TransferPhase { PREPARING, RUNNING, VERIFYING, APPLYING, PAUSING, PAUSED, CANCELLING, CANCEL_PENDING }
 
 data class TransferStatus(
     val direction: FileDirection,
@@ -41,16 +44,21 @@ data class TransferStatus(
     val size: Long = 0,
     val position: Long = 0,
     val bytesPerSecond: Long = 0,
+    val wallpaper: Boolean = false,
+    val applyOnly: Boolean = false,
 )
 
 data class FileSessionState(
     val connected: Boolean = false,
     val directory: DeviceDirectory? = null,
+    val wallpaper: WallpaperInfo? = null,
+    val wallpaperPreview: File? = null,
     val loading: Boolean = false,
     val transfer: TransferStatus? = null,
     val notice: String? = null,
     val error: String? = null,
 ) {
+    internal val bindingId get() = directory?.bindingId ?: wallpaper?.bindingId
     val busy get() = loading || transfer?.let {
         it.phase != TransferPhase.PAUSED && it.phase != TransferPhase.CANCEL_PENDING
     } == true
@@ -58,6 +66,9 @@ data class FileSessionState(
 
 interface FileActions {
     val state: StateFlow<FileSessionState>
+    fun readWallpaper()
+    fun setWallpaper(info: WallpaperInfo, jpeg: ByteArray)
+    fun resetWallpaper(binding: UUID)
     fun list(path: String, append: Boolean = false)
     fun upload(binding: UUID, path: String, uri: String)
     fun download(entry: DeviceFile)
@@ -90,6 +101,45 @@ internal class FileTransferSession(
         mutable.value = FileSessionState(connected = available != null)
     }
 
+    override fun readWallpaper() {
+        val snapshot = state.value
+        if (snapshot.busy || endpoint?.info?.supportsWallpaper != true) return
+        run(snapshot.copy(loading = true, error = null, notice = null)) {
+            val info = client.wallpaperInfo(snapshot.bindingId)
+            val preview = store.wallpaperPreview(info)
+            showPage(info.bindingId) { copy(wallpaper = info, wallpaperPreview = preview) }
+        }
+    }
+
+    override fun setWallpaper(info: WallpaperInfo, jpeg: ByteArray) {
+        val snapshot = state.value
+        if (snapshot.busy || snapshot.transfer != null) return
+        if (info != snapshot.wallpaper || !info.sdReady) {
+            mutable.value = snapshot.copy(error = "设备或存储状态已变化，请刷新后重试")
+            return
+        }
+        // Creating DCIM or publishing a new image invalidates any cached directory cursor.
+        run(snapshot.copy(directory = null).start(FileDirection.UPLOAD, "", wallpaper = true)) {
+            fileCheck(store.load(info.bindingId) == null, FileFailure.BUSY)
+            val directory = client.prepareWallpaper(info.bindingId)
+            transfer(store.wallpaper(directory, jpeg), resume = false)
+        }
+    }
+
+    override fun resetWallpaper(binding: UUID) {
+        val snapshot = state.value
+        val info = snapshot.wallpaper ?: return
+        if (snapshot.busy || snapshot.transfer != null || info.bindingId != binding) return
+        run(snapshot.copy(loading = true, notice = null, error = null)) {
+            client.resetWallpaper(binding)
+            store.clearWallpaperPreview(binding)
+            show {
+                copy(loading = false, wallpaper = info.copy(active = true, filename = ""), wallpaperPreview = null,
+                    notice = "已切换到照片时钟，使用默认壁纸")
+            }
+        }
+    }
+
     override fun list(path: String, append: Boolean) {
         val snapshot = state.value
         if (snapshot.busy) return
@@ -98,24 +148,15 @@ internal class FileTransferSession(
         run(snapshot.copy(loading = true, error = null, notice = null)) {
             val cursor = if (append) requireNotNull(previous).cursor else FileCursor()
             val directory = try {
-                val page = client.list(path, previous?.bindingId, cursor)
+                val page = client.list(path, snapshot.bindingId, cursor)
                 if (append) page.copy(entries = requireNotNull(previous).entries + page.entries) else page
             } catch (error: FileTransferException) {
                 // A remount can remove the entire parent chain, including the target of Back.
                 if (path.isEmpty() || error.reason != FileFailure.NOT_FOUND) throw error
-                client.list("", previous?.bindingId)
+                client.list("", snapshot.bindingId)
             }
-            val saved = store.load(directory.bindingId)
-            val published = saved?.let(store::publishedName)
-            if (saved != null && published != null) store.remove(saved)
-            show {
-                copy(directory = directory, loading = false,
-                    transfer = if (published == null) saved?.paused() else null,
-                    notice = when {
-                        published != null -> downloaded(published)
-                        directory.path != path -> "原目录已不存在，已返回 SD 卡根目录"
-                        else -> null
-                    })
+            showPage(directory.bindingId) {
+                copy(directory = directory, notice = if (directory.path != path) "原目录已不存在，已返回 SD 卡根目录" else null)
             }
         }
     }
@@ -144,10 +185,10 @@ internal class FileTransferSession(
 
     override fun resume() {
         val snapshot = state.value
-        val binding = snapshot.directory?.bindingId ?: return
+        val binding = snapshot.bindingId ?: return
         val status = snapshot.transfer ?: return
         if (snapshot.busy || status.phase != TransferPhase.PAUSED) return
-        run(snapshot.start(status.direction, status.name)) {
+        run(snapshot.start(status.direction, status.name, status.wallpaper)) {
             val record = store.load(binding) ?: throw IOException("找不到已保存的传输记录")
             transfer(record, resume = true)
         }
@@ -158,9 +199,10 @@ internal class FileTransferSession(
 
     private fun stop(cancel: Boolean) {
         val snapshot = state.value
-        val binding = snapshot.directory?.bindingId ?: return
+        val binding = snapshot.bindingId ?: return
         val status = snapshot.transfer ?: return
         if (snapshot.loading || status.phase in setOf(TransferPhase.PAUSING, TransferPhase.CANCELLING)) return
+        if (status.phase == TransferPhase.APPLYING) return
         if (!cancel && status.phase != TransferPhase.RUNNING) return
         val phase = if (cancel) TransferPhase.CANCELLING else TransferPhase.PAUSING
         val stopping = currentWork
@@ -169,6 +211,11 @@ internal class FileTransferSession(
             if (record == null) {
                 // A commit can finish removing its journal while this action waits on fileLock.
                 reportResult(binding, status.direction, stopping?.committedName)
+                return@run
+            }
+            if (record.committedPath != null) {
+                if (cancel) discardWallpaper(record, record.committedPath)
+                else show { copy(transfer = record.paused()) }
                 return@run
             }
             val published = store.publishedName(record)
@@ -182,7 +229,11 @@ internal class FileTransferSession(
                         store.save(checkpoint)
                     }
                     if (committed != null) {
-                        finish(record, committed)
+                        if (record.wallpaper) {
+                            val pending = record.copy(committedPath = committed)
+                            store.save(pending)
+                            show { copy(transfer = pending.paused()) }
+                        } else finish(record, committed)
                         return@run
                     }
                 }
@@ -192,17 +243,20 @@ internal class FileTransferSession(
                     store.save(record.copy(cancelling = true))
                     client.cancelUpload(record.task)
                 } else null
-                finish(record, result)
+                if (record.wallpaper) discardWallpaper(record, result) else finish(record, result)
             }
         }
     }
 
-    private fun FileSessionState.start(direction: FileDirection, name: String) =
-        copy(transfer = TransferStatus(direction, name, TransferPhase.PREPARING), notice = null, error = null)
+    private fun FileSessionState.start(direction: FileDirection, name: String, wallpaper: Boolean = false) =
+        copy(transfer = TransferStatus(direction, name, TransferPhase.PREPARING, wallpaper = wallpaper),
+            notice = null, error = null)
 
     private fun PendingTransfer.paused() = TransferStatus(
-        task.direction, task.path.substringAfterLast('/'),
-        if (cancelling) TransferPhase.CANCEL_PENDING else TransferPhase.PAUSED, task.size, task.offset,
+        task.direction, (committedPath ?: task.path).substringAfterLast('/'),
+        if (cancelling) TransferPhase.CANCEL_PENDING else TransferPhase.PAUSED, task.size,
+        if (committedPath == null) task.offset else task.size,
+        wallpaper = wallpaper, applyOnly = committedPath != null,
     )
 
     private fun run(initial: FileSessionState, action: suspend Work.() -> Unit) {
@@ -235,14 +289,38 @@ internal class FileTransferSession(
             mutable.update { if (id == generation) it.change() else it }
         }
 
+        fun showPage(binding: UUID, update: FileSessionState.() -> FileSessionState) {
+            val saved = store.load(binding)
+            val published = saved?.let(store::publishedName)
+            if (saved != null && published != null) store.remove(saved)
+            show {
+                val page = update()
+                page.copy(loading = false, transfer = if (published == null) saved?.paused() else null,
+                    notice = published?.let(::downloaded) ?: page.notice)
+            }
+        }
+
         fun failure(error: Exception) {
             if (id != generation) return
-            val binding = state.value.directory?.bindingId
+            val binding = state.value.bindingId
             val saved = if (binding != null) runCatching { store.load(binding) }.getOrNull() else null
-            show { copy(loading = false, transfer = saved?.paused(), error = describeFileFailure(error)) }
+            val message = if (saved?.committedPath != null && error is FileTransferException) {
+                when (error.reason) {
+                    FileFailure.BUSY -> "设备正忙，请退出设备上的风格选择页后重试"
+                    FileFailure.INVALID -> "设备无法使用这张图片，请取消后重新选择"
+                    FileFailure.NOT_FOUND, FileFailure.STALE, FileFailure.INTEGRITY ->
+                        "已上传的图片缺失或内容已变更，请取消后重新传输"
+                    else -> describeFileFailure(error)
+                }
+            } else describeFileFailure(error)
+            show { copy(loading = false, transfer = saved?.paused(), error = message) }
         }
 
         suspend fun transfer(record: PendingTransfer, resume: Boolean) {
+            if (record.committedPath != null) {
+                applyWallpaper(record)
+                return
+            }
             val task = record.task
             val base = record.paused().copy(phase = TransferPhase.RUNNING)
             var tick = 0L
@@ -265,7 +343,33 @@ internal class FileTransferSession(
             finish(record, result)
         }
 
+        fun discardWallpaper(record: PendingTransfer, path: String?) {
+            store.remove(record)
+            val message = if (path == null) "已取消设置壁纸" else "已取消设置，图片保留在 /$path"
+            show { copy(transfer = null, directory = null, notice = message) }
+        }
+
+        private suspend fun applyWallpaper(record: PendingTransfer) {
+            val path = requireNotNull(record.committedPath)
+            currentCoroutineContext().ensureActive()
+            show { copy(transfer = record.paused().copy(phase = TransferPhase.APPLYING)) }
+            client.applyWallpaper(record.task, path)
+            val preview = store.retainWallpaperPreview(record)
+            store.remove(record)
+            show {
+                copy(transfer = null, directory = null, notice = "照片时钟壁纸已设置", wallpaperPreview = preview,
+                    wallpaper = wallpaper?.copy(active = true, filename = path.substringAfterLast('/')))
+            }
+        }
+
         suspend fun finish(record: PendingTransfer, result: String?) {
+            if (record.wallpaper && result != null) {
+                // Persist COMPLETE's actual path before a second stream can be interrupted.
+                val pending = record.copy(committedPath = result)
+                store.save(pending)
+                applyWallpaper(pending)
+                return
+            }
             store.remove(record)
             committedName = result
             if (id == generation) reportResult(record.task.bindingId, record.task.direction, result)
@@ -278,9 +382,9 @@ internal class FileTransferSession(
                 uploaded -> "已上传到 /$result"
                 else -> downloaded(result)
             }
-            val directory = state.value.directory
-            show { copy(transfer = null, loading = uploaded, notice = message) }
-            if (uploaded && directory != null) {
+            val directory = state.value.directory?.takeIf { uploaded }
+            show { copy(transfer = null, loading = directory != null, notice = message) }
+            if (directory != null) {
                 val page = client.list(directory.path, binding)
                 show { copy(loading = false, directory = page) }
             }

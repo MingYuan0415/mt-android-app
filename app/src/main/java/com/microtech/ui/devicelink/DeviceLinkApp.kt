@@ -42,6 +42,7 @@ fun DeviceLinkApp(
     onSetWeatherSharing: ((String, Boolean) -> Unit)? = null,
     onSetKeepConnected: ((Boolean) -> Unit)? = null,
     onChooseUpload: () -> Unit = {},
+    onWallpaperPicker: (String?) -> Unit = {},
     sessionUnavailableMessage: String? = null,
     onRetrySession: () -> Unit = {},
 ) {
@@ -87,6 +88,7 @@ fun DeviceLinkApp(
             onRefresh = session::refresh,
             onTestStream = session::testStream,
             files = session.files,
+            onWallpaperPicker = onWallpaperPicker,
             sharing = session.network,
             onChooseUpload = { if (samePairing()) onChooseUpload() },
             onStartScan = { if (samePairing()) session.startWifiScan() },

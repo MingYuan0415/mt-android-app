@@ -5,6 +5,15 @@ import java.nio.charset.CharacterCodingException
 import java.security.MessageDigest
 import java.util.UUID
 
+data class WallpaperInfo(
+    val bindingId: UUID,
+    val width: Int,
+    val height: Int,
+    val active: Boolean,
+    val sdReady: Boolean,
+    val filename: String,
+)
+
 data class DeviceFile(
     val name: String,
     val directory: Boolean,

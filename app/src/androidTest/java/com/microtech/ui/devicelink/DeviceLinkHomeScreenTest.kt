@@ -493,6 +493,10 @@ class DeviceLinkHomeScreenTest {
         assertTrue(actions.state.value.enabled)
         composeRule.onNodeWithTag("back").performClick()
         composeRule.onNodeWithTag("nav-files").assertExists()
+        composeRule.onNodeWithTag("nav-wallpaper").assertDoesNotExist()
+        composeRule.runOnIdle { device.value = connectedState().copy(streamInfo = StreamInfo(239, 21)) }
+        click("nav-wallpaper")
+        composeRule.onNodeWithTag("wallpaper-offline").assertExists()
         assertEquals(0, scans)
     }
 

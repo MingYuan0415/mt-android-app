@@ -33,6 +33,7 @@ import com.microtech.link.file.DeviceDirectory
 import com.microtech.link.file.DeviceFile
 import com.microtech.link.file.FileCursor
 import com.microtech.link.file.FileDirection
+import com.microtech.link.file.WallpaperInfo
 import com.microtech.link.stream.StreamInfo
 import com.microtech.session.DeviceLinkHostState
 import com.microtech.session.DeviceLinkSessionState
@@ -64,6 +65,9 @@ class FileTransferScreenTest {
     private val commands = object : FileActions {
         override val state = MutableStateFlow(FileSessionState(true, volume))
         override fun list(path: String, append: Boolean) { actions += "list($path,$append)" }
+        override fun readWallpaper() { actions += "wallpaper" }
+        override fun setWallpaper(info: WallpaperInfo, jpeg: ByteArray) { actions += "set" }
+        override fun resetWallpaper(binding: UUID) { actions += "reset" }
         override fun upload(binding: UUID, path: String, uri: String) { actions += "upload" }
         override fun download(entry: DeviceFile) { actions += "download(${entry.name})" }
         override fun pause() { actions += "pause" }

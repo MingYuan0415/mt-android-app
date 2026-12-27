@@ -18,6 +18,18 @@ The first connection asks for weather sharing consent. The host requests approxi
 
 The [sharing screen](NetworkSharingScreen.kt) exposes sharing and metered access. It shows the phone network, device route, rates and traffic totals in each direction. Session state drives eligibility, channel contention and background retention hints. The debug build exposes a connection test when the peer advertises diagnostics. NetworkSharingScreenTest exercises switches, status and recreation.
 
+## Photo clock wallpaper
+
+On a connected device with wallpaper support, open **主页壁纸** on the device
+overview. The [editor](WallpaperScreen.kt) uses the reported display size.
+Pick a photo with the system picker, drag or pinch to adjust the centered crop
+and tap **设为主页壁纸**. The clock and shade appear only in the preview.
+The [session](../../session/README.md#file-transfers) sends the JPEG and
+selects the photo clock. Reopening the page shows the saved crop when the
+device binding and filename match the phone's copy. If that copy is unavailable,
+the page shows the selected filename. **恢复默认壁纸** selects the built-in
+lighthouse even when the SD card is unavailable.
+
 ## File transfer
 
 The [file page](FileTransferScreen.kt) is available on a synchronized device advertising
@@ -30,4 +42,4 @@ across navigation and configuration changes.
 
 ## Test boundary
 
-DeviceLinkPresentationTest checks mapping. DeviceLinkHomeScreenTest exercises Compose semantics and actions. Review visible layout and accessibility separately using the [design matrix](../../../../../../../../doc/design/README.md).
+DeviceLinkPresentationTest checks mapping. DeviceLinkHomeScreenTest exercises Compose semantics and actions. WallpaperScreenTest checks orientation, crop restoration, export and the built-in wallpaper flow. Review visible layout and accessibility separately using the [design matrix](../../../../../../../../doc/design/README.md).

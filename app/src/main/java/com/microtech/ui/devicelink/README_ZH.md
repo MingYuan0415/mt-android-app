@@ -18,6 +18,15 @@
 
 [共享页](NetworkSharingScreen.kt)提供共享和计费网络开关，显示手机网络、设备实际出口、双向速度与累计流量。网络受限、文件占用和后台保连提示来自会话状态。调试版在设备提供诊断能力时显示连接测试。NetworkSharingScreenTest 覆盖开关、状态与重建。
 
+## 照片时钟壁纸
+
+连接支持壁纸设置的设备后，在设备首页打开「主页壁纸」。[编辑页](WallpaperScreen.kt)
+按设备上报的屏幕尺寸居中裁切系统照片选择器返回的图片。拖动调整位置，双指缩放，
+点「设为主页壁纸」即可发送 JPEG 并切换到照片时钟。时钟和遮罩仅用于预览。
+[会话服务](../../session/README_ZH.md#文件传输)负责传输和重试。再次打开页面时，
+设备绑定和文件名与手机副本匹配即可预览上次裁切的照片。缺少匹配的副本时显示文件名。
+没有 SD 卡时也可以点「恢复默认壁纸」切换到内置灯塔。
+
 ## 文件传输
 
 设备同步完成并报告文件能力后，主页显示[文件传输](FileTransferScreen.kt)入口。
@@ -28,4 +37,4 @@
 
 ## 测试边界
 
-DeviceLinkPresentationTest 验证展示转换。DeviceLinkHomeScreenTest 验证 Compose 语义和操作。布局和可访问性按[设计矩阵](../../../../../../../../doc/design/README.md)单独评审。
+DeviceLinkPresentationTest 验证展示转换。DeviceLinkHomeScreenTest 验证 Compose 语义和操作。WallpaperScreenTest 验证照片方向、裁切状态恢复、导出和恢复默认壁纸流程。布局和可访问性按[设计矩阵](../../../../../../../../doc/design/README.md)单独评审。

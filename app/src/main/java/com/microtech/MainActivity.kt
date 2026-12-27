@@ -211,6 +211,7 @@ class MainActivity : ComponentActivity() {
                     onSetKeepConnected = ::setKeepConnected,
                     onSetWeatherSharing = ::setWeatherSharing,
                     onChooseUpload = ::chooseUpload,
+                    onWallpaperPicker = { pickerBinding = it },
                     sessionUnavailableMessage = sessionUnavailableMessage,
                     onRetrySession = ::rebindSessionService,
                 )
@@ -250,7 +251,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         keepPermissionJob?.cancel()
         unregisterReceiver(bluetoothStateReceiver)
-        // OpenDocument covers this activity. Keep its idle directory bound until the picker returns.
+        // Keep the authenticated session bound while a system picker covers this activity.
         if (pickerBinding != null && !isChangingConfigurations && !isFinishing) {
             super.onStop()
             return

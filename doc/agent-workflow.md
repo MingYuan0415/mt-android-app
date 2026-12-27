@@ -11,15 +11,19 @@ This guide owns command execution and evidence handling. [Verification](verifica
 
 ## Emulator
 
-In Android Studio Device Manager, create a Pixel 5 API 35 x86_64 AVD with the default Android image. Start it, unlock the screen and leave Bluetooth enabled. Check `adb devices` before testing. Use an isolated emulator as the only connected target for `connectedDebugAndroidTest`, which can select multiple devices. For targeted inspection use `adb -s SERIAL` with the actual emulator serial. Hardware work follows the separate [checklist](hardware-validation.md).
+In Android Studio Device Manager, create a Pixel 5 API 35 x86_64 AVD with the default Android image. Start it, unlock the screen and leave Bluetooth enabled. Check `adb devices` before testing. Use `connectedDebugAndroidTest` with an isolated emulator because Gradle can run the suite on multiple connected devices.
 
-When a phone is also connected, target the emulator directly. With current debug and test APKs installed, replace `SERIAL` with the emulator serial and select a class or `Class#method`.
+To run emulator tests while a phone is connected, target the emulator directly. With current debug and test APKs installed, replace `SERIAL` with the emulator serial and select a class or `Class#method`.
 
 ~~~powershell
 adb -s SERIAL shell am instrument -w -r -e class com.microtech.ui.devicelink.FileTransferScreenTest com.microtech.test/com.microtech.SessionTestRunner
 ~~~
 
 Check the runner's result and executed test count before reporting success.
+
+## Physical devices
+
+Match the [assigned phone](../AGENTS.md#default-working-mode) to its serial using the user's description and `adb devices -l`. Ask which phone to use only if the target remains ambiguous. Use `adb -s SERIAL` for installs, logs and the relevant [hardware scenarios](hardware-validation.md).
 
 ## Reports under app/build
 

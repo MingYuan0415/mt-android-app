@@ -1,15 +1,18 @@
 # Device Link v1 hardware validation
 
-Status: pending. Do not publish the contract until an immutable Android
-commit and firmware commit complete the **device** checklist below. A green
-JVM test is not device evidence.
+The contract awaits hardware acceptance. Publishing it requires completing
+the full device checklist with immutable Android and firmware commits.
 
 ## Scope
 
 [Session](../app/src/main/java/com/microtech/session/README.md) owns background
 behavior. [BLE](../app/src/main/java/com/microtech/link/ble/README.md) owns
 Android transport. For host coverage see [Verification](verification.md).
-Record an observed result for each applicable scenario below.
+
+For development or debugging on [assigned devices](../AGENTS.md#default-working-mode),
+use the current builds and record the result of each relevant scenario.
+When the user assigns both the phone and the board, use the firmware
+repository's device workflow for flashing, reboot checks and retries.
 
 ## Must pass on a device
 

@@ -8,7 +8,7 @@ Trace the diff to the code that uses each changed API, resource, configuration o
 | L1 | Code or build changes | Run relevant JVM methods or classes. Compile separately only for affected variants the selected tasks miss |
 | L2 | UI or Android lifecycle | Run targeted instrumentation. Inspect changed visible states and affected shared component consumers using [Design](design/README.md) |
 | L3 | Explicit full regression, release acceptance or project-wide impact | Run the [integrated checks](#integrated-checks) and any applicable L0/L2 checks |
-| H | Explicit hardware diagnosis or acceptance | Follow [Hardware validation](hardware-validation.md) and record each scenario separately |
+| H | Development or debugging on an assigned device, hardware diagnosis or acceptance | Run the relevant [hardware scenarios](hardware-validation.md) and record each result |
 
 ## Test selection
 

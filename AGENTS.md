@@ -29,7 +29,9 @@ Load only the entries relevant to the task. Follow links to the affected module 
 - Prefer simple solutions. Avoid redundant checks, abstractions and new build gates.
 - Run the smallest set of [checks](doc/verification.md) that covers the change and its actual consumers. Reuse passing results across edits and commits while the relevant inputs stay unchanged.
 - Start with summaries. Read only the relevant patches, failure logs and screenshots. Report results and gaps in the conversation.
-- Use a dedicated emulator for Android tests. Operate physical devices only on explicit instruction.
+- Use a dedicated emulator for routine Android regression tests.
+- When the user assigns a phone for development or debugging, install or update the project's debug APKs, restart the app, interact with its UI, capture logs and test BLE on that phone as needed for the current task. This authorization covers retries without per-step approval.
+- An explicit request is required to clear user data.
 
 ## Coding and Documentation Style
 

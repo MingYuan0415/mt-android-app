@@ -112,25 +112,6 @@ class NetworkSharingSessionTest {
     }
 
     @Test
-    fun playbackRecoveryUsesTheLastAuthorizedSnapshotOnlyUntilDetach() = runTest {
-        val owner = session()
-        owner.setEnabled(binding, true)
-        runCurrent()
-        assertEquals(null, owner.playbackBinding())
-        endpoint.request(8, playing = true)
-        assertEquals(binding, owner.playbackBinding())
-        owner.setEnabled(binding, false)
-        assertEquals(null, owner.playbackBinding())
-        assertFalse(owner.sharingEnabled(binding))
-        owner.setEnabled(binding, true)
-        runCurrent()
-        assertEquals(binding, owner.playbackBinding())
-        owner.attach(null)
-        assertEquals(null, owner.playbackBinding())
-        assertTrue(owner.sharingEnabled(binding))
-    }
-
-    @Test
     fun restoredPolicyUsesNewGenerationAndRetriesTransientFailureWithoutAnotherToggle() = runTest {
         val owner = session()
         owner.setEnabled(binding, true)

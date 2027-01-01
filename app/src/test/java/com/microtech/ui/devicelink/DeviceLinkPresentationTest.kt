@@ -11,10 +11,12 @@ import com.microtech.link.v1.WifiSecurity
 import com.microtech.link.v1.WifiState
 import com.microtech.session.DeviceConnectionPhase
 import com.microtech.session.DeviceLinkSessionState
+import com.microtech.session.SessionPhase
 import com.microtech.session.V1PairingPhase
 import com.microtech.session.V1PairingState
 import com.microtech.session.WifiNetworkSelectionState
 import com.microtech.session.WifiScanPhase
+import com.microtech.session.sessionPhase
 import com.microtech.ui.theme.DeviceStatusTone
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -300,6 +302,48 @@ class DeviceLinkPresentationTest {
         assertEquals("开放网络", wifiSecurityLabel(WifiSecurity.OPEN))
         assertEquals("保存网络凭据", operationLabel(Operation.SET_CREDENTIALS))
         assertEquals("连接失败", connectionPhaseLabel(DeviceConnectionPhase.FAILED))
+    }
+
+    @Test
+    fun reconnectingStateStaysRecoveringInPresentationLabelsAndPhase() {
+        for (phase in listOf(DeviceConnectionPhase.FAILED, DeviceConnectionPhase.CONNECTING)) {
+            val state = DeviceLinkSessionState(
+                selectedDeviceAddress = candidate.address,
+                hostReady = true,
+                keepConnected = true,
+                reconnecting = true,
+                connectionPhase = phase,
+            )
+            val presentation = connectionPresentation(state, hostReady = true)
+            assertEquals("正在恢复连接", presentation.phaseLabel)
+            assertEquals(DeviceStatusTone.WORKING, presentation.tone)
+            assertTrue(presentation.canCancel)
+            assertEquals("正在恢复连接", connectionPhaseLabel(state))
+            assertEquals(SessionPhase.RECOVERING, sessionPhase(state))
+        }
+    }
+
+    @Test
+    fun waitingForBluetoothAndPendingPairingTakePriorityOverRecoveryCopy() {
+        val waiting = DeviceLinkSessionState(
+            selectedDeviceAddress = candidate.address,
+            hostReady = false,
+            keepConnected = true,
+            connectionPhase = DeviceConnectionPhase.IDLE,
+        )
+        assertEquals(SessionPhase.WAITING_BLUETOOTH, sessionPhase(waiting))
+        assertEquals("等待蓝牙开启", connectionPhaseLabel(waiting))
+        assertEquals("蓝牙不可用", connectionPresentation(waiting, hostReady = false).phaseLabel)
+
+        val pairing = DeviceLinkSessionState(
+            selectedDeviceAddress = candidate.address,
+            keepConnected = true,
+            reconnecting = true,
+            connectionPhase = DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION,
+            pairing = V1PairingState(V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION),
+        )
+        assertEquals(SessionPhase.PAIRING, sessionPhase(pairing))
+        assertEquals("等待手机确认", connectionPresentation(pairing, hostReady = true).phaseLabel)
     }
 
     private fun wifi(state: WifiState, failure: WifiFailure, ssid: String): V1WifiStatus =

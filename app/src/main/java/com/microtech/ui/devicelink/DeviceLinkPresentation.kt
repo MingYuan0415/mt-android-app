@@ -12,9 +12,11 @@ import com.microtech.link.v1.WifiState
 import com.microtech.session.DeviceConnectionPhase
 import com.microtech.session.DeviceLinkSessionState
 import com.microtech.session.DeviceOperationPhase
+import com.microtech.session.SessionPhase
 import com.microtech.session.V1PairingPhase
 import com.microtech.session.V1PairingState
 import com.microtech.session.WifiScanPhase
+import com.microtech.session.sessionPhase
 import com.microtech.ui.theme.DeviceStatusTone
 import java.time.Instant
 import java.time.LocalDate
@@ -90,18 +92,6 @@ fun connectionPresentation(
             canCancel = false,
             showPairingGuidance = false,
         )
-        state.connectionPhase == DeviceConnectionPhase.CONNECTING -> ConnectionPresentation(
-            phaseLabel = when {
-                state.pairing.phase == V1PairingPhase.AUTHENTICATED -> "正在同步设备"
-                state.lastCommand?.startsWith("RECONNECT") == true -> "正在恢复连接"
-                else -> "正在连接"
-            },
-            tone = DeviceStatusTone.WORKING,
-            primaryAction = ConnectionPrimaryAction.CONNECT,
-            primaryLabel = "正在连接…",
-            canCancel = true,
-            showPairingGuidance = pairingVisible,
-        )
         state.connectionPhase == DeviceConnectionPhase.WAITING_FOR_SYSTEM_CONFIRMATION ->
             ConnectionPresentation(
                 phaseLabel = "等待手机确认",
@@ -120,6 +110,26 @@ fun connectionPresentation(
                 canCancel = true,
                 showPairingGuidance = true,
             )
+        state.reconnecting -> ConnectionPresentation(
+            phaseLabel = "正在恢复连接",
+            tone = DeviceStatusTone.WORKING,
+            primaryAction = ConnectionPrimaryAction.CONNECT,
+            primaryLabel = "正在恢复连接…",
+            canCancel = true,
+            showPairingGuidance = pairingVisible,
+        )
+        state.connectionPhase == DeviceConnectionPhase.CONNECTING -> ConnectionPresentation(
+            phaseLabel = when {
+                state.pairing.phase == V1PairingPhase.AUTHENTICATED -> "正在同步设备"
+                state.lastCommand?.startsWith("RECONNECT") == true -> "正在恢复连接"
+                else -> "正在连接"
+            },
+            tone = DeviceStatusTone.WORKING,
+            primaryAction = ConnectionPrimaryAction.CONNECT,
+            primaryLabel = "正在连接…",
+            canCancel = true,
+            showPairingGuidance = pairingVisible,
+        )
         state.connectionPhase == DeviceConnectionPhase.DISCONNECTING -> ConnectionPresentation(
             phaseLabel = "正在断开",
             tone = DeviceStatusTone.WORKING,
@@ -469,6 +479,13 @@ fun connectionPhaseLabel(phase: DeviceConnectionPhase): String = when (phase) {
     DeviceConnectionPhase.CONNECTED -> "已连接"
     DeviceConnectionPhase.DISCONNECTING -> "正在断开"
     DeviceConnectionPhase.FAILED -> "连接失败"
+}
+
+/** Connection label that also reflects background recovery states not expressed by the phase alone. */
+fun connectionPhaseLabel(state: DeviceLinkSessionState): String = when (sessionPhase(state)) {
+    SessionPhase.WAITING_BLUETOOTH -> "等待蓝牙开启"
+    SessionPhase.RECOVERING -> "正在恢复连接"
+    else -> connectionPhaseLabel(state.connectionPhase)
 }
 
 fun firmwareLabel(info: V1Info?): String? = info?.let {

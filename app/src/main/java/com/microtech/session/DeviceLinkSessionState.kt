@@ -46,6 +46,7 @@ data class DeviceLinkSessionState(
     val recoveryRequired: Boolean = false,
     val hostReady: Boolean = false,
     val connected: Boolean = false,
+    val reconnecting: Boolean = false,
     val streamInfo: StreamInfo? = null,
     val streamTestRunning: Boolean = false,
     val streamReport: String? = null,
@@ -71,6 +72,8 @@ data class DeviceLinkSessionState(
     val pairing: V1PairingState = V1PairingState(),
     val error: String? = null,
     val lastCommand: String? = null,
+    /** Most recent automatic reconnect failure; shown only in diagnostics, not in banners or notifications. */
+    val recoveryError: String? = null,
 ) {
     val canControlDevice: Boolean get() = connected && pairing.phase == V1PairingPhase.AUTHENTICATED
 
@@ -111,3 +114,26 @@ data class WifiNetworkSelectionState(
     val scannedAtMillis: Long? = null,
     val failure: WifiFailure? = null,
 )
+
+/** Shared connection phase resolved once for the notification and the UI. */
+enum class SessionPhase {
+    PAIRING,
+    WAITING_BLUETOOTH,
+    CONNECTED,
+    RECOVERING,
+    CONNECTING,
+    FAILED,
+    IDLE,
+}
+
+internal fun sessionPhase(state: DeviceLinkSessionState): SessionPhase = when {
+    state.pairing.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION -> SessionPhase.PAIRING
+    !state.hostReady && state.keepConnected -> SessionPhase.WAITING_BLUETOOTH
+    state.connected -> SessionPhase.CONNECTED
+    state.reconnecting -> SessionPhase.RECOVERING
+    state.connectionPhase == DeviceConnectionPhase.CONNECTING &&
+        state.lastCommand?.startsWith("RECONNECT") == true -> SessionPhase.RECOVERING
+    state.connectionPhase == DeviceConnectionPhase.CONNECTING -> SessionPhase.CONNECTING
+    state.connectionPhase == DeviceConnectionPhase.FAILED -> SessionPhase.FAILED
+    else -> SessionPhase.IDLE
+}

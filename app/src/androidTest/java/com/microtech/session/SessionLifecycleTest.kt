@@ -2,6 +2,7 @@ package com.microtech.session
 
 import android.Manifest
 import android.app.ForegroundServiceStartNotAllowedException
+import android.app.Notification
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
@@ -310,7 +311,7 @@ class SessionLifecycleTest {
     }
 
     @Test
-    fun lostBackgroundLinkRemovesNotificationAndStopsService() {
+    fun backgroundLinkLossKeepsNotificationAndServiceDuringContinuousReconnect() {
         ActivityScenario.launch(ComponentActivity::class.java).use {
             val notifications = app.getSystemService(NotificationManager::class.java)
             try {
@@ -324,12 +325,75 @@ class SessionLifecycleTest {
                     awaitNotification(notifications, visible = true)
                 }
                 val peer = nextClient()
-                peer.channel.trySend(V1TransportEvent.Disconnected(peer.identity, V1DisconnectReason.LINK_LOSS))
-                assertTrue(peer.closed.await(8, TimeUnit.SECONDS))
-                awaitNotification(notifications, visible = false)
+                peer.connectFailuresRemaining = 4
+                peer.channel.trySend(V1TransportEvent.Disconnected(peer.currentIdentity, V1DisconnectReason.LINK_LOSS))
+                awaitNotificationText(notifications, "正在恢复连接")
+                awaitNotificationStable(notifications, "正在恢复连接", 1_200)
+                withBinding { binder ->
+                    val state = binder.repository().state.value
+                    assertFalse(state.connected)
+                    assertTrue(state.keepConnected)
+                    assertTrue(state.reconnecting)
+                }
+                peer.connectFailuresRemaining = 0
+                awaitNotificationText(notifications, "已连接设备")
+                withBinding { binder ->
+                    val state = binder.repository().state.value
+                    assertTrue(state.connected)
+                    assertTrue(state.keepConnected)
+                    assertFalse(state.reconnecting)
+                }
             } finally {
                 app.stopService(intent)
                 app.preferredDeviceStore.device = null
+                app.preferredDeviceStore.setKeepConnected("00:11:22:33:44:55", false)
+            }
+        }
+    }
+
+    @Test
+    fun bluetoothOffKeepsNotificationAndRestartsReconnectOnRestore() {
+        ActivityScenario.launch(ComponentActivity::class.java).use {
+            val notifications = app.getSystemService(NotificationManager::class.java)
+            try {
+                withBinding { binder ->
+                    instrumentation.runOnMainSync {
+                        val session = binder.repository()
+                        session.connectTestDevice()
+                        session.setKeepConnected(true)
+                        session.onAppBackgrounded()
+                    }
+                    awaitNotification(notifications, visible = true)
+                }
+                val peer = nextClient()
+                withBinding { binder ->
+                    instrumentation.runOnMainSync {
+                        binder.repository().onHostStateChanged(DeviceLinkHostState(bluetoothEnabled = false))
+                    }
+                }
+                awaitNotificationText(notifications, "等待蓝牙开启")
+                withBinding { binder ->
+                    assertTrue(binder.repository().state.value.keepConnected)
+                    assertFalse(binder.repository().state.value.connected)
+                }
+                peer.connectFailuresRemaining = 2
+                withBinding { binder ->
+                    instrumentation.runOnMainSync {
+                        binder.repository().onHostStateChanged(DeviceLinkHostState())
+                    }
+                }
+                awaitNotificationText(notifications, "正在恢复连接")
+                awaitNotificationText(notifications, "已连接设备")
+                withBinding { binder ->
+                    val state = binder.repository().state.value
+                    assertTrue(state.connected)
+                    assertTrue(state.keepConnected)
+                    assertFalse(state.reconnecting)
+                }
+            } finally {
+                app.stopService(intent)
+                app.preferredDeviceStore.device = null
+                app.preferredDeviceStore.setKeepConnected("00:11:22:33:44:55", false)
             }
         }
     }
@@ -392,6 +456,29 @@ class SessionLifecycleTest {
         }
     }
 
+    private fun awaitNotificationText(manager: NotificationManager, text: String) {
+        val deadline = SystemClock.elapsedRealtime() + 15_000
+        while (true) {
+            val visible = manager.activeNotifications.any {
+                it.notification.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.contains(text) == true
+            }
+            if (visible) return
+            check(SystemClock.elapsedRealtime() < deadline) { "Expected notification text containing $text" }
+            SystemClock.sleep(100)
+        }
+    }
+
+    private fun awaitNotificationStable(manager: NotificationManager, text: String, durationMillis: Long) {
+        val deadline = SystemClock.elapsedRealtime() + durationMillis
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val visible = manager.activeNotifications.any {
+                it.notification.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.contains(text) == true
+            }
+            check(visible) { "Expected notification text to stay on $text" }
+            SystemClock.sleep(100)
+        }
+    }
+
     @Test
     fun freshServiceRestoresPairedDeviceWithoutScanning() {
         ActivityScenario.launch(ComponentActivity::class.java).use {
@@ -427,7 +514,16 @@ class SessionLifecycleTest {
                 peer = nextClient()
                 instrumentation.runOnMainSync {
                     peer.streamEndpoint = SharingEndpoint(binding, ++generation)
+                    val previous = app.preferredDeviceStore.device?.bindingId
                     if (generation == 1) session.connectTestDevice() else session.onAppForegrounded(DeviceLinkHostState())
+                    if (previous != null && previous != binding.toString()) {
+                        assertFalse(session.state.value.connected)
+                        assertFalse(session.state.value.keepConnected)
+                        assertFalse(session.state.value.reconnecting)
+                        assertNull(session.network.state.value.binding)
+                        assertTrue(peer.commands.isEmpty())
+                        session.connectSelected()
+                    }
                     val sharing = session.network.state.value
                     assertEquals(binding, sharing.binding)
                     assertEquals(expected, session.state.value.keepConnected)
@@ -476,11 +572,18 @@ class SessionLifecycleTest {
     fun preferredDeviceSurvivesStoreRecreationAndCanBeReplacedAndCleared() {
         val preferences = app.getSharedPreferences("test_device_store", Context.MODE_PRIVATE)
         val store = SharedPreferencesDeviceStore(preferences)
-        store.device = PreferredDevice("00:11:22:33:44:55", "Office")
+        store.device = PreferredDevice("00:11:22:33:44:55", "Office", "binding-1")
         val reopened = SharedPreferencesDeviceStore(preferences)
         assertEquals(store.device, reopened.device)
+        assertEquals("binding-1", reopened.device?.bindingId)
         reopened.device = PreferredDevice("00:11:22:33:44:66", null)
         assertEquals(PreferredDevice("00:11:22:33:44:66", null), store.device)
+        assertNull(store.device?.bindingId)
+        preferences.edit()
+            .putString("preferred_device_address", "00:11:22:33:44:77")
+            .putString("preferred_device_name", "Legacy")
+            .commit()
+        assertEquals(PreferredDevice("00:11:22:33:44:77", "Legacy", null), store.device)
         store.device = null
         assertNull(reopened.device)
         assertTrue(preferences.all.isEmpty())

@@ -30,7 +30,6 @@ import com.microtech.link.v1.WifiState
 import com.microtech.storage.PreferredDevice
 import com.microtech.storage.PreferredDeviceStore
 import java.util.Locale
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -48,7 +47,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeoutOrNull
 
 private data class TerminalKey(
     val connection: V1ConnectionIdentity,
@@ -61,8 +59,6 @@ internal class DeviceLinkSessionEngine(
     private val weather: WeatherLocationAccess,
     dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val canPostNotifications: () -> Boolean,
-    private val playbackBinding: () -> UUID? = { null },
-    private val canRetainPlayback: (UUID) -> Boolean = { false },
     private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : DeviceLinkSessionActions, AutoCloseable {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -84,7 +80,6 @@ internal class DeviceLinkSessionEngine(
     private val latestGenerationByAddress = mutableMapOf<String, Long>()
     private var connectionJob: Job? = null
     private var reconnectJob: Job? = null
-    private var recoveringPlayback: UUID? = null
     private var teardownJob: Job? = null
     private var activeConnection: V1ConnectionIdentity? = null
     private var authenticatedRevision = 0L
@@ -98,7 +93,9 @@ internal class DeviceLinkSessionEngine(
     private var manuallyDisconnected = false
     private var backgroundDisconnectPending = false
     private var sessionSynced = false
-    private var activeWork = 0
+    private val activeWork = mutableMapOf<Job, Int>()
+    private var hostPermissionGranted = true
+    private var hostBluetoothEnabled = true
 
     init {
         preferredDeviceStore.device?.let { showDevice(it.address) }
@@ -128,13 +125,21 @@ internal class DeviceLinkSessionEngine(
 
     override fun onHostStateChanged(host: DeviceLinkHostState) {
         val ready = host.bluetoothPermissionGranted && host.bluetoothEnabled
-        if (!scope.isActive || ready == state.value.hostReady) return
-        update { copy(hostReady = ready) }
-        if (!ready) {
-            backgroundDisconnectPending = false
-            stopForegroundSession()
-        } else {
-            restoreConnection()
+        val changed = host.bluetoothPermissionGranted != hostPermissionGranted ||
+            host.bluetoothEnabled != hostBluetoothEnabled || ready != state.value.hostReady
+        hostPermissionGranted = host.bluetoothPermissionGranted
+        hostBluetoothEnabled = host.bluetoothEnabled
+        if (!scope.isActive || !changed) return
+        when {
+            !host.bluetoothPermissionGranted -> {
+                backgroundDisconnectPending = false
+                resetSession(hostReadyOverride = false)
+            }
+            !host.bluetoothEnabled -> {
+                backgroundDisconnectPending = false
+                resetSession(preserveKeepAlive = state.value.keepConnected, hostReadyOverride = false)
+            }
+            else -> restoreConnection(hostReadyOverride = true)
         }
     }
 
@@ -144,9 +149,11 @@ internal class DeviceLinkSessionEngine(
             manuallyDisconnected = false
             interruptedWeatherWrite = null
         }
+        val wasReady = state.value.hostReady
+        foreground = true
         backgroundDisconnectPending = false
         onHostStateChanged(host)
-        foreground = true
+        revalidateNotificationPermission()
         if (!weather.permissionGranted) {
             weather.revokeAll()
             if (state.value.weatherSharing == WeatherSharing.ON) {
@@ -158,17 +165,42 @@ internal class DeviceLinkSessionEngine(
         if (returning && sessionSynced && state.value.hostReady && slotOccupied()) {
             startRecovery(query = state.value.operationPhase != DeviceOperationPhase.TERMINAL_PENDING_ACK)
         }
-        if (returning) restoreConnection()
+        // A transition to ready already started restoration in onHostStateChanged.
+        if (returning && (wasReady || !state.value.hostReady)) restoreConnection()
     }
 
-    private fun restoreConnection() {
+    private fun restoreConnection(hostReadyOverride: Boolean? = null) {
         val current = state.value
-        if (!foreground || !current.hostReady || manuallyDisconnected || current.connected || current.busy ||
+        val ready = hostReadyOverride ?: current.hostReady
+        fun publishReady() {
+            if (ready != current.hostReady) update { copy(hostReady = ready) }
+        }
+        if ((!foreground && !current.keepConnected) || manuallyDisconnected || current.connected || current.busy ||
             current.bondReplacementInProgress || current.sessionUnavailable || connectionJob?.isActive == true ||
-            reconnectJob?.isActive == true || current.pairing.phase == V1PairingPhase.FAILED
-        ) return
-        val saved = preferredDeviceStore.device ?: return
-        if (isSelectedAddress(saved.address)) scheduleAutomaticReconnect(saved.address, "恢复上次连接", immediate = true)
+            reconnectJob?.isActive == true || current.pairing.phase == V1PairingPhase.FAILED ||
+            current.pairing.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
+        ) {
+            publishReady()
+            return
+        }
+        val saved = preferredDeviceStore.device
+        if (saved == null || !isSelectedAddress(saved.address)) {
+            if (current.keepConnected || ready != current.hostReady) {
+                update { copy(hostReady = ready, keepConnected = false) }
+            }
+            return
+        }
+        val keepAlive = hostPermissionGranted && canPostNotifications() &&
+            keepConnectedPreferred(saved.address) && !client.pairingInProgress
+        if (!ready) {
+            update { copy(hostReady = false, keepConnected = keepAlive) }
+            return
+        }
+        val reconnect = foreground || keepAlive
+        update { copy(hostReady = true, keepConnected = keepAlive, reconnecting = reconnect) }
+        if (reconnect) {
+            scheduleReconnect(saved.address, "恢复上次连接", immediate = true, keepAlive = keepAlive)
+        }
     }
 
     override fun onAppBackgrounded() {
@@ -178,13 +210,13 @@ internal class DeviceLinkSessionEngine(
         interruptProvision()
         stopPolling()
         // A reconnect can itself be waiting for Android's pairing dialog.
-        // stopForegroundSession cancels the backoff when no lease applies.
+        // resetSession cancels the backoff when no lease applies.
         backgroundDisconnectPending = false
         when {
             client.pairingInProgress || pairing.state.value.retainService ->
                 backgroundDisconnectPending = !state.value.keepConnected
-            state.value.keepConnected && (sessionSynced || mayRetainPlayback(recoveringPlayback)) -> Unit
-            else -> stopForegroundSession()
+            state.value.keepConnected -> Unit
+            else -> resetSession()
         }
     }
 
@@ -262,6 +294,8 @@ internal class DeviceLinkSessionEngine(
             update { copy(error = "请先授予 Bluetooth 权限并开启 Bluetooth") }
             return
         }
+        // Other pages can offer a manual retry while the keep-connected timer is running.
+        if (isSelectedAddress(target) && state.value.keepConnected && state.value.reconnecting) return
         if (mutableState.value.busy || connectionJob?.isActive == true) {
             update { copy(error = "当前正在连接或配对，请稍候") }
             return
@@ -274,12 +308,18 @@ internal class DeviceLinkSessionEngine(
         }
         val current = mutableState.value.selectedDeviceAddress
         if (current != null && !current.equals(target, ignoreCase = true)) {
-            stopForegroundSession()
+            resetSession()
         }
         manuallyDisconnected = false
         interruptedWeatherWrite = null
         pairing.reset()
-        update { copy(bondReplacementInProgress = false, pairing = this@DeviceLinkSessionEngine.pairing.state.value) }
+        update {
+            copy(
+                bondReplacementInProgress = false,
+                pairing = this@DeviceLinkSessionEngine.pairing.state.value,
+                recoveryError = null,
+            )
+        }
         showDevice(target)
         update { copy(connectionPhase = DeviceConnectionPhase.DEVICE_SELECTED, error = null) }
         connectAddress(target, requireBond = saved != null)
@@ -297,7 +337,7 @@ internal class DeviceLinkSessionEngine(
         manuallyDisconnected = true
         backgroundDisconnectPending = false
         update { copy(keepConnected = false) }
-        stopForegroundSession()
+        resetSession()
     }
 
     override fun setKeepConnected(enabled: Boolean) {
@@ -307,26 +347,56 @@ internal class DeviceLinkSessionEngine(
         }
         val address = state.value.selectedDeviceAddress ?: return
         if (enabled && !canPostNotifications()) return
-        preferredDeviceStore.setKeepConnected(recoveringPlayback?.toString() ?: retentionKey(address), enabled)
-        update { copy(keepConnected = enabled) }
-        if (!enabled && !foreground) stopForegroundSession()
+        preferredDeviceStore.setKeepConnected(retentionKey(address), enabled)
+        update { copy(keepConnected = enabled, recoveryError = if (enabled) recoveryError else null) }
+        if (!enabled) {
+            cancelReconnect()
+            if (!foreground) resetSession()
+        }
     }
 
-    // A Network snapshot identifies the bond across connections. Control-only peers expose just the address.
+    private fun liveBindingId(): String? =
+        client.streamEndpoint?.network?.snapshots?.value?.binding?.toString()
+
+    private fun savedDevice(address: String): PreferredDevice? =
+        preferredDeviceStore.device?.takeIf { it.address.equals(address, ignoreCase = true) }
+
+    // The live endpoint may already be gone when the disconnect event arrives.
     private fun retentionKey(address: String): String =
-        client.streamEndpoint?.network?.snapshots?.value?.binding?.toString() ?: deviceKey(address)
+        savedDevice(address)?.bindingId ?: deviceKey(address)
+
+    private fun keepConnectedPreferred(address: String): Boolean =
+        preferredDeviceStore.keepConnected(retentionKey(address))
+
+    private fun clearRetention(address: String) {
+        preferredDeviceStore.setKeepConnected(retentionKey(address), false)
+    }
 
     private fun restoreKeepConnected(address: String): Boolean =
         !client.pairingInProgress && authenticatedRevision == client.pairingRevision &&
-            preferredDeviceStore.keepConnected(retentionKey(address)) && canPostNotifications()
+            canPostNotifications() && keepConnectedPreferred(address)
+
+    private fun saveSynchronizedDevice(address: String, binding: String?) {
+        val key = deviceKey(address)
+        if (binding != null && preferredDeviceStore.keepConnected(key)) {
+            preferredDeviceStore.setKeepConnected(binding, true)
+            preferredDeviceStore.setKeepConnected(key, false)
+        }
+        preferredDeviceStore.device = PreferredDevice(address, state.value.selectedDeviceName, binding)
+    }
 
     fun onRetentionDenied() {
         backgroundDisconnectPending = false
+        update { copy(keepConnected = false) }
         if (!foreground || pairing.state.value.retainService) {
-            stopForegroundSession()
+            resetSession()
         } else {
-            update { copy(keepConnected = false) }
+            cancelReconnect()
         }
+    }
+
+    fun revalidateNotificationPermission() {
+        if (state.value.keepConnected && !canPostNotifications()) onRetentionDenied()
     }
 
     private fun hasCurrentPairing(): Boolean = sessionSynced && state.value.canControlDevice &&
@@ -355,8 +425,8 @@ internal class DeviceLinkSessionEngine(
     }
 
     private fun invalidatePairingPreferences(address: String) {
+        clearRetention(address)
         val key = deviceKey(address)
-        if (preferredDeviceStore.keepConnected(key)) preferredDeviceStore.setKeepConnected(key, false)
         if (weather.sharing(key) != WeatherSharing.ON) return
         weather.save(key, WeatherSharing.ASK)
         if (isSelectedAddress(address)) {
@@ -442,10 +512,16 @@ internal class DeviceLinkSessionEngine(
             if (identity == activeConnection) {
                 interruptedWeatherWrite = choice
                 retireConnection(identity)
-                val playback = currentPlayback()
-                val retry = canReconnectAfterFailure(playback)
-                invalidateConnection("天气位置同步时连接中断", retry)
-                if (retry) scheduleAutomaticReconnect(identity.address, "天气位置同步中断", playback = playback)
+                val keepAlive = keepAliveActive(identity.address)
+                val retry = canReconnectNow(identity.address) && (foreground || keepAlive)
+                invalidateConnection(
+                    "天气位置同步时连接中断",
+                    retry = retry,
+                    recovering = retry && reconnectJob?.isActive != true,
+                )
+                if (retry) {
+                    scheduleReconnect(identity.address, "天气位置同步中断", immediate = keepAlive, keepAlive = keepAlive)
+                }
             }
             return
         }
@@ -464,7 +540,7 @@ internal class DeviceLinkSessionEngine(
         } ?: mutableState.value.knownDevices[deviceKey(address)]?.candidate ?: return
         val current = mutableState.value.selectedDeviceAddress
         if (current != null && !current.equals(candidate.address, ignoreCase = true)) {
-            stopForegroundSession()
+            resetSession()
         }
         showDevice(candidate.address)
         if (mutableState.value.connected &&
@@ -478,7 +554,7 @@ internal class DeviceLinkSessionEngine(
 
     override fun beginBondReplacement() {
         backgroundDisconnectPending = false
-        state.value.selectedDeviceAddress?.let { preferredDeviceStore.setKeepConnected(retentionKey(it), false) }
+        state.value.selectedDeviceAddress?.let { clearRetention(it) }
         pairing.reset()
         if (preferredDeviceStore.device?.address?.let(::isSelectedAddress) == true) {
             preferredDeviceStore.device = null
@@ -496,6 +572,7 @@ internal class DeviceLinkSessionEngine(
                 selectedDeviceName = null,
                 weatherSharing = WeatherSharing.OFF,
                 weatherUpdate = WeatherUpdate.IDLE,
+                recoveryError = null,
                 scanPhase = DeviceScanPhase.IDLE,
                 devices = emptyList(),
                 knownDevices = replacingDeviceKey?.let { knownDevices - it } ?: knownDevices,
@@ -513,7 +590,7 @@ internal class DeviceLinkSessionEngine(
                 error = null,
             )
         }
-        stopForegroundSession()
+        resetSession()
     }
 
     override fun refresh() = runCommand("GET_STATUS") { client.getStatus() }
@@ -689,15 +766,15 @@ internal class DeviceLinkSessionEngine(
                     }
                     if (backgroundDisconnectPending && !foreground && sessionSynced && activeConnection == event.connection) {
                         backgroundDisconnectPending = false
-                        stopForegroundSession()
+                        resetSession()
                     } else if (sessionSynced) syncWeather()
                 }
             }
             is V1TransportEvent.PairingRequired -> {
                 if (acceptGeneration(event.connection)) invalidatePairingPreferences(event.connection.address)
                 if (isCurrentOrSelected(event.connection)) {
-                    if (!foreground && recoveringPlayback != null) {
-                        stopForegroundSession()
+                    if (!foreground && (state.value.keepConnected || reconnectJob?.isActive == true)) {
+                        resetSession()
                         return
                     }
                     if (pairing.state.value.phase != V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION) {
@@ -731,7 +808,7 @@ internal class DeviceLinkSessionEngine(
                     }
                     if (backgroundDisconnectPending && !foreground) {
                         backgroundDisconnectPending = false
-                        stopForegroundSession()
+                        resetSession()
                     }
                 }
             }
@@ -753,7 +830,6 @@ internal class DeviceLinkSessionEngine(
                 (connectionJob?.isActive == true || reconnectJob?.isActive == true))
         if (!relevant) return
         val address = event.connection.address
-        val playback = currentPlayback()
         val pairingHadFailed = pairing.state.value.phase == V1PairingPhase.FAILED
         val pairingActive = client.pairingInProgress ||
             pairing.state.value.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
@@ -767,15 +843,26 @@ internal class DeviceLinkSessionEngine(
         activeConnection = null
         sessionSynced = false
         stopPolling()
-        val retry = !pairingHadFailed && !pairingActive &&
-            (event.reason in AUTO_RECONNECT_REASONS || lostWrite && event.reason == V1DisconnectReason.REQUESTED) &&
-            mayReconnect(playback)
+        // A reconnect attempt tears its own connection down through the client; a requested
+        // disconnect for that attempt must keep the retry loop alive.
+        val attemptTeardown = event.reason == V1DisconnectReason.REQUESTED &&
+            reconnectJob?.isActive == true && state.value.keepConnected && !manuallyDisconnected
+        val allowed = event.reason in AUTO_RECONNECT_REASONS ||
+            (event.reason == V1DisconnectReason.REQUESTED && (lostWrite || attemptTeardown))
+        val keepAlive = keepAliveActive(address)
+        val retry = !pairingHadFailed && !pairingActive && allowed &&
+            (keepAlive || foregroundRecoveryEligible(address))
+        val startReconnect = retry && reconnectJob?.isActive != true
+        val reason = disconnectReasonText(event.reason)
         updateDeviceState(address) { endConnection() }
         if (pairing.state.value.phase != V1PairingPhase.FAILED) pairing.reset()
+        // Keep the retry decision and the recovering flag in one emission so observers never see
+        // a failed keep-connected session between disconnect and recovery.
         update {
             copy(
                 connected = false,
-                keepConnected = keepConnected && retry,
+                reconnecting = reconnecting || startReconnect,
+                keepConnected = retry && keepAlive,
                 connectionPhase = if (event.reason == V1DisconnectReason.REQUESTED) {
                     DeviceConnectionPhase.IDLE
                 } else DeviceConnectionPhase.FAILED,
@@ -783,13 +870,10 @@ internal class DeviceLinkSessionEngine(
                 info = null,
                 wifi = null,
                 operation = null,
+                error = if (retry && !keepAlive) "BLE 连接已断开（$reason）" else error,
             )
         }
-        if (retry) {
-            val reason = disconnectReasonText(event.reason)
-            update { copy(error = "BLE 连接已断开（$reason）") }
-            scheduleAutomaticReconnect(address, reason, playback = playback)
-        }
+        if (retry) scheduleReconnect(address, reason, immediate = keepAlive, keepAlive = keepAlive)
     }
 
     private fun handlePacketEvent(event: V1TransportEvent.PacketReceived) {
@@ -827,22 +911,22 @@ internal class DeviceLinkSessionEngine(
     private fun terminalPhase(failure: WifiFailure) =
         if (failure == WifiFailure.NONE) OperationPhase.SUCCEEDED else OperationPhase.FAILED
 
-    private fun currentPlayback(): UUID? = recoveringPlayback
-        ?: if (sessionSynced && state.value.canControlDevice) playbackBinding() else null
+    private fun canReconnectNow(address: String): Boolean =
+        isSelectedAddress(address) && state.value.hostReady && !state.value.bondReplacementInProgress &&
+            !manuallyDisconnected && !state.value.sessionUnavailable && !client.pairingInProgress &&
+            pairing.state.value.phase != V1PairingPhase.FAILED &&
+            pairing.state.value.phase != V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
 
-    private fun mayRetainPlayback(binding: UUID?): Boolean =
-        binding != null && state.value.keepConnected && canPostNotifications() &&
-            preferredDeviceStore.keepConnected(binding.toString()) && canRetainPlayback(binding)
+    private fun keepAliveActive(address: String): Boolean =
+        state.value.keepConnected && canPostNotifications() && keepConnectedPreferred(address)
 
-    private fun mayReconnect(playback: UUID?): Boolean =
-        state.value.hostReady && !state.value.bondReplacementInProgress && !manuallyDisconnected &&
-            (foreground || mayRetainPlayback(playback))
+    private fun keepAliveEligible(address: String): Boolean =
+        canReconnectNow(address) && keepAliveActive(address)
 
-    private fun canReconnectAfterFailure(playback: UUID?): Boolean =
-        mayReconnect(playback) &&
-            !client.pairingInProgress && !pairing.state.value.retainService && pairing.state.value.phase != V1PairingPhase.FAILED
+    private fun foregroundRecoveryEligible(address: String): Boolean =
+        foreground && canReconnectNow(address)
 
-    private fun invalidateConnection(message: String, retry: Boolean) {
+    private fun invalidateConnection(message: String, retry: Boolean, recovering: Boolean = false) {
         backgroundDisconnectPending = false
         if (pairing.state.value.phase != V1PairingPhase.FAILED) pairing.reset()
         cancelWeatherLookup()
@@ -859,38 +943,42 @@ internal class DeviceLinkSessionEngine(
                 info = null,
                 wifi = null,
                 keepConnected = keepConnected && retry,
+                reconnecting = this.reconnecting || recovering,
                 error = message,
             )
         }
     }
 
     private fun invalidateAndReconnect(connection: V1ConnectionIdentity, message: String) {
-        val playback = currentPlayback()
-        val retry = canReconnectAfterFailure(playback)
+        val keepAlive = keepAliveActive(connection.address)
+        val retry = canReconnectNow(connection.address) && (foreground || keepAlive)
+        val startReconnect = retry && reconnectJob?.isActive != true
         retireConnection(connection)
-        invalidateConnection(message, retry)
+        invalidateConnection(message, retry, recovering = startReconnect)
+        scheduleTeardown("Device Link 断开清理失败")
+        if (retry) scheduleReconnect(connection.address, message, immediate = keepAlive, keepAlive = keepAlive)
+    }
+
+    private fun scheduleTeardown(errorMessage: String) {
         val previousTeardown = teardownJob
         teardownJob = scope.launch {
             previousTeardown?.join()
             try {
                 connectionMutex.withLock { client.disconnect() }
-            } catch (error: CancellationException) {
-                throw error
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Throwable) {
                 update {
-                    copy(error = "Device Link 断开清理失败：${error.message ?: "未知错误"}")
+                    copy(error = this.error ?: "$errorMessage：${error.message ?: "未知错误"}")
                 }
             }
         }
-        if (retry) scheduleAutomaticReconnect(connection.address, message, playback = playback)
     }
 
     private fun connectAddress(address: String, requireBond: Boolean) {
         if (!foreground || !mutableState.value.hostReady || connectionJob?.isActive == true) return
-        reconnectJob?.cancel()
-        reconnectJob = null
-        recoveringPlayback = null
-        connectionJob = launchSession {
+        cancelReconnect()
+        val job = launchSession {
             beginWork("CONNECT_DEVICE")
             update { copy(connectionPhase = DeviceConnectionPhase.CONNECTING, error = null) }
             try {
@@ -910,23 +998,25 @@ internal class DeviceLinkSessionEngine(
                 }
             } finally {
                 endWork()
-                connectionJob = null
+                if (connectionJob === currentCoroutineContext()[Job]) connectionJob = null
             }
         }
+        if (job.isActive) connectionJob = job
     }
 
-    private suspend fun connectAndSynchronize(address: String, requireBond: Boolean) = connectionMutex.withLock {
-        showDevice(address)
-        update { copy(error = null, wifiProblem = null) }
-        try {
-            synchronizeLink(address, requireBond)
-        } finally {
-            if (!sessionSynced && pairing.state.value.retainService) {
-                pairing.reset()
-                update { copy(pairing = this@DeviceLinkSessionEngine.pairing.state.value) }
+    private suspend fun connectAndSynchronize(address: String, requireBond: Boolean): Boolean =
+        connectionMutex.withLock {
+            showDevice(address)
+            update { copy(error = null, wifiProblem = null) }
+            try {
+                synchronizeLink(address, requireBond)
+            } finally {
+                if (!sessionSynced && pairing.state.value.retainService) {
+                    pairing.reset()
+                    update { copy(pairing = this@DeviceLinkSessionEngine.pairing.state.value) }
+                }
             }
         }
-    }
 
     private fun recordMissingBond(address: String, missing: MissingBondException) {
         invalidatePairingPreferences(address)
@@ -934,7 +1024,7 @@ internal class DeviceLinkSessionEngine(
         update { copy(pairing = this@DeviceLinkSessionEngine.pairing.state.value, error = missing.message) }
     }
 
-    private suspend fun synchronizeLink(address: String, requireBond: Boolean) {
+    private suspend fun synchronizeLink(address: String, requireBond: Boolean): Boolean {
         authenticatedRevision = 0L
         val identity = try {
             client.connect(address, requireBond)
@@ -949,11 +1039,13 @@ internal class DeviceLinkSessionEngine(
         }
         activeConnection = identity
         try {
-            val playback = recoveringPlayback
-            if (playback != null && client.streamEndpoint?.network?.snapshots?.value?.binding != playback) {
-                stopForegroundSession()
-                update { copy(error = "无法恢复播放，设备绑定或网络共享通道已变化") }
-                return
+            val savedBinding = savedDevice(address)?.bindingId
+            val currentBinding = liveBindingId()
+            if (state.value.reconnecting && savedBinding != null && savedBinding != currentBinding) {
+                if (currentBinding == null) throw V1BleException("暂时无法确认设备绑定")
+                update { copy(keepConnected = false, error = "设备绑定已变化，请重新连接设备") }
+                clearFailedConnection(identity)
+                return false
             }
             var revision = terminalRevision
             val result = client.syncAfterConnect { record ->
@@ -977,6 +1069,7 @@ internal class DeviceLinkSessionEngine(
                     }
                     activeConnection = null
                     client.disconnect()
+                    return false
                 }
                 is V1SyncResult.Ready -> {
                     if (activeConnection != identity || isRetired(identity)) {
@@ -990,17 +1083,13 @@ internal class DeviceLinkSessionEngine(
                     if (activeConnection != identity || isRetired(identity)) {
                         throw V1BleException("同步期间连接已断开")
                     }
-                    if (!foreground && playback != null && (!mayRetainPlayback(playback) || !restoreKeepConnected(address))) {
-                        stopForegroundSession()
-                        return
-                    }
-                    preferredDeviceStore.device = PreferredDevice(address, state.value.selectedDeviceName)
+                    saveSynchronizedDevice(address, currentBinding)
                     val confirming = pairing.state.value.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
                     if (!confirming) pairing.authenticated()
                     if (!confirming && backgroundDisconnectPending && !foreground) {
                         backgroundDisconnectPending = false
-                        stopForegroundSession()
-                        return
+                        resetSession()
+                        return false
                     }
                     update {
                         copy(
@@ -1020,6 +1109,7 @@ internal class DeviceLinkSessionEngine(
                     syncWeather()
                 }
             }
+            return true
         } catch (cancelled: CancellationException) {
             clearFailedConnection(identity)
             throw cancelled
@@ -1366,74 +1456,165 @@ internal class DeviceLinkSessionEngine(
         }
     }
 
-    private fun scheduleAutomaticReconnect(
-        address: String,
-        trigger: String,
-        immediate: Boolean = false,
-        playback: UUID? = null,
-    ) {
-        if (!mayReconnect(playback) || reconnectJob?.isActive == true || client.pairingInProgress ||
-            pairing.state.value.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION
-        ) return
-        val currentConnectionJob = connectionJob
-        recoveringPlayback = playback
-        suspend fun reconnect() {
-            currentConnectionJob?.join()
-            var lastError: Throwable? = null
-            for ((attempt, backoff) in RECONNECT_BACKOFF_MILLIS.withIndex()) {
-                if (!immediate || attempt > 0) delay(backoff)
-                if (!isSelectedAddress(address)) return
-                if (!mayReconnect(playback)) {
-                    update { copy(keepConnected = false, connectionPhase = DeviceConnectionPhase.FAILED) }
-                    return
-                }
-                update { copy(connectionPhase = DeviceConnectionPhase.CONNECTING) }
-                beginWork("RECONNECT ${attempt + 1}")
-                try {
-                    sessionWorkMutex.withLock {
-                        teardownJob?.join()
-                        connectAndSynchronize(address, requireBond = true)
-                    }
-                    return
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Throwable) {
-                    if (!mayReconnect(playback) || pairing.state.value.phase == V1PairingPhase.FAILED) {
-                        update { copy(keepConnected = false, connectionPhase = DeviceConnectionPhase.FAILED) }
-                        return
-                    }
-                    lastError = error
-                } finally {
-                    endWork()
-                }
-            }
-            update {
-                copy(
-                    keepConnected = false,
-                    connectionPhase = DeviceConnectionPhase.FAILED,
-                    error = "自动重连 3 次后仍失败（$trigger）：" + (lastError?.message ?: "未知错误"),
-                )
-            }
+    private fun stopKeepAlive(address: String) {
+        if (!isSelectedAddress(address)) return
+        val current = state.value
+        if (current.bondReplacementInProgress || manuallyDisconnected || current.sessionUnavailable) return
+        if (!current.hostReady && hostPermissionGranted && current.keepConnected) return
+        // A path that already cleared keepConnected may have left the phase in CONNECTING;
+        // finalize it here so the UI never stays stuck on a connecting state.
+        val phase = if (!current.connected && current.connectionPhase == DeviceConnectionPhase.CONNECTING) {
+            DeviceConnectionPhase.FAILED
+        } else {
+            current.connectionPhase
         }
-
-        val job = launchSession {
-            if (playback == null) {
-                reconnect()
-            } else if (withTimeoutOrNull(PLAYBACK_RECOVERY_MILLIS) { reconnect() } == null) {
-                stopForegroundSession()
-                update { copy(connectionPhase = DeviceConnectionPhase.FAILED, error = "播放连接恢复超时，请手动重试") }
-            }
-        }
-        reconnectJob = job
-        job.invokeOnCompletion {
-            if (reconnectJob === job) {
-                reconnectJob = null
-                recoveringPlayback = null
-            }
+        update {
+            copy(
+                keepConnected = false,
+                reconnecting = false,
+                connectionPhase = phase,
+                recoveryError = null,
+            )
         }
     }
 
-    private fun stopForegroundSession() {
+    /**
+     * Starts one reconnect task when none is active and the session still qualifies.
+     * Callers that just transitioned state set `reconnecting` in that same emission;
+     * if eligibility was lost in the meantime the flag is cleared here.
+     */
+    private fun scheduleReconnect(
+        address: String,
+        trigger: String,
+        immediate: Boolean = false,
+        keepAlive: Boolean = false,
+    ) {
+        if (reconnectJob?.isActive == true) return
+        val eligible = if (keepAlive) keepAliveEligible(address) else foregroundRecoveryEligible(address)
+        if (!eligible) {
+            if (state.value.reconnecting) update { copy(reconnecting = false) }
+            return
+        }
+        val currentConnectionJob = connectionJob
+        if (!state.value.reconnecting) update { copy(reconnecting = true) }
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            currentConnectionJob?.join()
+            if (keepAlive) {
+                keepAliveReconnectLoop(address)
+            } else {
+                foregroundReconnectLoop(address, trigger, immediate)
+            }
+        }
+        reconnectJob = job
+        sessionJobs += job
+        job.invokeOnCompletion {
+            sessionJobs -= job
+            if (reconnectJob === job) {
+                reconnectJob = null
+                update { copy(reconnecting = false) }
+            }
+        }
+        job.start()
+    }
+
+    private suspend fun foregroundReconnectLoop(address: String, trigger: String, immediate: Boolean) {
+        var lastError: Throwable? = null
+        for ((attempt, backoff) in ReconnectSchedule.FOREGROUND_DELAY_MILLIS.withIndex()) {
+            if (!immediate || attempt > 0) delay(backoff)
+            if (!foregroundRecoveryEligible(address)) {
+                update { copy(keepConnected = false, connectionPhase = DeviceConnectionPhase.FAILED) }
+                return
+            }
+            update { copy(connectionPhase = DeviceConnectionPhase.CONNECTING) }
+            beginWork("RECONNECT ${attempt + 1}")
+            try {
+                val connected = sessionWorkMutex.withLock {
+                    teardownJob?.join()
+                    connectAndSynchronize(address, requireBond = true)
+                }
+                if (connected && state.value.connected) return
+                if (!connected || !foregroundRecoveryEligible(address) || pairing.state.value.phase == V1PairingPhase.FAILED) {
+                    update { copy(keepConnected = false, connectionPhase = DeviceConnectionPhase.FAILED) }
+                    return
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                lastError = error
+                if (!foregroundRecoveryEligible(address) || pairing.state.value.phase == V1PairingPhase.FAILED) {
+                    update { copy(keepConnected = false, connectionPhase = DeviceConnectionPhase.FAILED) }
+                    return
+                }
+            } finally {
+                endWork()
+            }
+        }
+        update {
+            copy(
+                keepConnected = false,
+                connectionPhase = DeviceConnectionPhase.FAILED,
+                error = "自动重连 3 次后仍失败（$trigger）：" + (lastError?.message ?: "未知错误"),
+            )
+        }
+    }
+
+    private suspend fun keepAliveReconnectLoop(address: String) {
+        var attempt = 1
+        while (true) {
+            val wait = ReconnectSchedule.keepAliveDelayMillis(attempt)
+            if (wait > 0) delay(wait)
+            if (!keepAliveEligible(address)) {
+                stopKeepAlive(address)
+                return
+            }
+            update { copy(connectionPhase = DeviceConnectionPhase.CONNECTING) }
+            beginWork("RECONNECT $attempt")
+            try {
+                val connected = sessionWorkMutex.withLock {
+                    teardownJob?.join()
+                    connectAndSynchronize(address, requireBond = true)
+                }
+                if (connected && state.value.connected) {
+                    update { copy(recoveryError = null) }
+                    return
+                }
+                if (!connected || !keepAliveEligible(address)) {
+                    stopKeepAlive(address)
+                    return
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                if (!keepAliveEligible(address)) {
+                    stopKeepAlive(address)
+                    return
+                }
+                update { copy(recoveryError = error.message ?: error.javaClass.simpleName) }
+            } finally {
+                endWork()
+            }
+            attempt++
+        }
+    }
+
+    private fun cancelReconnect() {
+        val job = reconnectJob
+        reconnectJob = null
+        job?.cancel()
+        update {
+            copy(
+                reconnecting = false,
+                connectionPhase = if (!connected && connectionPhase == DeviceConnectionPhase.CONNECTING) {
+                    DeviceConnectionPhase.FAILED
+                } else {
+                    connectionPhase
+                },
+            )
+        }
+    }
+
+    private fun resetSession(preserveKeepAlive: Boolean = false, hostReadyOverride: Boolean? = null) {
+        val keptKeepAlive = preserveKeepAlive && state.value.keepConnected
         cancelWeatherLookup()
         update { copy(provisioning = null, wifiProblem = null) }
         mutableState.value.selectedDeviceAddress?.let { address ->
@@ -1444,40 +1625,32 @@ internal class DeviceLinkSessionEngine(
         activeConnection?.let(::retireConnection)
         activeConnection = null
         if (pairing.state.value.phase != V1PairingPhase.FAILED) pairing.reset()
-        val previousTeardown = teardownJob
-        teardownJob = scope.launch {
-            previousTeardown?.join()
-            try {
-                connectionMutex.withLock { client.disconnect() }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Throwable) {
-                update {
-                    copy(error = this.error ?: "断开 Device Link 连接失败：${error.message ?: "未知错误"}")
-                }
-            }
-        }
+        scheduleTeardown("断开 Device Link 连接失败")
         update {
             copy(
+                hostReady = hostReadyOverride ?: hostReady,
                 connected = false,
+                reconnecting = false,
                 connectionPhase = DeviceConnectionPhase.IDLE,
-                keepConnected = false,
+                keepConnected = keptKeepAlive,
                 pairing = this@DeviceLinkSessionEngine.pairing.state.value,
                 info = null,
                 wifi = null,
                 operation = null,
+                recoveryError = null,
             )
         }
     }
 
     private fun handleTransportStreamFailure(message: String) {
         backgroundDisconnectPending = false
-        stopForegroundSession()
+        resetSession()
         close()
         update {
             copy(
                 sessionUnavailable = true,
                 connected = false,
+                reconnecting = false,
                 busy = false,
                 info = null,
                 wifi = null,
@@ -1490,10 +1663,11 @@ internal class DeviceLinkSessionEngine(
 
     private fun handleTransportEventFailure(event: V1TransportEvent, error: Throwable) {
         backgroundDisconnectPending = false
-        stopForegroundSession()
+        resetSession()
         update {
             copy(
                 busy = false,
+                reconnecting = false,
                 error = "Device Link 事件 ${event::class.java.simpleName} 处理失败：" +
                     (error.message ?: "未知错误"),
             )
@@ -1508,15 +1682,17 @@ internal class DeviceLinkSessionEngine(
     }
 
     private fun cancelSessionJobs() {
-        sessionJobs.toList().forEach(Job::cancel)
+        val cancelled = sessionJobs.toList()
+        synchronized(stateLock) {
+            cancelled.forEach(activeWork::remove)
+            update { copy(busy = activeWork.isNotEmpty(), reconnecting = false) }
+        }
+        cancelled.forEach(Job::cancel)
         sessionJobs.clear()
         connectionJob = null
         reconnectJob = null
-        recoveringPlayback = null
         stopPolling()
         recoveryWork = null
-        activeWork = 0
-        update { copy(busy = false) }
     }
 
     private fun showDevice(address: String) {
@@ -1607,26 +1783,30 @@ internal class DeviceLinkSessionEngine(
     private fun isRetired(connection: V1ConnectionIdentity): Boolean =
         synchronized(stateLock) { connection in retiredConnections }
 
-    private fun beginWork(command: String? = null) {
+    private suspend fun beginWork(command: String? = null) {
+        val owner = currentCoroutineContext()[Job] ?: return
         synchronized(stateLock) {
-            activeWork += 1
+            activeWork[owner] = (activeWork[owner] ?: 0) + 1
             update { copy(busy = true, error = null, lastCommand = command ?: lastCommand) }
         }
     }
 
-    private fun tryBeginWork(command: String? = null, allowBusy: Boolean = false): Boolean {
+    private suspend fun tryBeginWork(command: String? = null, allowBusy: Boolean = false): Boolean {
+        val owner = currentCoroutineContext()[Job] ?: return false
         synchronized(stateLock) {
-            if (activeWork > 0 && !allowBusy) return false
-            activeWork += 1
+            if (activeWork.isNotEmpty() && !allowBusy) return false
+            activeWork[owner] = (activeWork[owner] ?: 0) + 1
             update { copy(busy = true, error = null, wifiProblem = null, lastCommand = command ?: lastCommand) }
             return true
         }
     }
 
-    private fun endWork() {
+    private suspend fun endWork() {
+        val owner = currentCoroutineContext()[Job] ?: return
         synchronized(stateLock) {
-            activeWork = (activeWork - 1).coerceAtLeast(0)
-            update { copy(busy = activeWork > 0) }
+            val remaining = (activeWork[owner] ?: 1) - 1
+            if (remaining > 0) activeWork[owner] = remaining else activeWork.remove(owner)
+            update { copy(busy = activeWork.isNotEmpty()) }
         }
     }
 
@@ -1647,8 +1827,6 @@ internal class DeviceLinkSessionEngine(
             V1DisconnectReason.EVENT_OVERFLOW,
         )
         const val RECOVERY_WINDOW_MILLIS = 420_000L
-        const val PLAYBACK_RECOVERY_MILLIS = 30_000L
-        val RECONNECT_BACKOFF_MILLIS = longArrayOf(500L, 1_000L, 2_000L)
         const val MAX_RETIRED_CONNECTIONS = 128
         const val MAX_TRACKED_DEVICE_ADDRESSES = 128
     }

@@ -59,21 +59,51 @@ repository's device workflow for flashing, reboot checks and retries.
 - Compare ordinary background disconnect, configuration recreation, temporary
   system pairing and opt-in keep-connected. Check the ongoing notification,
   explicit disconnect, Bluetooth off, permission loss and process death. Check
-  the stored address and name separately from in-memory operation history.
+  the stored address, name and binding ID separately from in-memory operation history.
 - Boot with device Bluetooth off, open both phone pairing entry points and cancel one attempt.
   Check the pairing window, system confirmation, service recreation and automatic reconnection.
   With a saved profile exercise scan, save, connect, disconnect and forget. Without a profile
   check that an idle radio permits scanning. Check the location name after a delayed lookup.
 - With keep-connected enabled, finish an operation in the background and verify
-  ACK on return. Drop an idle link in the background and verify notification
-  removal and automatic reconnection on foreground return. Confirm that a
-  manual disconnect suppresses automatic recovery for the current foreground session.
+  ACK on return. Drop the link in the foreground, in the background and with the
+  screen locked, and turn Bluetooth off while connected. Verify the ongoing
+  notification and service stay alive, the notification and the connection
+  screens (home and settings) all report recovering during retry waits with no
+  "connection failed" flash, and recovery continues with the first attempt
+  immediate, attempts 2–5 after one second and attempt 6 onward after ten
+  seconds. Reconnect succeeds only after protocol synchronization and resets
+  the retry count. Verify Bluetooth restoration starts a new round immediately,
+  process death restores recovery from the saved device and preference, and
+  reopening with Bluetooth off restores the waiting-for-Bluetooth notification
+  and starts recovery once Bluetooth turns on. Verify a legacy record without a
+  binding ID receives it after the first successful sync. Check that a saved
+  binding preference for another device stays independent. Switch back to
+  that device and verify its choice survives. Confirm the keep-connected
+  switch stays visible while disconnected, disabling it stops
+  recovery and clears the saved preference, and diagnostics show the latest
+  reconnect failure without adding a global error banner. Check manual
+  disconnect ends the round, keeps the preference and restores recovery on the
+  next foreground entry. Switching devices cancels the old device's recovery.
+  Missing bond or changed binding stops recovery and guides the user to
+  reconnect or pair. Revoke notification permission while connected in the
+  background and while waiting to reconnect, then confirm background keep ends,
+  the foreground service releases retention, and the preference remains. Deny
+  foreground service startup and verify the same preference retention. With
+  keep-connected disabled, verify foreground losses still stop after three
+  attempts. Check that the ongoing notification hides device details on a
+  secure lock screen (private visibility) and that Bluetooth state changes
+  still reach the session receiver while the app is in the background and the
+  activity is stopped. Leave a keep-connected session idle while the device
+  sleeps/enters Doze and record whether retries pause until wake; document the
+  observed delay.
 - During playback over phone sharing, drop the link in the foreground, in the
-  background and with the screen locked. With retention enabled, verify that the
-  ongoing notification survives up to three attempts in 30 seconds, the binding
-  matches and a fresh generation receives the sharing policy. Repeat with
-  retention disabled, notification permission revoked and an unavailable peer.
-  Check that retries stop and the foreground service releases retention.
+  background and with the screen locked. With keep-connected enabled, verify
+  recovery is independent of playback and sharing state, the ongoing
+  notification survives the retry schedule, the binding matches and a fresh
+  generation receives the sharing policy. Repeat after disabling keep-connected,
+  revoking notification permission, denying foreground service startup and
+  changing the device binding. Confirm the expected stop or pause behavior and
+  that the foreground service releases retention when background keep ends.
 
 ## Stream and file profiles
 

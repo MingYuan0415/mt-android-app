@@ -106,15 +106,6 @@ internal class NetworkSharingSession(
     override val state = mutable.asStateFlow()
     private var current: Sharing? = null
 
-    // GATT retires the stream before reporting link loss. The attached control
-    // still holds the last authenticated snapshot until the service detaches it.
-    fun playbackBinding(): UUID? {
-        val snapshot = current?.control?.snapshots?.value ?: return null
-        return snapshot.binding.takeIf { snapshot.playback && state.value.enabled && state.value.available }
-    }
-
-    fun sharingEnabled(binding: UUID): Boolean = store.load(binding).enabled
-
     fun attach(endpoint: StreamEndpoint?) {
         if (endpoint === current?.endpoint) return
         val previous = current

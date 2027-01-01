@@ -26,7 +26,7 @@ internal fun DeviceSettingsScreen(state: DeviceLinkSessionState, go: (String) ->
     Page("settings-screen") {
         GroupTitle(stringResource(R.string.preferences))
         Panel {
-            if (state.connected) {
+            if (state.connected || state.keepConnected) {
                 ToggleRow(stringResource(R.string.keep), state.keepConnected, "keep-connected-switch",
                     enabled = state.keepConnected || state.canControlDevice && !state.busy, detail = stringResource(R.string.keep_hint), change = keep)
             }
@@ -102,7 +102,7 @@ internal fun DeviceInfo(state: DeviceLinkSessionState, disconnect: () -> Unit) {
     Page("info", Scene.DEVICE, if (state.selectedDeviceAddress == null) stringResource(R.string.no_selection)
         else selectedDeviceLabel(state)) {
         Panel {
-            Item(stringResource(R.string.bluetooth), Icons.Rounded.Bluetooth, connectionPhaseLabel(state.connectionPhase))
+            Item(stringResource(R.string.bluetooth), Icons.Rounded.Bluetooth, connectionPhaseLabel(state))
             state.selectedDeviceAddress?.let { Item(stringResource(R.string.address), Icons.Rounded.Tag, it) }
             firmwareLabel(state.info)?.let { Item(it, Icons.Rounded.Memory) }
             if (state.connected) Item(stringResource(R.string.wifi), Icons.Rounded.Wifi, networkSummary(state))
@@ -118,8 +118,9 @@ internal fun Diagnostics(state: DeviceLinkSessionState, refresh: () -> Unit, que
     Page("diagnostics-screen") {
         GroupTitle(stringResource(R.string.connection))
         Panel {
-            Item(connectionPhaseLabel(state.connectionPhase), Icons.Rounded.Bluetooth, pairingPhaseLabel(state.pairing.phase))
+            Item(connectionPhaseLabel(state), Icons.Rounded.Bluetooth, pairingPhaseLabel(state.pairing.phase))
             state.error?.let { Item(stringResource(R.string.last_error), Icons.Rounded.ErrorOutline, it) }
+            state.recoveryError?.let { Item(stringResource(R.string.reconnect_failure_reason), Icons.Rounded.ErrorOutline, it) }
             Item(stringResource(R.string.refresh), Icons.Rounded.Refresh, tag = "refresh", enabled = enabled, onClick = refresh)
         }
         if (BuildConfig.DEBUG && state.canControlDevice && state.streamInfo?.supports(StreamPurpose.DIAGNOSTICS) == true) {

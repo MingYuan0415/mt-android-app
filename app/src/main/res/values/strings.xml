@@ -132,6 +132,7 @@
     <string name="disconnect">断开蓝牙连接</string>
     <string name="connection">连接状态</string>
     <string name="last_error">最近错误</string>
+    <string name="reconnect_failure_reason">回连失败原因</string>
     <string name="operations">操作记录</string>
     <string name="pending_id">待完成操作 ID</string>
     <string name="ack">确认操作记录</string>

@@ -6,19 +6,26 @@
 
 ## Actions and lifetime
 
-The first connection requires selection. Successful synchronization saves the address and display name. Foreground entry and Bluetooth recovery restore the saved card and try the bonded address directly, up to three times. A missing system bond requires user action. Manual disconnect suppresses automatic attempts until the next foreground session. Scans prioritize the saved address. The [store](../storage/PreferredDeviceStore.kt) persists no operation history or Wi-Fi credentials. The engine reports failures through state.
+The user selects a device for the first connection. After synchronization, the [store](../storage/PreferredDeviceStore.kt) saves the address, name and available binding ID. Scans prioritize the saved address. Foreground entry and Bluetooth recovery try the bonded address directly. Without **Keep connected**, foreground recovery stops after three attempts.
+
+With **Keep connected**, the engine tries immediately after link loss. Attempts 2–5 start one second after the previous failure. Each later attempt starts ten seconds after the previous failure. The engine runs one attempt at a time with the existing BLE timeout and retries until synchronization succeeds. Screen lock, app visibility changes and duplicate disconnect events reuse the same task. CPU sleep can delay retries until wake.
+
+The notification and connection screens show recovery throughout retry waits. Diagnostics show the latest failure. The switch stays accessible while disconnected. Disabling it cancels recovery and removes the saved choice. Manual disconnect stops the current round and preserves the choice for the next foreground session.
 
 | Transition | Behavior |
 | --- | --- |
-| Ordinary background | Cancel work and disconnect |
-| System pairing | Defer background disconnect during the [pairing deadline](../link/ble/README.md). Keep the service through initial synchronization. Returning to foreground cancels the deferred disconnect. Retiring the connection releases temporary retention even if the disconnect event arrives later |
-| Keep connected | Save the user's choice for the authenticated binding. Restore it after synchronization when notification permission is available. A foreground service and notification retain the session across unbind. Backgrounding pauses polling. A link lost in the background ends retention unless the session qualifies for playback recovery below. Exhausted retries or denied foreground service startup release the session and preserve the choice |
+| Ordinary background | Cancel work and disconnect. An active keep-connected session retains its connection and reconnect task |
+| System pairing | Defer background disconnect during the [pairing deadline](../link/ble/README.md). Keep the service through initial synchronization. Returning to foreground cancels the deferred disconnect. Retiring the connection releases temporary retention even if the disconnect event arrives later. Background pairing requirements stop continuous recovery |
+| Keep connected | A foreground service and notification retain the session across unbind. Backgrounding pauses polling. Notification permission loss or denied foreground service startup ends background retention and preserves the saved choice |
 | Configuration change | Retain the service for up to five seconds for UI rebind. An active foreground service can outlive that window |
-| Bluetooth off or permission loss | Release active retention and tear down the link |
+| Bluetooth off | Pause continuous recovery, release the link and keep the foreground service, notification and saved preference. The notification reports waiting for Bluetooth, including after reopening the app while Bluetooth is off. Bluetooth restoration starts a new reconnect round immediately |
+| Bluetooth permission loss | End background keep, release the active link and preserve the preference |
+| Pairing invalid or binding changed | A lost bond clears the device preference. A different binding stops automatic recovery before synchronization. A manual connection uses the new binding's own preferences |
+| App process terminated | Reopening the app restores continuous recovery from the saved device and preference, or waits for Bluetooth when the adapter is off |
 | Event stream ends | Close the client and offer retry. Replace the engine and its in-memory history while keeping the repository and StateFlow. Restore the saved device when available |
 | Service destruction | Cancel service work and close the engine and client once |
 
-The Network snapshot supplies the persistent binding ID. For peers without Network Control, the store keys retention by Bluetooth address and clears it on evidence of a missing or replaced bond. A manual disconnect releases the current connection. Turning off **后台保持连接** removes the saved preference.
+The Network snapshot supplies the persistent binding ID. The engine uses the saved binding to resolve the preference while disconnected. Control-only devices use the Bluetooth address. For older records without a binding ID, the engine looks up the address preference until a successful synchronization identifies the binding. It then restores that binding's choice and moves any preference for this address to the binding. Other devices keep their own choices.
 
 ## Phone network sharing
 
@@ -26,7 +33,7 @@ The Network snapshot supplies the persistent binding ID. For peers without Netwo
 
 Revoking sharing or network eligibility and replacing the default network retire the old relay. Background retention follows the device session. On a single channel, files reclaim idle capacity and report busy during playback. Peers advertising simultaneous file and network support can open both. While a logical network connection is active, the file client spaces upload frames by 15 ms and limits each frame to two SDUs. It resumes normal writes when the network becomes idle. NetworkSharingSessionTest and DeviceFileClientTest cover policy changes, binding isolation and file scheduling.
 
-If the last authenticated snapshot indicated playback over an available phone network, link recovery gets up to three attempts within 30 seconds, including connection setup and synchronization. Recovery in the background or with the screen locked requires an active foreground service, notification permission, and saved retention and sharing consent for the same binding. A changed binding, lost authorization or explicit disconnect ends background recovery. The service attaches a new relay only after synchronization. The device decides whether the interrupted media can resume.
+Recovery follows the device session's keep-connected policy, including playback and network sharing; link recovery does not depend on playback state, sharing state or a fixed deadline. The service attaches a new relay only after synchronization. The device decides whether the interrupted media can resume. If the synchronized binding differs from the saved binding, recovery stops and the user must reconnect.
 
 ## File transfers
 
@@ -52,7 +59,7 @@ the built-in wallpaper from the app clears it.
 
 ## Concurrency and recovery
 
-The engine serializes work. When both mutexes are needed, session work precedes the connection lock. Only the current address and connection generation can change the live [operation slot](DeviceOperationState.kt). Late results can update history only for the last generation of a known device. Only scans submitted under the current pairing on this connection can produce selectable networks. Recovered results are acknowledged but remain read-only. After a rejected scan, retry is manual. Explicit bond replacement discards the device’s history and selection; re-pairing on the same link makes earlier scans read-only. Reconnection reads info, operation and status before enabling commands. Eligible foreground losses retry after 500, 1,000 and 2,000 ms.
+The engine serializes work. When both mutexes are needed, session work precedes the connection lock. Only the current address and connection generation can change the live [operation slot](DeviceOperationState.kt). Late results can update history only for the last generation of a known device. Only scans submitted under the current pairing on this connection can produce selectable networks. Recovered results are acknowledged but remain read-only. After a rejected scan, retry is manual. Explicit bond replacement discards the device’s history and selection; re-pairing on the same link makes earlier scans read-only. Reconnection reads info, operation and status before enabling commands. Eligible foreground losses without keep-connected retry after 500, 1,000 and 2,000 ms. Keep-connected recovery runs continuously until synchronization succeeds or a stop condition applies, reusing one reconnect task across lifecycle changes and duplicate disconnect events.
 
 - After ACCEPTED, wait five seconds for an indication before querying. After ACTIVE or a busy ACK, query after one second, then two, then five seconds repeatedly. Delays leave the command channel free for read-only queries. Concurrent queries share one exchange.
 - Stop automatic queries after 420 seconds of foreground recovery or on a query error. Keep the slot occupied and offer a manual query. Elapsed time alone cannot determine the device outcome. A busy submission queries the existing slot without resubmitting.
@@ -74,4 +81,4 @@ The reported profile can differ from a live link after saving. Only a successful
 
 ## Test boundary
 
-DeviceLinkSessionEngineTest uses a fake transport and virtual time. SessionLifecycleTest exercises Android binding, retention, notification and storage with a test client. Real pairing and RF recovery need [hardware validation](../../../../../../../doc/hardware-validation.md).
+DeviceLinkSessionEngineTest uses a fake transport and virtual time to cover keep-connected retry intervals, long-running retry, slow-attempt serialization, count reset, lifecycle changes, Bluetooth pause and restore, preference persistence and binding isolation. SessionLifecycleTest exercises Android binding, retention, notification states, continuous background recovery and storage with a test client. Real pairing and RF recovery need [hardware validation](../../../../../../../doc/hardware-validation.md).

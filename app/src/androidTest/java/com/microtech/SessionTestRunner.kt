@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import androidx.test.runner.AndroidJUnitRunner
 import com.microtech.link.stream.StreamEndpoint
+import com.microtech.link.v1.V1BleException
 import com.microtech.link.v1.V1ConnectionIdentity
 import com.microtech.link.v1.V1Contract
 import com.microtech.link.v1.V1DeviceCandidate
@@ -35,6 +36,10 @@ internal class TestTransport : V1Transport {
     val channel = Channel<V1TransportEvent>(Channel.UNLIMITED)
     override val events = channel.receiveAsFlow()
     val identity = V1ConnectionIdentity("00:11:22:33:44:55", 1)
+    @Volatile var currentIdentity: V1ConnectionIdentity = identity
+        private set
+    private var generation = 0L
+    @Volatile var connectFailuresRemaining = 0
     val commands = LinkedBlockingQueue<Int>()
     var discoveryCount = 0
         private set
@@ -42,7 +47,13 @@ internal class TestTransport : V1Transport {
         discoveryCount++
         return listOf(V1DeviceCandidate(identity.address, "Test", -42, false))
     }
-    override suspend fun connect(address: String, requireBond: Boolean) = identity
+    override suspend fun connect(address: String, requireBond: Boolean): V1ConnectionIdentity {
+        if (connectFailuresRemaining > 0) {
+            connectFailuresRemaining--
+            throw V1BleException("scheduled connect failure")
+        }
+        return V1ConnectionIdentity(identity.address, ++generation).also { currentIdentity = it }
+    }
     override suspend fun disconnect() = Unit
     override fun close() = closed.countDown()
 

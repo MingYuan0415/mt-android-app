@@ -648,6 +648,31 @@ class DeviceLinkHomeScreenTest {
     }
 
     @Test
+    fun reconnectShowsRecoveryAndAllowsDisablingKeepWhileOffline() {
+        val recovery = DeviceLinkSessionState(
+            selectedDeviceAddress = address,
+            selectedDeviceName = "MicroTech",
+            hostReady = true,
+            keepConnected = true,
+            reconnecting = true,
+            connectionPhase = DeviceConnectionPhase.FAILED,
+            recoveryError = "设备暂时不可用",
+        )
+        var keep = true
+        render(recovery, callbacks = TestCallbacks().apply { onKeepConnected = { keep = it } })
+        composeRule.onNodeWithText("正在恢复连接").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("dismiss-error").assertDoesNotExist()
+        composeRule.onNodeWithTag("nav-settings").performClick()
+        composeRule.onNodeWithTag("keep-connected-switch").performScrollTo().assertIsEnabled()
+        click("diagnostics")
+        composeRule.onNodeWithText("正在恢复连接").assertExists()
+        composeRule.onNodeWithText("设备暂时不可用").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("back").performClick()
+        click("keep-connected-switch")
+        assertFalse(keep)
+    }
+
+    @Test
     fun keepConnectedUpdatesThroughSettings() {
         var keep = false
         render(connectedState(), callbacks = TestCallbacks().apply { onKeepConnected = { keep = it } })

@@ -1,6 +1,7 @@
 package com.microtech.session
 
 import android.Manifest
+import android.app.AppOpsManager
 import android.app.ForegroundServiceStartNotAllowedException
 import android.annotation.SuppressLint
 import android.app.Notification
@@ -55,6 +56,12 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
     private var notificationText: String? = null
     private val foregroundStarted get() = notificationText != null
     private var configurationRetentionJob: Job? = null
+    private var notificationPermissionWatched = false
+    private val notificationPermissionListener = AppOpsManager.OnOpChangedListener { _, _ ->
+        if (::engine.isInitialized) {
+            serviceScope.launch { engine.revalidateNotificationPermission() }
+        }
+    }
     private val bluetoothStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
@@ -82,6 +89,12 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
             ContextCompat.RECEIVER_EXPORTED,
         )
         createEngine()
+        getSystemService(AppOpsManager::class.java).startWatchingMode(
+            POST_NOTIFICATION_OP,
+            packageName,
+            notificationPermissionListener,
+        )
+        notificationPermissionWatched = true
     }
 
     private fun createEngine() {
@@ -89,8 +102,6 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
         val client = app.deviceLinkClientFactory.create()
         engine = DeviceLinkSessionEngine(
             client, app.preferredDeviceStore, AndroidWeatherLocation(app),
-            playbackBinding = sharing::playbackBinding,
-            canRetainPlayback = { binding -> foregroundStarted && sharing.sharingEnabled(binding) },
             canPostNotifications = {
                 ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
                     PackageManager.PERMISSION_GRANTED
@@ -103,7 +114,7 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
                 val sessionReady = snapshot.canControlDevice && snapshot.hostReady
                 val endpoint = if (sessionReady) client.streamEndpoint else null
                 // GATT can retire the endpoint before the engine processes its disconnect.
-                // Keep the last playback snapshot through any intervening state updates.
+                // Keep the attached sharing session through intervening state updates.
                 if (!sessionReady || endpoint != null) sharing.attach(endpoint)
                 fileSession.attach(endpoint)
                 sessionState.value = snapshot
@@ -194,6 +205,12 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
 
     override fun onDestroy() {
         configurationRetentionJob?.cancel()
+        if (notificationPermissionWatched) {
+            runCatching {
+                getSystemService(AppOpsManager::class.java).stopWatchingMode(notificationPermissionListener)
+            }
+            notificationPermissionWatched = false
+        }
         fileSession.attach(null)
         sharing.attach(null)
         runCatching { unregisterReceiver(bluetoothStateReceiver) }
@@ -259,6 +276,7 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
             .setContentIntent(contentIntent)
             .setOngoing(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .build()
     }
 
@@ -284,6 +302,8 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
         const val ACTION_PAIRING_ACTIVE = "com.microtech.action.PAIRING_ACTIVE"
         const val ACTION_RETAIN_CONFIGURATION = "com.microtech.action.RETAIN_CONFIGURATION"
         private const val CHANNEL_ID = "device_link_connection"
+        // Matches AppOpsManager.OPSTR_POST_NOTIFICATION; the compiled SDK stub omits the constant.
+        private const val POST_NOTIFICATION_OP = "android:post_notification"
         private const val NOTIFICATION_ID = 1001
         private const val CONFIGURATION_RETENTION_MILLIS = 5_000L
     }
@@ -326,12 +346,12 @@ class DeviceLinkSessionService : Service(), DeviceLinkSessionRepository {
     override fun clearError() = engine.clearError()
 }
 
-internal fun deviceLinkNotificationPhaseText(state: DeviceLinkSessionState): String = when {
-    state.pairing.phase == V1PairingPhase.WAITING_FOR_SYSTEM_CONFIRMATION -> "正在配对"
-    state.connectionPhase == DeviceConnectionPhase.CONNECTING &&
-        state.lastCommand?.startsWith("RECONNECT") == true -> "正在恢复连接"
-    state.connectionPhase == DeviceConnectionPhase.CONNECTING -> "正在连接"
-    state.connectionPhase == DeviceConnectionPhase.FAILED -> "连接失败"
-    state.connected -> "已连接设备"
-    else -> "Device Link 会话"
+internal fun deviceLinkNotificationPhaseText(state: DeviceLinkSessionState): String = when (sessionPhase(state)) {
+    SessionPhase.PAIRING -> "正在配对"
+    SessionPhase.WAITING_BLUETOOTH -> "等待蓝牙开启"
+    SessionPhase.CONNECTED -> "已连接设备"
+    SessionPhase.RECOVERING -> "正在恢复连接"
+    SessionPhase.CONNECTING -> "正在连接"
+    SessionPhase.FAILED -> "连接失败"
+    SessionPhase.IDLE -> "Device Link 会话"
 }
